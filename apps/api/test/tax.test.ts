@@ -25,13 +25,15 @@ async function setup(): Promise<{
   return { built, adminCookie, alice, aliceId, bob, bobId }
 }
 
+let seq = 0
+
 /** Inserts a listed item with an explicit author share and computed total. */
 function design(
   built: Awaited<ReturnType<typeof harness>>,
   kind: 'character' | 'transform',
   options: { author: number; taxDurations?: number[]; durationSec?: number; official?: boolean; price?: number } = { author: 0 },
 ): string {
-  const id = `${kind === 'character' ? 'ZING-C' : 'ZING-T'}-9${Math.floor(Math.random() * 90 + 10)}`
+  const id = `${kind === 'character' ? 'ZING-C' : 'ZING-T'}-${++seq}`
   const actions = kind === 'transform' ? [{ name: 'jump', durationSec: options.durationSec ?? 3 }] : []
   const manifest = JSON.stringify({ name: id, description: '', attributes: {}, actions, aiGenerated: true, ...(options.taxDurations ? { taxDurations: options.taxDurations } : {}) })
   const owner = built.db.userByUsername('alice')!.id

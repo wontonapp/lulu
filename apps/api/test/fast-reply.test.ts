@@ -149,8 +149,7 @@ describe('the foreground reply', () => {
     await vi.waitFor(() => expect(state.calls).toBe(1), { timeout: 10_000 })
 
     await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/messages`, headers: { cookie }, payload: { text: '顺便把标题改了' } })
-    await delay(2_200)
-    expect(state.quickCalls).toBe(1)
+    await vi.waitFor(() => expect(state.quickCalls).toBe(1), { timeout: 10_000 })
     const quick = built.db.messages(chat).filter((row) => row.role === 'assistant' && row.text.includes('看到了'))
     expect(quick).toHaveLength(1)
     // History renders bubbles, so a quick line without one is invisible after a reload.
@@ -171,7 +170,8 @@ describe('the foreground reply', () => {
 
     state.quick = 'throw'
     await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/messages`, headers: { cookie }, payload: { text: '插一句' } })
-    await delay(2_200)
+    await vi.waitFor(() => expect(state.quickCalls).toBe(1), { timeout: 10_000 })
+    await delay(100)
     // Only the running turn's own (still empty) message; the failed quick one
     // left no half bubble.
     const said = built.db.messages(chat).filter((row) => row.role === 'assistant')
@@ -191,12 +191,11 @@ describe('the foreground reply', () => {
 
     state.quick = '[[stop]]\n停在第 2 步，导出还没开始'
     await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/messages`, headers: { cookie }, payload: { text: '停' } })
-    await delay(2_200)
     await vi.waitFor(async () => {
       const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${chat}`, headers: { cookie } })
       const body: { task: { status: string } } = detail.json()
       expect(body.task.status).toBe('cancelled')
-    }, { timeout: 2_000 })
+    }, { timeout: 10_000 })
   })
 
   it('drops a quick reply that has not said its intent yet when the loop arrives', async () => {
@@ -257,10 +256,11 @@ describe('the foreground reply', () => {
     built.usage.record({ userId, purpose: 'chat', source: 'platform', inputTokens: 5, outputTokens: 5 })
 
     await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/messages`, headers: { cookie }, payload: { text: '还在吗' } })
-    await delay(2_200)
+    await vi.waitFor(() => {
+      const said = built.db.messages(chat).filter((row) => row.role === 'assistant' && row.text !== '')
+      expect(said.map((row) => row.text).join('\n')).toContain('额度用完了')
+    }, { timeout: 10_000 })
     expect(state.quickCalls).toBe(0)
-    const said = built.db.messages(chat).filter((row) => row.role === 'assistant' && row.text !== '')
-    expect(said.map((row) => row.text).join('\n')).toContain('额度用完了')
   })
 
   it('opens a card when the new line is unrelated work', async () => {
@@ -271,7 +271,7 @@ describe('the foreground reply', () => {
 
     state.quick = '[[new_work]]\n好，这个我也去弄'
     await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/messages`, headers: { cookie }, payload: { text: '另外帮我订周五的餐厅' } })
-    await delay(2_200)
+    await vi.waitFor(() => expect(state.quickCalls).toBe(1), { timeout: 10_000 })
     release('quick')
     await delay(150)
     // The agent-check timer may have opened a card of its own.
