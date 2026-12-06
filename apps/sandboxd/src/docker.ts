@@ -262,7 +262,8 @@ export class DockerBox {
     try {
       await this.#docker.getContainer(id).pause()
       return true
-    } catch {
+    } catch (error) {
+      console.error('pause failed', error)
       return false
     }
   }
