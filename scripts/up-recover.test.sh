@@ -6,6 +6,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export ATELIER_LOCAL_ENV=$ROOT/deploy/local.env.example
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+NODE_BIN=${NODE_BIN:-$(command -v node)}
+export NODE_BIN
 mkdir -p "$tmp/bin" "$tmp/home/.config/systemd/user" "$ROOT/data/run" "$ROOT/apps/web/dist" "$ROOT/secrets"
 printf '<html></html>' >"$ROOT/apps/web/dist/index.html"
 fail=0
@@ -49,7 +51,7 @@ cat >"$tmp/bin/node" <<'STUB'
 case "$*" in
   *scripts/sync-accounts.mjs*|*scripts/seed.mjs*) exit 0 ;;
 esac
-exec /usr/bin/node "$@"
+exec "$NODE_BIN" "$@"
 STUB
 chmod +x "$tmp/bin/"*
 
