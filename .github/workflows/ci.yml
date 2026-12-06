@@ -142,7 +142,7 @@ jobs:
       # ffmpeg, sqlite3 and the CJK font are runtime test dependencies.
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk
+          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk poppler-utils
       # funnel-edge runs the real edge config in this image; pull once up front.
       - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
       # One worker per shard: four shards fill the four-core runner.
@@ -164,7 +164,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk
+          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk poppler-utils
       - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
       - run: npx vitest run --shard=2/4 --maxWorkers=1
         working-directory: apps/api
@@ -184,7 +184,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk
+          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk poppler-utils
       - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
       - run: npx vitest run --shard=3/4 --maxWorkers=1
         working-directory: apps/api
@@ -204,7 +204,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk
+          sudo apt-get install -y -qq ffmpeg sqlite3 fonts-noto-cjk poppler-utils
       - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
       - run: npx vitest run --shard=4/4 --maxWorkers=1
         working-directory: apps/api

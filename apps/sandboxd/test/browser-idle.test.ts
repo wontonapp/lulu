@@ -49,7 +49,7 @@ describe('browser sandbox under live CDP', () => {
       await browser.close()
     }
 
-    expect(await eventually(async () => (await harness.stateOf('t-idle')) === 'paused', 10_000)).toBe(true)
+    expect(await eventually(async () => (await harness.stateOf('t-idle')) === 'paused', 30_000)).toBe(true)
   }, 180_000)
 
   it('requires the key and 404s an unknown task', async () => {

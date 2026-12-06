@@ -102,7 +102,7 @@ beforeAll(async () => {
   const template = path.join(built.config.storageRoot, 'cobuild', buildId, 'template')
   await mkdir(path.join(template, 'public'), { recursive: true })
   await writeFile(path.join(template, 'public/index.html'), '<html><body>棋盘</body></html>')
-  await run('git', ['init', '-q'], { cwd: template })
+  await run('git', ['init', '-q', '-b', 'main'], { cwd: template })
   await run('git', ['config', 'user.email', 'a@b'], { cwd: template })
   await run('git', ['config', 'user.name', 'a'], { cwd: template })
   await run('git', ['add', '-A'], { cwd: template })
