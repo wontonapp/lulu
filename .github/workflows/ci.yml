@@ -43,7 +43,9 @@ jobs:
           while IFS= read -r f; do
             case "$f" in
               apps/api/*|packages/shared/*|packages/storage/*|apps/web/public/help/*|deploy/preview-sources.json|package.json|package-lock.json|tsconfig.base.json|.dockerignore) api=true ;;
-              apps/web/*|packages/shared/*|package.json|package-lock.json|tsconfig.base.json|.dockerignore) web=true ;;
+            esac
+            case "$f" in
+              apps/web/*|packages/shared/*|deploy/Caddyfile|package.json|package-lock.json|tsconfig.base.json|.dockerignore) web=true ;;
             esac
           done <<<"$files"
           echo "api=$api" >>"$GITHUB_OUTPUT"
