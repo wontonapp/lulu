@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>zing 桥自检</title>
+<style>
+  body { font: 15px/1.6 system-ui, sans-serif; margin: 2rem; }
+  pre { background: #f4f4f4; padding: 1rem; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>zing 桥自检</h1>
+<p>打开时先声明能力，然后依次试 storage、model、network。没有 <code>?__zing=</code> 时全部返回 null。</p>
+<pre id="out">运行中…</pre>
+<script>
+const out = document.getElementById('out')
+const line = (text) => { out.textContent += `\n${text}` }
+;(async () => {
+  out.textContent = ''
+  for (const name of ['storage', 'model', 'network', 'webcam']) {
+    const capability = await zing.use(name)
+    line(`${name}: ${capability === null ? 'null' : '可用'}`)
+    if (!capability) continue
+    try {
+      if (name === 'storage') {
+        await capability.set('mine', 'probe', { at: Date.now() })
+        line(`mine 回读：${JSON.stringify(await capability.get('mine', 'probe'))}`)
+        const mine = await capability.list('mine', 'pro')
+        line(`mine 列表：${mine.length} 条`)
+        await capability.delete('mine', 'probe')
+      }
+      if (name === 'model') line(`model：${JSON.stringify(await capability.ask('只回答两个字：收到'))}`)
+      if (name === 'network') {
+        const res = await fetch('https://api.open-meteo.com/v1/forecast?latitude=31.2&longitude=121.5&current=temperature_2m')
+        line(`network：${res.status}`)
+      }
+    } catch (error) {
+      line(`${name} 出错：${error.message}`)
+    }
+  }
+})()
+</script>
+</body>
+</html>

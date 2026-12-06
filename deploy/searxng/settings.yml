@@ -1,0 +1,53 @@
+# Atelier metasearch settings. Loopback-only, JSON for the agent.
+# Engines are the ones that answer from this host; broken ones stay listed but
+# disabled with the observed failure so they are cheap to re-test.
+use_default_settings: true
+
+general:
+  instance_name: "Atelier search"
+
+server:
+  secret_key: "overridden by SEARXNG_SECRET"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+  default_lang: "zh-CN"
+  autocomplete: "baidu"
+
+engines:
+  # working (tested)
+  - name: bing
+    disabled: false
+    base_url: https://cn.bing.com
+  - name: 360search
+    disabled: false
+  - name: bing images
+    disabled: false
+    base_url: https://cn.bing.com
+  - name: baidu kaifa
+    disabled: false
+  - name: bilibili
+    disabled: false
+
+  # broken from this host (tested)
+  - name: baidu
+    disabled: true # 安全验证 (captcha) on general search
+  - name: sogou
+    disabled: true # engine crash
+  - name: sogou wechat
+    disabled: true # parsing error
+  - name: quark
+    disabled: true # CAPTCHA
+  - name: duckduckgo
+    disabled: true # timeout
+  - name: wikipedia
+    disabled: true # infobox only, no general results
+  - name: google cse
+    disabled: true # timeout

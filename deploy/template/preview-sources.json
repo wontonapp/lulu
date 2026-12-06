@@ -1,0 +1,65 @@
+{
+  "parents": [
+    {
+      "parent": "http://@@HOST_IP@@:3020",
+      "preview": "http://@@HOST_IP@@:3027"
+    },
+    {
+      "parent": "http://127.0.0.1:3020",
+      "preview": "http://127.0.0.1:3027"
+    },
+    {
+      "parent": "http://localhost:3020",
+      "preview": "http://localhost:3027"
+    },
+    {
+      "parent": "http://atelier.local:3020",
+      "preview": "http://atelier.local:3027"
+    },
+    {
+      "parent": "https://@@APP_HOST@@",
+      "preview": "https://@@PREVIEW_HOST@@",
+      "public": true
+    },
+    {
+      "parent": "https://@@APP_SHORT_HOST@@",
+      "preview": "https://@@PREVIEW_HOST@@",
+      "public": true
+    },
+    {
+      "parent": "https://@@LAN_APP_HOST@@",
+      "preview": "https://@@PREVIEW_HOST@@",
+      "public": true
+    },
+    {
+      "parent": "https://@@FUNNEL_APP_HOST@@",
+      "preview": "https://@@FUNNEL_PREVIEW_HOST@@",
+      "funnel": true
+    },
+    {
+      "parent": "https://@@HOST_IP@@",
+      "preview": "https://@@HOST_IP@@:3025"
+    },
+    {
+      "parent": "https://127.0.0.1",
+      "preview": "https://127.0.0.1:3025"
+    },
+    {
+      "parent": "https://@@PREVIEW_HOST@@",
+      "preview": "https://@@PREVIEW_HOST@@",
+      "public": true
+    },
+    {
+      "parent": "https://@@LAN_PREVIEW_HOST@@",
+      "preview": "https://@@LAN_PREVIEW_HOST@@",
+      "public": true
+    }
+  ],
+  "patterns": [
+    {
+      "host": "*.@@DOMAIN@@",
+      "preview": "https://@@PREVIEW_HOST@@",
+      "public": true
+    }
+  ]
+}

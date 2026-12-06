@@ -1,0 +1,6 @@
+[Unit]
+Description=Atelier health and disk probe (demo)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/atelier/scripts/alert-check.sh

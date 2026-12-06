@@ -1,0 +1,57 @@
+# Sandbox image example: one run, 1 vCPU / 1 GiB, read-only root, tmpfs workspace.
+#
+#   docker compose -f sandbox/compose.yml up --build
+#   curl -s localhost:8788/healthz
+#   curl -s localhost:8080/            # preview server (empty 404 until a page exists)
+#
+# One profile at a time (all three publish the same ports):
+#   docker compose -f sandbox/compose.yml up --build                    # runc
+#   docker compose -f sandbox/compose.yml --profile gvisor up --build   # gVisor
+#   docker compose -f sandbox/compose.yml --profile kata up --build     # Kata
+name: cellar-sandbox
+
+x-sandbox: &sandbox
+  build:
+    context: ..
+    dockerfile: sandbox/Dockerfile
+  read_only: true
+  tmpfs:
+    - /workspace:rw,mode=1777,size=512m
+    - /tmp:rw,mode=1777,size=128m
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+    - seccomp:./seccomp.json
+  pids_limit: 512
+  cpus: "1"
+  mem_limit: 1g
+  init: true
+
+services:
+  sandbox:
+    <<: *sandbox
+    environment:
+      SANDBOX_RUNTIME: runc
+    ports:
+      - "127.0.0.1:8788:8788"
+      - "127.0.0.1:8080:8080"
+
+  sandbox-gvisor:
+    <<: *sandbox
+    profiles: [gvisor]
+    runtime: runsc
+    environment:
+      SANDBOX_RUNTIME: gvisor
+    ports:
+      - "127.0.0.1:8788:8788"
+      - "127.0.0.1:8080:8080"
+
+  sandbox-kata:
+    <<: *sandbox
+    profiles: [kata]
+    runtime: kata-runtime
+    environment:
+      SANDBOX_RUNTIME: kata
+    ports:
+      - "127.0.0.1:8788:8788"
+      - "127.0.0.1:8080:8080"

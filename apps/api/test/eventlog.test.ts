@@ -1,0 +1,92 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { EventLog } from '../src/eventlog.js'
+
+const dirs: string[] = []
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
+})
+
+async function build(): Promise<{ dir: string; log: EventLog }> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'atelier-eventlog-'))
+  dirs.push(dir)
+  return { dir, log: new EventLog(dir) }
+}
+
+function frame(length = 200): string {
+  return 'f'.repeat(length)
+}
+
+describe('event log', () => {
+  it('writes one task in sequence order even when appends overlap', async () => {
+    const { dir, log } = await build()
+    await Promise.all(Array.from({ length: 50 }, (_, index) => log.append('t', 'log', { level: 'info', message: String(index) })))
+    const lines = (await readFile(path.join(dir, 'events', 't.jsonl'), 'utf8')).trim().split('\n')
+    const seqs = lines.map((line) => (JSON.parse(line) as { seq: number }).seq)
+    expect(seqs).toEqual(Array.from({ length: 50 }, (_, index) => index + 1))
+    expect((await log.history('t', 0)).map((event) => event.seq)).toEqual(seqs)
+  })
+
+  it('reports a failed write and still serves the event from memory', async () => {
+    const { dir, log } = await build()
+    await log.append('t', 'log', { level: 'info', message: 'first' })
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await rm(path.join(dir, 'events'), { recursive: true, force: true })
+    await log.append('t', 'log', { level: 'warn', message: 'second' })
+    expect(errors).toHaveBeenCalledTimes(1)
+    expect((await log.history('t', 0)).map((event) => event.payload)).toContainEqual({ level: 'warn', message: 'second' })
+  })
+
+  it('drops the heap copy on release but replays the journal', async () => {
+    const { log } = await build()
+    for (let index = 0; index < 10; index += 1) await log.append('t', 'log', { level: 'info', message: String(index) })
+    log.release('t')
+    expect(log.resident('t')).toBe(0)
+    const events = await log.history('t', 0)
+    expect(events).toHaveLength(10)
+    expect(events.at(-1)?.payload).toEqual({ level: 'info', message: '9' })
+  })
+
+  it('keeps screenshot frames on disk only', async () => {
+    const { log } = await build()
+    for (let index = 0; index < 30; index += 1) await log.append('t', 'log', { level: 'info', message: String(index) })
+    for (let index = 0; index < 200; index += 1) await log.append('t', 'browser.frame', { taskId: 't', mime: 'image/jpeg', data: frame(), url: 'http://x' })
+    expect(log.resident('t')).toBe(30)
+    const events = await log.history('t', 0, undefined, 1_000)
+    expect(events.filter((event) => event.kind === 'browser.frame')).toHaveLength(200)
+  })
+
+  it('bounds the heap tail and still replays older events', async () => {
+    const { log } = await build()
+    for (let index = 0; index < 600; index += 1) await log.append('t', 'log', { level: 'info', message: `${index} ${'x'.repeat(20)}` })
+    expect(log.resident('t')).toBeLessThanOrEqual(400)
+    const events = await log.history('t', 0, undefined, 1_000)
+    expect(events).toHaveLength(600)
+    expect(events[0]?.payload).toEqual({ level: 'info', message: `0 ${'x'.repeat(20)}` })
+  })
+
+  it('replays a middle range from the byte index after a reload', async () => {
+    const { dir, log } = await build()
+    for (let index = 0; index < 1_000; index += 1) await log.append('t', 'log', { level: 'info', message: `${index} ${'多'.repeat(8)}` })
+    const reader = new EventLog(dir)
+    expect((await reader.history('t', 990)).map((event) => event.seq)).toEqual([991, 992, 993, 994, 995, 996, 997, 998, 999, 1_000])
+    expect((await reader.history('t', 990, 995)).map((event) => event.seq)).toEqual([991, 992, 993, 994, 995])
+    expect(await reader.history('t', 1_000)).toEqual([])
+    expect((await reader.history('t', 0, undefined, 3)).map((event) => event.seq)).toEqual([1, 2, 3])
+  })
+
+  it('remembers where each round started', async () => {
+    const { dir, log } = await build()
+    await log.append('t', 'log', { level: 'info', message: 'before' })
+    await log.append('t', 'round.started', { taskId: 't', roundId: 'r1' })
+    await log.append('t', 'log', { level: 'info', message: 'after' })
+    expect(await log.startSeq('t', 'r1')).toBe(2)
+    expect(await log.startSeq('t', 'missing')).toBe(0)
+    expect(await new EventLog(dir).startSeq('t', 'r1')).toBe(2)
+  })
+})

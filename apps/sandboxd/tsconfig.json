@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "types": [
+      "node"
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "@atelier/sandbox": [
+        "../../packages/sandbox/src/index.ts"
+      ],
+      "@cellar/shared": [
+        "../../packages/shared/src/index.ts"
+      ],
+      "@atelier/storage": [
+        "../../packages/storage/src/index.ts"
+      ],
+    }
+  },
+  "include": [
+    "src"
+  ]
+}

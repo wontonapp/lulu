@@ -1,0 +1,58 @@
+import { flushSync } from 'react-dom'
+
+import { api } from '@/lib/api'
+
+interface CreatedChat {
+  chat: { id: string }
+}
+
+interface Pending {
+  promise: Promise<string>
+  id: string | null
+}
+
+let pending: Pending | null = null
+
+/**
+ * A new side chat is created behind an immediate page swap to `/side/new`:
+ * anything typed while the request runs already belongs to that chat, so it
+ * can never land in the conversation the reader came from. The pending entry
+ * stays until the real page has mounted, then the URL is only replaced and
+ * sends follow the new id.
+ */
+export function pendingSideChat(): Promise<string> | null {
+  return pending?.promise ?? null
+}
+
+/** The real page is up; from now on sends use its own id. */
+export function clearSideChat(id: string): void {
+  if (pending?.id === id) pending = null
+}
+
+export function startSideChat(navigate: (to: string, options?: { replace?: boolean }) => void, create?: () => Promise<string>): Promise<string> {
+  // The new page restores this draft key on mount; drop the old one first.
+  try {
+    sessionStorage.removeItem('atelier.draft.new')
+  } catch {
+    // Storage off: the composer state alone carries what was typed.
+  }
+  // A transition would keep the old composer live for a tick; the swap must
+  // land before the reader can type.
+  flushSync(() => navigate('/side/new'))
+  if (!pending) {
+    const request = create ? create() : api<CreatedChat>('/api/agent/chats', { method: 'POST', body: {} }).then((body) => body.chat.id)
+    const entry: Pending = { promise: Promise.resolve(''), id: null }
+    entry.promise = request
+      .then((id) => {
+        entry.id = id
+        navigate(`/side/${id}`, { replace: true })
+        return id
+      })
+      .catch((failure: unknown) => {
+        if (pending === entry) pending = null
+        throw failure
+      })
+    pending = entry
+  }
+  return pending.promise
+}

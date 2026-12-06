@@ -1,0 +1,7 @@
+[
+  {
+    "package": "markitdown-mcp",
+    "below": "0.0.1a5",
+    "constraints": { "pydantic": "<2.12" }
+  }
+]

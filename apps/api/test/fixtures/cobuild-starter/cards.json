@@ -1,0 +1,88 @@
+[
+  {
+    "type": "feature",
+    "title": "核心 1",
+    "goal": "目标 1",
+    "acceptance": "验收 1",
+    "paths": [
+      "public/app.js"
+    ],
+    "core": true,
+    "size": "S"
+  },
+  {
+    "type": "feature",
+    "title": "核心 2",
+    "goal": "目标 2",
+    "acceptance": "验收 2",
+    "paths": [
+      "public/app.js"
+    ],
+    "core": true,
+    "size": "S"
+  },
+  {
+    "type": "feature",
+    "title": "核心 3",
+    "goal": "目标 3",
+    "acceptance": "验收 3",
+    "paths": [
+      "public/app.js"
+    ],
+    "core": true,
+    "size": "S"
+  },
+  {
+    "type": "feature",
+    "title": "核心 4",
+    "goal": "目标 4",
+    "acceptance": "验收 4",
+    "paths": [
+      "public/app.js"
+    ],
+    "core": true,
+    "size": "S"
+  },
+  {
+    "type": "feature",
+    "title": "核心 5",
+    "goal": "目标 5",
+    "acceptance": "验收 5",
+    "paths": [
+      "public/app.js"
+    ],
+    "core": true,
+    "size": "S"
+  },
+  {
+    "type": "feature",
+    "title": "核心 6",
+    "goal": "目标 6",
+    "acceptance": "验收 6",
+    "paths": [
+      "public/app.js"
+    ],
+    "core": true,
+    "size": "S"
+  },
+  {
+    "type": "feature",
+    "title": "公共 1",
+    "goal": "目标 1",
+    "acceptance": "验收 1",
+    "paths": [
+      "public/app.js"
+    ],
+    "size": "S"
+  },
+  {
+    "type": "feature",
+    "title": "公共 2",
+    "goal": "目标 2",
+    "acceptance": "验收 2",
+    "paths": [
+      "public/app.js"
+    ],
+    "size": "S"
+  }
+]

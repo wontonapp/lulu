@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "lib": ["ES2024", "DOM", "DOM.Iterable", "DOM.AsyncIterable"],
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@atelier/storage": ["../../packages/storage/src/index.ts"],
+      "@cellar/shared": ["../../packages/shared/src/index.ts"],
+      "@web/routes": ["../web/src/routes.ts"]
+    }
+  },
+  "include": ["src", "test", "vitest.config.ts"]
+}

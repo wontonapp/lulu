@@ -1,0 +1,2 @@
+#!/opt/node/bin/node
+import "/opt/sandbox/install-client.mjs"

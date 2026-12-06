@@ -1,0 +1,31 @@
+# frpc for the Zing relay. Rendered by frp's env templating; the real values
+# live in ATELIER_FRP_ENV (600) and are only passed with
+# --env-file. Both listeners on the box are loopback-only (see edge/nginx.conf).
+serverAddr = "{{ .Envs.FRP_SERVER_ADDR }}"
+serverPort = {{ .Envs.FRP_SERVER_PORT }}
+loginFailExit = false
+# frps must present a certificate for FRP_SERVER_NAME; the CA file is provided
+# by the relay operator (see frp.env.example). Do not fall back to plain TLS.
+transport.tls.trustedCaFile = "/etc/frp/frps-ca.pem"
+transport.tls.serverName = "{{ .Envs.FRP_SERVER_NAME }}"
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_TOKEN }}"
+
+# frps asks for PROXY protocol v2 so nginx can recover the visitor IP.
+[[proxies]]
+name = "zing-https"
+type = "https"
+customDomains = ["zing.atelier.test", "z.atelier.test", "page.atelier.test"]
+localIP = "127.0.0.1"
+localPort = 3443
+[proxies.transport]
+proxyProtocolVersion = "v2"
+
+[[proxies]]
+name = "zing-http"
+type = "http"
+customDomains = ["zing.atelier.test", "z.atelier.test", "page.atelier.test"]
+localIP = "127.0.0.1"
+localPort = 3080
+[proxies.transport]
+proxyProtocolVersion = "v2"

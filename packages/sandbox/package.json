@@ -1,0 +1,19 @@
+{
+  "name": "@atelier/sandbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared types for the Atelier execution layer (sandboxd).",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  }
+}

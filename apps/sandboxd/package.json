@@ -1,0 +1,33 @@
+{
+  "name": "@atelier/sandboxd",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Atelier execution layer: layered sandboxes, pools, quotas, metrics (loopback HTTP 3022).",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "tsx src/index.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@atelier/sandbox": "0.1.0",
+    "@atelier/storage": "0.1.0",
+    "@cellar/shared": "0.1.0",
+    "@fastify/websocket": "11.3.7",
+    "@pydantic/monty": "1.7.0",
+    "@struktoai/mirage-node": "0.1.0",
+    "dockerode": "5.0.0",
+    "fastify": "5.12.8",
+    "@struktoai/mirage-core": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/dockerode": "4.0.0",
+    "@types/node": "22.20.7",
+    "@types/ws": "^8.18.1",
+    "tsx": "4.23.15",
+    "ws": "^8.18.3",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,635 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+/* Only the Latin faces ship; CJK falls back to the system font. */
+@font-face {
+  font-family: 'Geist Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('@fontsource-variable/geist/files/geist-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: 'Geist Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('@fontsource-variable/geist/files/geist-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Geist Mono Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: 'Geist Mono Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('@fontsource-variable/geist-mono/files/geist-mono-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+@source '../../../node_modules/streamdown/dist/*.js';
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * Zing: the studio the mascots are photographed in. Cool grey surfaces, the
+ * matte charcoal of the step eyes for text and primary actions, and one warm
+ * fur orange (--seal) that only marks live work. Focus is neutral; errors are
+ * crimson and sit well away from the orange.
+ */
+:root {
+  --radius: 0.625rem;
+  --background: oklch(0.972 0.003 262);
+  --foreground: oklch(0.21 0.008 262);
+  --card: oklch(0.995 0.002 262);
+  --card-foreground: oklch(0.21 0.008 262);
+  --popover: oklch(0.998 0.002 262);
+  --popover-foreground: oklch(0.21 0.008 262);
+  --primary: oklch(0.235 0.009 262);
+  --primary-foreground: oklch(0.985 0.002 262);
+  --secondary: oklch(0.938 0.005 262);
+  --secondary-foreground: oklch(0.24 0.009 262);
+  --muted: oklch(0.948 0.004 262);
+  --muted-foreground: oklch(0.5 0.012 262);
+  --accent: oklch(0.93 0.006 262);
+  --accent-foreground: oklch(0.21 0.008 262);
+  --destructive: oklch(0.55 0.2 18);
+  --border: oklch(0.905 0.006 262);
+  --input: oklch(0.87 0.008 262);
+  --ring: oklch(0.45 0.014 262);
+  --seal: oklch(0.575 0.165 47);
+  --seal-foreground: oklch(0.985 0.004 48);
+  --seal-soft: oklch(0.575 0.165 47 / 0.12);
+  --ok: oklch(0.56 0.11 155);
+  --warn: oklch(0.6 0.13 84);
+  /* Small warn text needs more ink than the icon and border tone. */
+  --warn-text: oklch(0.52 0.12 80);
+  --info: oklch(0.555 0.1 248);
+  --unread: oklch(0.56 0.14 262);
+  --chart-1: oklch(0.575 0.165 47);
+  --chart-2: oklch(0.56 0.11 155);
+  --chart-3: oklch(0.555 0.1 248);
+  --chart-4: oklch(0.6 0.13 84);
+  --chart-5: oklch(0.5 0.012 262);
+  /* Interface icon accents, one per meaning group; orange stays reserved for live work. */
+  --icon-chat: #4f8df7;
+  --icon-lulu: #f06fa8;
+  --icon-work: #20b39b;
+  --icon-money: #e9a800;
+  --icon-people: #8b6cf6;
+  --icon-time: #2fae66;
+  --icon-system: #6b7a99;
+  --icon-danger: #e5484d;
+  --sidebar: oklch(0.955 0.004 262);
+  --sidebar-foreground: oklch(0.24 0.009 262);
+  --sidebar-primary: oklch(0.235 0.009 262);
+  --sidebar-primary-foreground: oklch(0.985 0.002 262);
+  --sidebar-accent: oklch(0.918 0.006 262);
+  --sidebar-accent-foreground: oklch(0.21 0.008 262);
+  --sidebar-border: oklch(0.895 0.006 262);
+  /* Secondary text on the sidebar: >=4.5:1 against --sidebar. */
+  --sidebar-muted: oklch(0.45 0.012 262);
+  --sidebar-ring: oklch(0.45 0.014 262);
+  --terminal: oklch(0.19 0.007 262);
+  --terminal-foreground: oklch(0.915 0.005 262);
+  /* Dimmed page behind dialogs and drawers. */
+  --overlay: oklch(0.21 0.01 262 / 0.3);
+  /* Hairline drawn inside pet pictures so their studio backdrop has an edge. */
+  --pet-edge: oklch(0 0 0 / 0.07);
+  /* Three depths only: flat, raised (composer, active segment), floating (popover, dialog). */
+  --elev-1: 0 1px 2px oklch(0.21 0.01 262 / 0.05), 0 4px 14px -4px oklch(0.21 0.01 262 / 0.08);
+  --elev-2: 0 4px 12px oklch(0.21 0.01 262 / 0.06), 0 20px 44px -10px oklch(0.21 0.01 262 / 0.14);
+  accent-color: var(--primary);
+}
+
+.dark {
+  --background: oklch(0.205 0.006 262);
+  --foreground: oklch(0.93 0.004 262);
+  --card: oklch(0.248 0.007 262);
+  --card-foreground: oklch(0.93 0.004 262);
+  --popover: oklch(0.288 0.008 262);
+  --popover-foreground: oklch(0.93 0.004 262);
+  --primary: oklch(0.93 0.004 262);
+  --primary-foreground: oklch(0.2 0.007 262);
+  --secondary: oklch(0.278 0.008 262);
+  --secondary-foreground: oklch(0.93 0.004 262);
+  --muted: oklch(0.232 0.007 262);
+  --muted-foreground: oklch(0.69 0.01 262);
+  --accent: oklch(0.305 0.009 262);
+  --accent-foreground: oklch(0.94 0.004 262);
+  --destructive: oklch(0.68 0.18 18);
+  --border: oklch(0.32 0.008 262);
+  --input: oklch(0.38 0.009 262);
+  --ring: oklch(0.72 0.012 262);
+  --seal: oklch(0.75 0.145 52);
+  --seal-foreground: oklch(0.2 0.02 48);
+  --seal-soft: oklch(0.75 0.145 52 / 0.16);
+  --ok: oklch(0.72 0.115 155);
+  --warn: oklch(0.8 0.125 90);
+  --warn-text: var(--warn);
+  --info: oklch(0.72 0.1 248);
+  --unread: oklch(0.73 0.12 262);
+  --chart-1: oklch(0.75 0.145 52);
+  --chart-2: oklch(0.72 0.115 155);
+  --chart-3: oklch(0.72 0.1 248);
+  --chart-4: oklch(0.8 0.125 90);
+  --chart-5: oklch(0.69 0.01 262);
+  --icon-chat: #7dabff;
+  --icon-lulu: #ff96c2;
+  --icon-work: #4fd6bf;
+  --icon-money: #ffd04d;
+  --icon-people: #a995ff;
+  --icon-time: #5fd38e;
+  --icon-system: #a3b1cc;
+  --icon-danger: #ff7a75;
+  --sidebar: oklch(0.175 0.006 262);
+  --sidebar-foreground: oklch(0.92 0.004 262);
+  --sidebar-primary: oklch(0.93 0.004 262);
+  --sidebar-primary-foreground: oklch(0.2 0.007 262);
+  --sidebar-accent: oklch(0.25 0.008 262);
+  --sidebar-accent-foreground: oklch(0.94 0.004 262);
+  --sidebar-border: oklch(0.27 0.008 262);
+  --sidebar-muted: oklch(0.78 0.01 262);
+  --sidebar-ring: oklch(0.72 0.012 262);
+  --terminal: oklch(0.15 0.005 262);
+  --terminal-foreground: oklch(0.91 0.005 262);
+  --overlay: oklch(0.1 0.005 262 / 0.6);
+  --pet-edge: oklch(1 0 0 / 0.1);
+  --elev-1: 0 2px 8px oklch(0 0 0 / 0.4), 0 8px 20px -6px oklch(0 0 0 / 0.45), inset 0 1px 0 oklch(1 0 0 / 0.05);
+  --elev-2: 0 10px 28px oklch(0 0 0 / 0.45), 0 24px 56px -12px oklch(0 0 0 / 0.6), inset 0 1px 0 oklch(1 0 0 / 0.06);
+}
+
+@theme inline {
+  --font-sans: 'Geist Variable', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
+  /* CJK at 700 reads as a shout next to the Latin face; the heaviest weight is 600. */
+  --font-weight-bold: 600;
+  /* 4 · 6 · 10 · 14 · 16 · 20: badges, small controls, controls, cards, bubbles, composer and dialogs. */
+  --radius-xs: 0.25rem;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 4px);
+  --radius-xl: calc(var(--radius) + 6px);
+  --radius-2xl: calc(var(--radius) + 10px);
+  --radius-3xl: calc(var(--radius) + 14px);
+  --shadow-2xs: 0 0 #0000;
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: var(--elev-1);
+  --shadow-md: var(--elev-1);
+  --shadow-lg: var(--elev-2);
+  --shadow-xl: var(--elev-2);
+  --shadow-2xl: var(--elev-2);
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-seal: var(--seal);
+  --color-seal-foreground: var(--seal-foreground);
+  --color-seal-soft: var(--seal-soft);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --text-color-warn: var(--warn-text);
+  --color-info: var(--info);
+  --color-unread: var(--unread);
+  --color-icon-lulu: var(--icon-lulu);
+  --color-overlay: var(--overlay);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-muted: var(--sidebar-muted);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-terminal: var(--terminal);
+  --color-terminal-foreground: var(--terminal-foreground);
+  /* Live work breathes by opacity only; nothing on the page changes size. */
+  --animate-breathe: breathe 2.4s ease-in-out infinite;
+  @keyframes breathe {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+}
+
+/* The bare `rounded` and `shadow` utilities follow the same scale as the named ones. */
+@utility rounded {
+  border-radius: var(--radius-sm);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: 'ss01', 'cv11';
+    /* Points, counts and timers line up in columns everywhere. */
+    font-variant-numeric: tabular-nums;
+    -webkit-tap-highlight-color: transparent;
+  }
+  ::selection {
+    background: color-mix(in oklch, var(--foreground) 14%, transparent);
+  }
+  /* Line icons carry their own stroke; the runtime keeps sizes as drawn. */
+  /* Two-tone icons shadow with a darker second tone on dark ground instead of going pastel. */
+  .dark .kubai-duotone {
+    --kd-b: color-mix(in srgb, currentColor 58%, #101317);
+  }
+  /* `fill-current` on a line icon means the solid state (star, stop, radio dot). */
+  .kubai-line.fill-current path {
+    fill: currentColor;
+  }
+
+  /*
+   * Native controls. Feature pages still write plain <input>, <select>,
+   * <textarea> and <details>; they are restyled here so none shows the
+   * browser's own chrome.
+   */
+  textarea {
+    resize: none;
+  }
+  input[type='checkbox'],
+  input[type='radio'] {
+    appearance: none;
+    display: inline-grid;
+    place-content: center;
+    flex: none;
+    width: 1rem;
+    height: 1rem;
+    margin: 0;
+    border: 1px solid var(--input);
+    border-radius: 0.3125rem;
+    background: var(--card);
+    vertical-align: -0.1875rem;
+    transition: background-color 140ms, border-color 140ms, box-shadow 140ms;
+    cursor: pointer;
+  }
+  input[type='radio'] {
+    border-radius: 9999px;
+  }
+  input[type='checkbox']::before,
+  input[type='radio']::before {
+    content: '';
+    background: var(--primary-foreground);
+    opacity: 0;
+  }
+  input[type='checkbox']::before {
+    width: 0.75rem;
+    height: 0.75rem;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.3l2.3 2.3 4.7-5'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
+  input[type='radio']::before {
+    width: 0.375rem;
+    height: 0.375rem;
+    border-radius: 9999px;
+  }
+  .dark input[type='checkbox'],
+  .dark input[type='radio'] {
+    border-color: color-mix(in oklab, var(--muted-foreground) 55%, transparent);
+  }
+  input[type='checkbox']:checked,
+  input[type='radio']:checked {
+    border-color: var(--primary);
+    background: var(--primary);
+  }
+  input[type='checkbox']:checked::before,
+  input[type='radio']:checked::before {
+    opacity: 1;
+  }
+  input[type='checkbox']:focus-visible,
+  input[type='radio']:focus-visible,
+  input[type='range']:focus-visible,
+  select:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px color-mix(in oklch, var(--ring) 40%, transparent);
+  }
+  input[type='checkbox']:disabled,
+  input[type='radio']:disabled,
+  input[type='range']:disabled,
+  select:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  /* --range-fill (0–100%) is optional; without it the track is plain. */
+  input[type='range'] {
+    appearance: none;
+    height: 1.25rem;
+    background: transparent;
+    cursor: pointer;
+    border-radius: 9999px;
+  }
+  input[type='range']::-webkit-slider-runnable-track {
+    height: 0.375rem;
+    border-radius: 9999px;
+    background: linear-gradient(to right, var(--primary) var(--range-fill, 0%), var(--accent) var(--range-fill, 0%));
+  }
+  input[type='range']::-moz-range-track {
+    height: 0.375rem;
+    border-radius: 9999px;
+    background: var(--accent);
+  }
+  input[type='range']::-moz-range-progress {
+    height: 0.375rem;
+    border-radius: 9999px;
+    background: var(--primary);
+  }
+  input[type='range']::-webkit-slider-thumb {
+    appearance: none;
+    width: 1.125rem;
+    height: 1.125rem;
+    margin-top: -0.375rem;
+    border: 1.5px solid var(--primary);
+    border-radius: 9999px;
+    background: var(--card);
+    box-shadow: var(--elev-1);
+  }
+  input[type='range']::-moz-range-thumb {
+    width: 1rem;
+    height: 1rem;
+    border: 1.5px solid var(--primary);
+    border-radius: 9999px;
+    background: var(--card);
+    box-shadow: var(--elev-1);
+  }
+
+  select {
+    appearance: none;
+    padding-right: 1.75rem;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23808590' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 1rem;
+    cursor: pointer;
+  }
+  input[type='number'] {
+    appearance: textfield;
+  }
+  input::-webkit-calendar-picker-indicator {
+    opacity: 0.6;
+    cursor: pointer;
+  }
+  input[type='search']::-webkit-search-cancel-button {
+    appearance: none;
+  }
+  .dark input[type='checkbox']:disabled,
+  .dark input[type='radio']:disabled {
+    border-color: var(--muted-foreground);
+  }
+  input[type='number']::-webkit-inner-spin-button,
+  input[type='number']::-webkit-outer-spin-button {
+    appearance: none;
+    margin: 0;
+  }
+
+  /* <details>: our own chevron instead of the browser's triangle. */
+  summary {
+    list-style: none;
+    cursor: pointer;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary:not([data-plain])::before {
+    content: '';
+    display: inline-block;
+    width: 0.875em;
+    height: 0.875em;
+    margin-right: 0.25em;
+    vertical-align: -0.125em;
+    background: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E") center / contain no-repeat;
+    transition: transform 140ms;
+  }
+  details[open] > summary:not([data-plain])::before {
+    transform: rotate(90deg);
+  }
+  summary:hover {
+    color: var(--foreground);
+  }
+  summary:focus-visible {
+    outline: 2px solid color-mix(in oklch, var(--ring) 40%, transparent);
+    outline-offset: 2px;
+    border-radius: 0.25rem;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklch, var(--foreground) 16%, transparent) transparent;
+  }
+}
+
+@layer components {
+  /* Pet pictures carry their own studio backdrop; a hairline inside gives it an edge on any surface. */
+  .pet-frame {
+    position: relative;
+    isolation: isolate;
+  }
+  .pet-frame::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px var(--pet-edge);
+    pointer-events: none;
+  }
+  /* On dark surfaces the bright backdrops glare like stickers; take a little light off. */
+  .dark .pet-frame > :is(img, video) {
+    filter: brightness(0.85) saturate(0.94);
+  }
+  .dark .pet-frame::after {
+    box-shadow: inset 0 0 0 1px var(--pet-edge), inset 0 0 18px oklch(0.14 0.006 262 / 0.25);
+  }
+  .step-eyes-blink {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: step-eyes-blink 2.6s ease-in-out infinite;
+  }
+  @keyframes step-eyes-blink {
+    0%, 91%, 100% { transform: scaleY(1); }
+    95% { transform: scaleY(0.12); }
+  }
+  .hairline-grid {
+    background-image:
+      linear-gradient(to right, var(--border) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+    background-size: 28px 28px;
+  }
+  .md {
+    @apply text-[0.94rem] leading-7;
+    /* Agents paste long signed URLs and paths; break them instead of widening the thread. */
+    overflow-wrap: anywhere;
+  }
+  .md :where(table) {
+    /* Tables scroll sideways instead of breaking every cell mid-word. */
+    overflow-wrap: normal;
+  }
+  .md :where(th, td) {
+    /* Short cells (prices, four-character names) stay on one line on phones. */
+    min-width: 6.5em;
+  }
+  .md :where(th) {
+    white-space: nowrap;
+  }
+  .md :where(p) {
+    @apply my-2;
+  }
+  .md :where(pre) {
+    @apply my-3;
+  }
+  /*
+   * Rows that scroll sideways on phones (section bars, tab rows): no scrollbar,
+   * and the right edge fades while there is more to the right. Without scroll
+   * timelines the row still scrolls; the clipped label is the only hint.
+   */
+  .scroll-hint-x {
+    --scroll-hint: 0px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    mask-image: linear-gradient(to right, #000 calc(100% - var(--scroll-hint)), transparent);
+  }
+  .scroll-hint-x::-webkit-scrollbar {
+    display: none;
+  }
+  @supports (animation-timeline: scroll()) {
+    .scroll-hint-x {
+      animation: scroll-hint-x linear both;
+      animation-timeline: scroll(self inline);
+    }
+    @keyframes scroll-hint-x {
+      0%, 92% { --scroll-hint: 28px; }
+      100% { --scroll-hint: 0px; }
+    }
+  }
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklch, var(--foreground) 16%, transparent) transparent;
+  }
+}
+
+/* New task → task page: the composer glides from the middle to the bottom. */
+::view-transition-group(composer) {
+  animation-duration: 240ms;
+  animation-timing-function: cubic-bezier(0.22, 0.8, 0.24, 1);
+}
+::view-transition-old(composer),
+::view-transition-new(composer) {
+  animation-duration: 240ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(composer),
+  ::view-transition-old(composer),
+  ::view-transition-new(composer) {
+    animation: none;
+  }
+  /* Loops stop and moves become instant; state changes still fade briefly. */
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 120ms !important;
+    transition-property: opacity, color, background-color, border-color, box-shadow !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Gacha open: knob turns, capsule drops in and splits, the result fades in. */
+.gacha-stage {
+  animation: gacha-stage-in 0.15s ease-out both;
+}
+.gacha-knob {
+  animation: gacha-knob 0.5s ease-in-out both;
+}
+.gacha-capsule {
+  animation: gacha-drop 0.55s cubic-bezier(0.25, 0.7, 0.35, 1.25) 0.12s both;
+}
+.gacha-cap-top {
+  animation: gacha-cap-top 0.3s ease-out 1s both;
+}
+.gacha-cap-bottom {
+  animation: gacha-cap-bottom 0.3s ease-out 1s both;
+}
+.gacha-stage-done {
+  animation: none;
+  height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.2s ease 0.15s, height 0.2s ease 0.15s;
+}
+.gacha-reveal {
+  opacity: 0;
+  animation: gacha-reveal 0.25s ease-out 0.1s forwards;
+}
+@keyframes gacha-stage-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes gacha-knob {
+  from { transform: translateX(-50%) rotate(0); }
+  to { transform: translateX(-50%) rotate(360deg); }
+}
+@keyframes gacha-drop {
+  0% { transform: translate(-50%, -130px); opacity: 0; }
+  25% { opacity: 1; }
+  70% { transform: translate(-50%, 3px); }
+  100% { transform: translate(-50%, 0); }
+}
+@keyframes gacha-cap-top {
+  to { transform: translate(-7px, -9px) rotate(-18deg); }
+}
+@keyframes gacha-cap-bottom {
+  to { transform: translate(7px, 5px) rotate(8deg); }
+}
+@keyframes gacha-reveal {
+  from { opacity: 0; transform: scale(0.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gacha-knob,
+  .gacha-capsule,
+  .gacha-cap-top,
+  .gacha-cap-bottom {
+    animation-delay: 0ms !important;
+  }
+  .gacha-stage-done {
+    transition: none;
+  }
+  .gacha-reveal {
+    opacity: 1;
+    animation-delay: 0ms !important;
+  }
+}

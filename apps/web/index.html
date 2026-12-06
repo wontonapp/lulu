@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f5f6f8" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="噜噜 · 内网 Agent 工作台" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="噜噜" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <title>噜噜</title>
+    <script>
+      try {
+        var t = localStorage.getItem('atelier-theme')
+        if (t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches)) document.documentElement.classList.add('dark')
+      } catch (e) {}
+    </script>
+    <style>
+      /* First paint only: the module graph may take seconds on a cold cache. */
+      html { background: #f5f6f8; color: #4b5563; }
+      html.dark { background: #15161a; color: #9ca3af; }
+      #boot { position: fixed; inset: 0; display: grid; place-items: center; }
+      #boot > span { display: flex; align-items: center; gap: 12px; animation: boot-blink 1.6s steps(1, end) infinite; }
+      #boot svg { display: block; }
+      @keyframes boot-blink { 50% { opacity: 0.45; } }
+      @media (prefers-reduced-motion: reduce) { #boot > span { animation: none; } }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div id="boot" aria-hidden="true">
+        <span>
+          <svg viewBox="0 0 24 11" fill="currentColor" width="40" height="18">
+            <path d="M2.9 0H7a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H1a1 1 0 0 1-1-1V3.1a1 1 0 0 1 1-1h.9V1a1 1 0 0 1 1-1Z" />
+            <path d="M2.9 0H7a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H1a1 1 0 0 1-1-1V3.1a1 1 0 0 1 1-1h.9V1a1 1 0 0 1 1-1Z" transform="translate(16 0)" />
+          </svg>
+        </span>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

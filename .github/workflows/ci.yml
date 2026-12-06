@@ -1,0 +1,422 @@
+name: ci
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+# A PR run supersedes its own older run. Queue runs are one per merge SHA and
+# keep running, otherwise a cancelled queue build would look like a failure.
+concurrency:
+  group: ci-${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: 22.20.0
+  # Fixed fast-check seed: a red property run replays exactly. Local and nightly
+  # runs leave it unset and stay random. The failure report carries the seed.
+  FC_SEED: "20251206"
+
+jobs:
+  changes:
+    name: changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      api: ${{ steps.diff.outputs.api }}
+      web: ${{ steps.diff.outputs.web }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: image inputs
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          files=$(git diff --name-only "$BASE_SHA"...HEAD)
+          api=false
+          web=false
+          while IFS= read -r f; do
+            case "$f" in
+              apps/api/*|packages/shared/*|packages/storage/*|apps/web/public/help/*|deploy/preview-sources.json|package.json|package-lock.json|tsconfig.base.json|.dockerignore) api=true ;;
+              apps/web/*|packages/shared/*|package.json|package-lock.json|tsconfig.base.json|.dockerignore) web=true ;;
+            esac
+          done <<<"$files"
+          echo "api=$api" >>"$GITHUB_OUTPUT"
+          echo "web=$web" >>"$GITHUB_OUTPUT"
+
+  typecheck-shared:
+    name: typecheck · shared
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck:shared
+
+  typecheck-storage:
+    name: typecheck · storage
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck:storage
+
+  typecheck-sandboxd:
+    name: typecheck · sandboxd
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck:sandboxd
+
+  typecheck-api:
+    name: typecheck · api
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck:api
+
+  typecheck-web:
+    name: typecheck · web
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck:web
+
+  test-api-1:
+    name: test api · 1/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # funnel-edge runs the real edge config in this image; pull once up front.
+      - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
+      # One worker per shard: four shards fill the four-core runner.
+      - run: npx vitest run --shard=1/4 --maxWorkers=1
+        working-directory: apps/api
+
+  test-api-2:
+    name: test api · 2/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
+      - run: npx vitest run --shard=2/4 --maxWorkers=1
+        working-directory: apps/api
+
+  test-api-3:
+    name: test api · 3/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
+      - run: npx vitest run --shard=3/4 --maxWorkers=1
+        working-directory: apps/api
+
+  test-api-4:
+    name: test api · 4/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: docker pull --quiet nginx:1.30.2-alpine || docker pull --quiet nginx:1.30.2-alpine
+      - run: npx vitest run --shard=4/4 --maxWorkers=1
+        working-directory: apps/api
+
+  test-web:
+    name: test web
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx vitest run --testTimeout=30000
+        working-directory: apps/web
+
+  test-shared-storage:
+    name: test shared + storage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm test -w @cellar/shared
+      - run: npm test -w @atelier/storage
+
+  test-sandboxd:
+    name: test sandboxd
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # gVisor release-20261123.2, amd64 tarball. Bump both together.
+      GVISOR_VERSION: 20261123.2
+      GVISOR_SHA256: 476ad90adc3eb66c825fda773a862510d521bbd06e750329c8367776abe29860
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # Without runsc and the image the Docker-driven tests skip themselves;
+      # dependencies.test.ts turns that into a failure under CI.
+      - name: gVisor
+        run: |
+          set -eux
+          curl -fsSL --retry 3 -o /tmp/gvisor.tar.bz2 \
+            "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/x86_64/gvisor.tar.bz2"
+          echo "${GVISOR_SHA256}  /tmp/gvisor.tar.bz2" | sha256sum -c -
+          mkdir -p /tmp/gvisor
+          python3 -c "import tarfile; tarfile.open('/tmp/gvisor.tar.bz2').extractall('/tmp/gvisor')"
+          sudo install -m 0755 /tmp/gvisor/runsc /usr/local/bin/runsc
+          sudo install -m 0755 /tmp/gvisor/containerd-shim-runsc-v1 /usr/local/bin/
+          sudo mkdir -p /usr/local/bin/gvisor-bin
+          sudo cp -a /tmp/gvisor/gvisor-bin/. /usr/local/bin/gvisor-bin/
+          sudo python3 - <<'EOF'
+          import json, pathlib
+          path = pathlib.Path('/etc/docker/daemon.json')
+          config = json.loads(path.read_text()) if path.exists() else {}
+          config.setdefault('runtimes', {})['runsc'] = {'path': '/usr/local/bin/runsc'}
+          path.write_text(json.dumps(config))
+          EOF
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}' | jq -e 'has("runsc")'
+      - uses: docker/setup-buildx-action@v3
+      - name: sandbox image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: sandbox/Dockerfile
+          push: false
+          load: true
+          tags: demo-atelier-sandbox:dev
+          # sandbox-image.yml is the only writer of this scope.
+          cache-from: type=gha,scope=sandbox
+      - run: npx vitest run
+        working-directory: apps/sandboxd
+        env:
+          SANDBOX_RUNTIME_L1: runsc
+          SANDBOX_RUNTIME_L2: runsc
+
+  deploy:
+    name: deploy config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: dependencies
+        run: |
+          missing=
+          command -v sqlite3 >/dev/null || missing="$missing sqlite3"
+          command -v shellcheck >/dev/null || missing="$missing shellcheck"
+          if [ -n "$missing" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq $missing
+          fi
+      - name: syntax
+        run: node --check deploy/preview-gate.mjs
+      - name: gate selftest
+        run: node deploy/preview-gate.selftest.mjs
+      - name: picker test
+        run: node deploy/preview-gate.pick.test.mjs
+      - name: systemd units
+        run: |
+          for unit in deploy/systemd/*.service deploy/systemd/*.timer; do systemd-analyze verify "$unit"; done
+      # up-recover drives the real up.sh with npm stubbed, so the rehearsal
+      # needs apps/api/dist.
+      - name: api build
+        run: npm run build -w @cellar/shared && npm run build -w @atelier/storage && npm run build -w @cellar/api
+      - name: deploy script tests
+        run: |
+          for test in drain-api busy-check ops-scripts deploy-order edge-ports backup alert up-recover; do bash "scripts/$test.test.sh"; done
+      - name: shellcheck
+        run: find deploy -name '*.sh' -print0 | xargs -0 shellcheck -S warning
+
+  images:
+    name: image · ${{ matrix.name }}
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api
+            scope: api
+            file: apps/api/Dockerfile
+          - name: web
+            scope: web
+            file: apps/web/Dockerfile
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      # The sandbox image is built and tested by test-sandboxd already.
+      - if: needs.changes.outputs[matrix.scope] == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          push: false
+          load: false
+          cache-from: type=gha,scope=${{ matrix.scope }}
+          cache-to: type=gha,scope=${{ matrix.scope }},mode=max
+
+  # Merge queue and branch protection require this name only. Every expected
+  # job is listed and checked by name: an empty needs result, a skip or a
+  # cancellation is red.
+  gate:
+    name: gate
+    if: always()
+    needs:
+      - changes
+      - typecheck-shared
+      - typecheck-storage
+      - typecheck-sandboxd
+      - typecheck-api
+      - typecheck-web
+      - test-api-1
+      - test-api-2
+      - test-api-3
+      - test-api-4
+      - test-web
+      - test-shared-storage
+      - test-sandboxd
+      - deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: every required job passed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          TYPECHECK_SHARED: ${{ needs.typecheck-shared.result }}
+          TYPECHECK_STORAGE: ${{ needs.typecheck-storage.result }}
+          TYPECHECK_SANDBOXD: ${{ needs.typecheck-sandboxd.result }}
+          TYPECHECK_API: ${{ needs.typecheck-api.result }}
+          TYPECHECK_WEB: ${{ needs.typecheck-web.result }}
+          TEST_API_1: ${{ needs.test-api-1.result }}
+          TEST_API_2: ${{ needs.test-api-2.result }}
+          TEST_API_3: ${{ needs.test-api-3.result }}
+          TEST_API_4: ${{ needs.test-api-4.result }}
+          TEST_WEB: ${{ needs.test-web.result }}
+          TEST_SHARED_STORAGE: ${{ needs.test-shared-storage.result }}
+          TEST_SANDBOXD: ${{ needs.test-sandboxd.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+        run: |
+          fail=0
+          for entry in \
+            "changes:$CHANGES" \
+            "typecheck-shared:$TYPECHECK_SHARED" \
+            "typecheck-storage:$TYPECHECK_STORAGE" \
+            "typecheck-sandboxd:$TYPECHECK_SANDBOXD" \
+            "typecheck-api:$TYPECHECK_API" \
+            "typecheck-web:$TYPECHECK_WEB" \
+            "test-api-1:$TEST_API_1" \
+            "test-api-2:$TEST_API_2" \
+            "test-api-3:$TEST_API_3" \
+            "test-api-4:$TEST_API_4" \
+            "test-web:$TEST_WEB" \
+            "test-shared-storage:$TEST_SHARED_STORAGE" \
+            "test-sandboxd:$TEST_SANDBOXD" \
+            "deploy:$DEPLOY"; do
+            name=${entry%%:*}
+            result=${entry#*:}
+            if [ "$result" != success ]; then
+              echo "$name: ${result:-empty}"
+              fail=1
+            fi
+          done
+          [ "$fail" = 0 ]

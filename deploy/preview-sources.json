@@ -1,0 +1,65 @@
+{
+  "parents": [
+    {
+      "parent": "http://192.0.2.10:3020",
+      "preview": "http://192.0.2.10:3027"
+    },
+    {
+      "parent": "http://127.0.0.1:3020",
+      "preview": "http://127.0.0.1:3027"
+    },
+    {
+      "parent": "http://localhost:3020",
+      "preview": "http://localhost:3027"
+    },
+    {
+      "parent": "http://atelier.local:3020",
+      "preview": "http://atelier.local:3027"
+    },
+    {
+      "parent": "https://zing.atelier.test",
+      "preview": "https://page.atelier.test",
+      "public": true
+    },
+    {
+      "parent": "https://z.atelier.test",
+      "preview": "https://page.atelier.test",
+      "public": true
+    },
+    {
+      "parent": "https://lan.zing.atelier.test",
+      "preview": "https://page.atelier.test",
+      "public": true
+    },
+    {
+      "parent": "https://funnel-app.atelier.test",
+      "preview": "https://funnel-view.atelier.test",
+      "funnel": true
+    },
+    {
+      "parent": "https://192.0.2.10",
+      "preview": "https://192.0.2.10:3025"
+    },
+    {
+      "parent": "https://127.0.0.1",
+      "preview": "https://127.0.0.1:3025"
+    },
+    {
+      "parent": "https://page.atelier.test",
+      "preview": "https://page.atelier.test",
+      "public": true
+    },
+    {
+      "parent": "https://lan.page.atelier.test",
+      "preview": "https://lan.page.atelier.test",
+      "public": true
+    }
+  ],
+  "patterns": [
+    {
+      "host": "*.atelier.test",
+      "preview": "https://page.atelier.test",
+      "public": true
+    }
+  ]
+}

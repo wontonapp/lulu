@@ -1,0 +1,2441 @@
+import { execFile } from 'node:child_process'
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { promisify } from 'node:util'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { buildApp, type BuiltApp } from '../src/app.js'
+
+// These boot full apps; a loaded box can stretch a single case past 30s.
+vi.setConfig({ testTimeout: 60_000 })
+
+const state = { delay: 20, db: null as null | { task(id: string): { agent_check?: number } | undefined }, mode: 'finish' as 'finish' | 'ask' | 'plain' | 'throw' | 'summaried', hitLimit: false, reply: '', chunks: [] as string[], summary: '', calls: 0, tools: [] as string[], visitor: false }
+
+vi.mock('../src/agent.js', () => ({
+  buildTools: (context: { visitor?: boolean }) => {
+    state.visitor = context.visitor === true
+    return state.visitor ? { 'web.search': {} } : { 'task.dispatch': {}, 'web.search': {}, 'shell.run': {} }
+  },
+  classifyError: () => 'tool_failed',
+  runTurn: async ({ taskId, hooks, tools }: { taskId: string; hooks: { signal: AbortSignal; assistantToken(text: string): Promise<void>; setFinished(summary: string): void; setWaiting(): void }; tools: Record<string, unknown> }) => {
+    // The agent-check timer runs its own turns; those do not belong to a test.
+    if (state.db?.task(taskId)?.agent_check !== 1) state.calls += 1
+    state.tools = Object.keys(tools)
+    if (state.mode === 'throw') throw new Error('stub model exploded')
+    if (!hooks.signal.aborted) {
+      await Promise.race([
+        new Promise((resolve) => setTimeout(resolve, state.delay)),
+        new Promise((resolve) => hooks.signal.addEventListener('abort', resolve, { once: true })),
+      ])
+    }
+    if (hooks.signal.aborted) throw new Error('aborted')
+    if (state.mode === 'ask') hooks.setWaiting()
+    else if (!state.hitLimit && state.mode !== 'plain') hooks.setFinished(state.summary || 'done')
+    for (const chunk of state.chunks) await hooks.assistantToken(chunk)
+    if (state.reply) await hooks.assistantToken(state.reply)
+    return { status: state.mode === 'ask' ? 'waiting_user' : 'done', hitLimit: state.hitLimit, usage: { inputTokens: 1, outputTokens: 1 } }
+  },
+}))
+
+import type { Pusher } from '../src/push.js'
+
+const closers: (() => Promise<void>)[] = []
+const apps: BuiltApp[] = []
+
+async function harness(options: { concurrent?: number; push?: Pusher; context?: import('../src/context.js').ContextBudget; summarizer?: import('../src/context.js').Summarizer; config?: Record<string, unknown> } = {}): Promise<{
+  built: BuiltApp
+  cookie: string
+  admin: string
+  dir: string
+}> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'atelier-api-tasks-'))
+  const passwordFile = path.join(dir, 'admin-password')
+  await writeFile(passwordFile, 'admin-password-1')
+  const built = await buildApp({
+    config: {
+      dataDir: path.join(dir, 'data'),
+      storageRoot: path.join(dir, 'storage'),
+      artifactsDir: path.join(dir, 'artifacts'),
+      dbPath: path.join(dir, 'test.db'),
+      sessionSecret: 'test-session-secret',
+      previewSecret: 'test-preview-secret',
+      apiKey: 'test-ops-key',
+      adminPasswordFile: passwordFile,
+      defaultQuota: { maxConcurrentTasks: options.concurrent ?? 2, maxStorageBytes: 1024 ** 3, maxCpu: 2, maxMemoryMb: 1024 },
+      modelApiKey: 'test',
+      ...(options.config ?? {}),
+    },
+    logger: false,
+    ...(options.push ? { push: options.push } : {}),
+    ...(options.context ? { context: options.context } : {}),
+    ...(options.summarizer ? { contextSummarizer: options.summarizer } : {}),
+  })
+  state.db = built.db
+  await built.app.ready()
+  apps.push(built)
+  closers.push(async () => {
+    await built.app.close().catch(() => undefined)
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const login = await built.app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    payload: { username: 'admin', password: 'admin-password-1' },
+  })
+  const cookie = cookieOf(login.headers['set-cookie'])
+  return { built, cookie, admin: cookie, dir }
+}
+
+function cookieOf(header: string | string[] | undefined): string {
+  const raw = Array.isArray(header) ? header[0] : header
+  return (raw ?? '').split(';')[0] ?? ''
+}
+
+async function loginAs(built: BuiltApp, username: string, password: string): Promise<string> {
+  const response = await built.app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password } })
+  expect(response.statusCode).toBe(200)
+  return cookieOf(response.headers['set-cookie'])
+}
+
+async function createUser(built: BuiltApp, adminCookie: string, username: string, concurrent = 2): Promise<string> {
+  const response = await built.app.inject({
+    method: 'POST',
+    url: '/api/auth/register',
+    headers: { cookie: adminCookie },
+    payload: { username, password: 'password-123' },
+  })
+  expect(response.statusCode).toBe(201)
+  built.db.updateUser(response.json().user.id, {
+    quota: { maxConcurrentTasks: concurrent, maxStorageBytes: 1024 ** 3, maxCpu: 2, maxMemoryMb: 1024 },
+  })
+  return loginAs(built, username, 'password-123')
+}
+
+async function waitFor(check: () => Promise<boolean>, ms = 20_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (await check()) return
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error('condition not reached')
+}
+
+const runFile = promisify(execFile)
+
+async function zipNames(file: string): Promise<string[]> {
+  const { stdout } = await runFile('unzip', ['-Z1', file])
+  return stdout.trim().split('\n')
+}
+
+async function zipText(file: string, entry: string): Promise<string> {
+  return (await runFile('unzip', ['-p', file, entry])).stdout
+}
+
+afterEach(async () => {
+  for (const close of closers.splice(0)) await close()
+  apps.length = 0
+})
+
+beforeEach(() => {
+  state.delay = 20
+  state.mode = 'finish'
+  state.hitLimit = false
+  state.reply = ''
+  state.chunks = []
+  state.calls = 0
+  state.tools = []
+  state.visitor = false
+})
+describe('accounts and isolation', () => {
+  it('rejects anonymous task access and hides other users tasks', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'hello' },
+    })
+    expect(created.statusCode).toBe(201)
+    const taskId = created.json().task.id as string
+
+    const anonymous = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}` })
+    expect(anonymous.statusCode).toBe(401)
+
+    const foreign = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: bob } })
+    expect(foreign.statusCode).toBe(404)
+
+    const own = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+    expect(own.statusCode).toBe(200)
+  })
+
+  it('lets anyone register without an admin', async () => {
+    const { built } = await harness()
+    const response = await built.app.inject({
+      method: 'POST',
+      url: '/api/auth/register',
+      payload: { username: 'carol', password: 'password-123' },
+    })
+    expect(response.statusCode).toBe(201)
+    expect((await built.app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'carol', password: 'password-123' } })).statusCode).toBe(200)
+  })
+})
+
+describe('queue', () => {
+  it('runs side chats in parallel above the old concurrent quota', async () => {
+    state.delay = 120
+    const { built, admin } = await harness({ concurrent: 1 })
+    const alice = await createUser(built, admin, 'alice', 1)
+
+    const first = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'first' },
+    })
+    expect(first.statusCode).toBe(201)
+
+    const second = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'second' },
+    })
+    expect(second.statusCode).toBe(201)
+    expect(second.json().task.status).toBe('running')
+
+    const secondId = second.json().task.id as string
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${secondId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'running' || response.json().task.status === 'done'
+    })
+
+    const list = await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { cookie: alice } })
+    const statuses = (list.json().tasks as { status: string }[]).map((task) => task.status)
+    expect(statuses.every((status) => status === 'done' || status === 'running')).toBe(true)
+  })
+})
+
+describe('graceful drain', () => {
+  it('finishes the running task and only queues new submissions', async () => {
+    state.delay = 400
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'finish this turn' },
+    })
+    const first = created.json().task.id as string
+    await waitFor(async () => built.db.task(first)?.status === 'running')
+
+    built.tasks.beginDrain()
+    const drain = built.tasks.drain(5_000)
+    const second = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'queued during the deploy' },
+    })
+    const queued = second.json().task.id as string
+    expect(second.json().task.status).toBe('queued')
+
+    expect(await drain).toBe(false)
+    expect(built.db.task(first)?.status).toBe('done')
+    expect(built.db.task(queued)?.status).toBe('queued')
+    expect(state.calls).toBe(1)
+
+    built.tasks.recover()
+    await waitFor(async () => built.db.task(queued)?.status === 'done')
+  })
+
+  it('aborts on timeout, resumes once, and leaves the second interruption to the user', async () => {
+    state.delay = 5_000
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'survive two restarts' },
+    })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+
+    built.tasks.beginDrain()
+    const timeoutHit = await built.tasks.drain(30)
+    expect(timeoutHit).toBe(true)
+    built.tasks.forceStopForShutdown()
+    await waitFor(async () => built.db.task(taskId)?.status === 'interrupted')
+    expect(built.db.task(taskId)?.interrupted_by).toBe('shutdown')
+
+    state.delay = 50
+    built.tasks.recover()
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+    expect(built.db.task(taskId)?.auto_resumed).toBe(1)
+    expect(state.calls).toBe(2)
+    const events = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie: alice } })
+    expect((events.json().events as { kind: string }[]).some((event) => event.kind === 'task.notice')).toBe(true)
+
+    state.delay = 5_000
+    await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${taskId}/messages`,
+      headers: { cookie: alice },
+      payload: { text: 'one more turn' },
+    })
+    // The message marks the card running at once; the runner starts a beat later.
+    await waitFor(async () => built.tasks.busy(taskId))
+    expect(await built.tasks.drain(30)).toBe(true)
+    built.tasks.forceStopForShutdown()
+    await waitFor(async () => built.db.task(taskId)?.status === 'interrupted')
+
+    built.tasks.recover()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(built.db.task(taskId)?.status).toBe('interrupted')
+    expect(state.calls).toBe(3)
+  })
+
+  it('does not resume a task the user stopped', async () => {
+    state.delay = 5_000
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'stop me' },
+    })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+    const stopResponse = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/stop`, headers: { cookie: alice } })
+    await waitFor(async () => built.db.task(taskId)?.status === 'cancelled')
+
+    built.tasks.beginDrain()
+    await built.tasks.drain(1_000)
+    built.tasks.recover()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(built.db.task(taskId)?.status).toBe('cancelled')
+    expect(state.calls).toBe(1)
+  })
+
+  it('notifies a scheduled task once after auto-resuming it', async () => {
+    state.delay = 5_000
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const userId = built.db.userByUsername('alice')!.id
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'scheduled run' },
+    })
+    const taskId = created.json().task.id as string
+    built.db.createSchedule({
+      id: 's1',
+      userId,
+      title: '每天早报',
+      prompt: 'scheduled run',
+      attachments: [],
+      cron: '0 9 * * *',
+      timezone: 'Asia/Shanghai',
+      nextRunAt: null,
+    })
+    built.db.addScheduleRun({ id: 'r1', scheduleId: 's1', scheduledFor: Date.now(), status: 'created', trigger: 'schedule', taskId })
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+
+    built.tasks.beginDrain()
+    expect(await built.tasks.drain(30)).toBe(true)
+    built.tasks.forceStopForShutdown()
+    await waitFor(async () => built.db.task(taskId)?.status === 'interrupted')
+
+    state.delay = 20
+    built.tasks.recover((task) => {
+      const run = built.db.scheduleRunForTask(task.id)!
+      const schedule = built.db.schedule(run.schedule_id)!
+      built.tasks.onSettled(task.id, (settled) => built.notifier.notifyScheduledTask(settled, schedule.id, schedule.title))
+    })
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+    await waitFor(async () => built.db.notifications(userId, 100).some((row) => row.kind === 'schedule_done'))
+
+    const kinds = built.db.notifications(userId, 100).map((row) => row.kind)
+    expect(kinds.filter((kind) => kind === 'schedule_done')).toHaveLength(1)
+    expect(kinds).not.toContain('task_done')
+  })
+})
+
+describe('share', () => {
+  it('serves a shared task read-only to another signed-in user', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'shared' },
+    })
+    const taskId = created.json().task.id as string
+    const share = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: alice } })
+    expect(share.statusCode).toBe(200)
+    const token = share.json().token as string
+
+    const view = await built.app.inject({ method: 'GET', url: `/api/shared/${token}`, headers: { cookie: bob } })
+    expect(view.statusCode).toBe(200)
+    expect(view.json().task.id).toBe(taskId)
+    expect(view.json().task.status).toBeDefined()
+    expect(view.json().steps).toEqual(expect.any(Array))
+    expect(view.json().deliverables.every((item: { path?: string; download?: string }) => item.path === undefined && item.download?.startsWith('/api/deliverables/')))
+      .toBe(true)
+  })
+
+  it('lets only project writers create links and revokes a removed member’s links', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const project = await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '共享项目' } })
+    const projectId = project.json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${projectId}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'read' } })
+
+    const createTask = async (prompt: string, cookie: string): Promise<string> => {
+      const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie }, payload: { prompt, projectId } })
+      return created.json().task.id as string
+    }
+    const aliceTask = await createTask('alice 的任务', alice)
+    const sharedTask = await createTask('另一个 alice 的任务', alice)
+
+    const readOnly = await built.app.inject({ method: 'POST', url: `/api/tasks/${sharedTask}/share`, headers: { cookie: bob } })
+    expect(readOnly.statusCode).toBe(403)
+
+    await built.app.inject({ method: 'PATCH', url: `/api/projects/${projectId}/members/${built.db.userByUsername('bob')!.id}`, headers: { cookie: alice }, payload: { access: 'edit' } })
+    const bobShare = await built.app.inject({ method: 'POST', url: `/api/tasks/${sharedTask}/share`, headers: { cookie: bob } })
+    expect(bobShare.statusCode).toBe(200)
+    const bobToken = bobShare.json().token as string
+    const aliceShare = await built.app.inject({ method: 'POST', url: `/api/tasks/${aliceTask}/share`, headers: { cookie: alice } })
+    expect(aliceShare.statusCode).toBe(200)
+    const aliceToken = aliceShare.json().token as string
+
+    const removed = await built.app.inject({ method: 'DELETE', url: `/api/projects/${projectId}/members/${built.db.userByUsername('bob')!.id}`, headers: { cookie: alice } })
+    expect(removed.statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${bobToken}`, headers: { cookie: alice } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${aliceToken}`, headers: { cookie: alice } })).statusCode).toBe(200)
+  })
+
+  it('hides tokens from read-only members and answers their share attempt with 403', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const project = (await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '只读' } })).json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${project}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'read' } })
+    const taskId = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '看就行', projectId: project } })).json().task.id as string
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: alice } })
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: bob } })
+    expect(detail.statusCode).toBe(200)
+    expect(detail.json().share).toBeUndefined()
+    const denied = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })
+    expect(denied.statusCode).toBe(403)
+    expect(denied.json().error.code).toBe('read_only')
+  })
+
+  it('reuses own links; members revoke only theirs and the owner can revoke all', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const project = (await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '分享' } })).json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${project}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'edit' } })
+    const taskId = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '共享', projectId: project } })).json().task.id as string
+
+    const ownerToken = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: alice } })).json().token as string
+    expect((await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: alice } })).json().token).toBe(ownerToken)
+    const memberToken = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })).json().token as string
+    expect(memberToken).not.toBe(ownerToken)
+    expect((await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })).json().token).toBe(memberToken)
+
+    expect((await built.app.inject({ method: 'DELETE', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${memberToken}`, headers: { cookie: bob } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${ownerToken}`, headers: { cookie: bob } })).statusCode).toBe(200)
+
+    const second = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })).json().token as string
+    expect((await built.app.inject({ method: 'DELETE', url: `/api/tasks/${taskId}/share?all=1`, headers: { cookie: bob } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${second}`, headers: { cookie: bob } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${ownerToken}`, headers: { cookie: bob } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'DELETE', url: `/api/tasks/${taskId}/share?all=1`, headers: { cookie: alice } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${second}`, headers: { cookie: bob } })).statusCode).toBe(404)
+  })
+
+  it('revokes an editor link on demotion and on project deletion, keeping the owner link', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const project = (await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '降级' } })).json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${project}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'edit' } })
+    const taskId = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '降级', projectId: project } })).json().task.id as string
+    const bobToken = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })).json().token as string
+    const aliceToken = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: alice } })).json().token as string
+
+    await built.app.inject({ method: 'PATCH', url: `/api/projects/${project}/members/${built.db.userByUsername('bob')!.id}`, headers: { cookie: alice }, payload: { access: 'read' } })
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${bobToken}`, headers: { cookie: alice } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${aliceToken}`, headers: { cookie: alice } })).statusCode).toBe(200)
+
+    await built.app.inject({ method: 'PATCH', url: `/api/projects/${project}/members/${built.db.userByUsername('bob')!.id}`, headers: { cookie: alice }, payload: { access: 'edit' } })
+    await built.app.inject({ method: 'DELETE', url: `/api/projects/${project}`, headers: { cookie: alice } })
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${bobToken}`, headers: { cookie: alice } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${aliceToken}`, headers: { cookie: alice } })).statusCode).toBe(200)
+  })
+
+  it('revokes a disabled creator link', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const project = (await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '停用' } })).json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${project}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'edit' } })
+    const taskId = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '停用', projectId: project } })).json().task.id as string
+    const token = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })).json().token as string
+    await built.app.inject({ method: 'PATCH', url: `/api/admin/users/${built.db.userByUsername('bob')!.id}`, headers: { cookie: admin }, payload: { disabled: true } })
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${token}`, headers: { cookie: alice } })).statusCode).toBe(404)
+  })
+
+  it('keeps a removed member’s own-task link and checks the token on deliverable downloads', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const carol = await createUser(built, admin, 'carol')
+    const project = (await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '移出' } })).json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${project}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'edit' } })
+    const bobTask = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: bob }, payload: { prompt: 'bob 自己的任务', projectId: project } })).json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.userByUsername('bob')!.id, bobTask)
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, 'out.txt'), 'hello')
+    await waitFor(async () => built.db.task(bobTask)?.status === 'done')
+    const delivered = await built.app.inject({ method: 'POST', url: `/api/tasks/${bobTask}/deliverables`, headers: { cookie: bob }, payload: { paths: ['out.txt'] } })
+    expect(delivered.statusCode).toBe(201)
+    const deliverableId = built.db.deliverables(bobTask)[0]!.id
+    const bobToken = (await built.app.inject({ method: 'POST', url: `/api/tasks/${bobTask}/share`, headers: { cookie: bob } })).json().token as string
+
+    await built.app.inject({ method: 'DELETE', url: `/api/projects/${project}/members/${built.db.userByUsername('bob')!.id}`, headers: { cookie: alice } })
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${bobToken}`, headers: { cookie: alice } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'GET', url: `/api/deliverables/id/${deliverableId}/download`, headers: { cookie: carol } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/deliverables/id/${deliverableId}/download?token=${bobToken}`, headers: { cookie: carol } })).statusCode).toBe(200)
+    // The other by-id route (no /id/ segment) must carry and verify the token too.
+    expect((await built.app.inject({ method: 'GET', url: `/api/deliverables/${deliverableId}/download`, headers: { cookie: carol } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/deliverables/${deliverableId}/download?token=${bobToken}`, headers: { cookie: carol } })).statusCode).toBe(200)
+    const shared = await built.app.inject({ method: 'GET', url: `/api/shared/${bobToken}`, headers: { cookie: carol } })
+    expect(shared.json().share).toBeUndefined()
+    expect(shared.json().steps[0]?.args).toBeUndefined()
+    expect(shared.json().deliverables[0].download).toContain(`token=${bobToken}`)
+  })
+
+  it('serves an ops-created link (ops is not a users row)', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const taskId = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'ops 分享' } })).json().task.id as string
+    const ops = { 'x-api-key': built.config.apiKey }
+    const share = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: ops })
+    expect(share.statusCode, share.body).toBe(200)
+    const token = share.json().token as string
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${token}`, headers: { cookie: alice } })).statusCode).toBe(200)
+  })
+
+  it('rejects a revoked token on the deliverable download while another link stays valid', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const carol = await createUser(built, admin, 'carol')
+    const project = (await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '撤回下载' } })).json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${project}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'edit' } })
+    const taskId = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '撤回', projectId: project } })).json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.userByUsername('alice')!.id, taskId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, 'out.txt'), 'x')
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/deliverables`, headers: { cookie: alice }, payload: { paths: ['out.txt'] } })
+    const deliverableId = built.db.deliverables(taskId)[0]!.id
+    const bobToken = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: bob } })).json().token as string
+    const aliceToken = (await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: alice } })).json().token as string
+    await built.app.inject({ method: 'PATCH', url: `/api/projects/${project}/members/${built.db.userByUsername('bob')!.id}`, headers: { cookie: alice }, payload: { access: 'read' } })
+    expect((await built.app.inject({ method: 'GET', url: `/api/deliverables/${deliverableId}/download?token=${bobToken}`, headers: { cookie: carol } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/deliverables/${deliverableId}/download?token=${aliceToken}`, headers: { cookie: carol } })).statusCode).toBe(200)
+  })
+
+  it('keeps task routes closed to anonymous shared readers', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'x' },
+    })
+    const taskId = created.json().task.id as string
+    const share = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/share`, headers: { cookie: alice } })
+    const token = share.json().token as string
+    const anonymous = await built.app.inject({ method: 'GET', url: `/api/shared/${token}` })
+    expect(anonymous.statusCode).toBe(401)
+  })
+})
+
+describe('deliverables', () => {
+  it('registers the newest artefact when the model forgets to deliver', async () => {
+    state.delay = 250
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'write a report' },
+    })
+    const taskId = created.json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.userByUsername('alice')!.id, taskId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, 'report.md'), '# report\n')
+
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'done'
+    })
+
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+    expect(detail.json().deliverables.map((item: { name: string }) => item.name)).toEqual(['report.md'])
+  })
+
+  it('skips an outside link when auto-delivering', async () => {
+    state.delay = 250
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'write a report' },
+    })
+    const taskId = created.json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.userByUsername('alice')!.id, taskId)
+    await mkdir(dir, { recursive: true })
+    const outside = path.join(built.config.dataDir, 'canary-auto.md')
+    await mkdir(path.dirname(outside), { recursive: true })
+    await writeFile(outside, 'CANARY-AUTO\n')
+    await symlink(outside, path.join(dir, 'leak.md'))
+
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'done'
+    })
+
+    expect(built.db.deliverables(taskId)).toHaveLength(0)
+    const log = await built.tasks.deps.log.history(taskId, 0)
+    expect(log.some((event) => event.kind === 'log' && event.payload.message.includes('leak.md'))).toBe(true)
+  })
+
+  it('auto-delivers a link that stays inside as the target file', async () => {
+    state.delay = 250
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'write a report' },
+    })
+    const taskId = created.json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.userByUsername('alice')!.id, taskId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, 'real.md'), 'INSIDE\n')
+    await symlink(path.join(dir, 'real.md'), path.join(dir, 'alias.md'))
+
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'done'
+    })
+
+    const [deliverable] = built.db.deliverables(taskId)
+    expect((await lstat(deliverable!.path)).isFile()).toBe(true)
+    expect(await readFile(deliverable!.path, 'utf8')).toBe('INSIDE\n')
+  })
+
+  it('skips an outside-link deliverable via the tasks route', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.delay = 10
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'deliver it' },
+    })
+    const id = created.json().task.id as string
+    const ownerId = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(ownerId, id)
+    await mkdir(dir, { recursive: true })
+    const outside = path.join(built.config.dataDir, 'canary-route.txt')
+    await mkdir(path.dirname(outside), { recursive: true })
+    await writeFile(outside, 'CANARY-ROUTE\n')
+    await symlink(outside, path.join(dir, 'leak.txt'))
+
+    const published = await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${id}/deliverables`,
+      headers: { cookie: alice },
+      payload: { paths: ['leak.txt'] },
+    })
+    expect(published.statusCode, published.body).toBe(201)
+    expect(published.json().deliverables).toEqual([])
+    const files = await readdir(path.join(built.config.storageRoot, 'deliverables', id)).catch(() => [])
+    expect(files.filter((name) => name !== 'manifest.json')).toEqual([])
+  })
+
+  it('publishes regular files and skips symlinks in public/', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.delay = 10
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'preview it' },
+    })
+    const id = created.json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    const archived = (file: string): string => {
+      const page = built.db.pageByTask(id)!
+      return path.join(built.config.artifactsDir, 'pages', page.id, `v${page.current_version}`, file)
+    }
+    await mkdir(path.join(dir, 'public'), { recursive: true })
+    await writeFile(path.join(dir, 'public', 'real.html'), '<h1>INSIDE</h1>')
+    const real = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/preview`, headers: { cookie: alice }, payload: { file: 'real.html' } })
+    expect(real.statusCode, real.body).toBe(200)
+    expect(await readFile(archived('real.html'), 'utf8')).toBe('<h1>INSIDE</h1>')
+
+    // An inside link is served by the workspace but not archived.
+    await symlink(path.join(dir, 'public', 'real.html'), path.join(dir, 'public', 'inside-link.html'))
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/preview`, headers: { cookie: alice }, payload: { file: 'inside-link.html' } })
+    expect(await lstat(archived('inside-link.html')).catch(() => null)).toBeNull()
+
+    const outside = path.join(built.config.dataDir, 'canary-preview.html')
+    await writeFile(outside, '<h1>HOST</h1>')
+    await symlink(outside, path.join(dir, 'public', 'outside.html'))
+    const published = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/preview`, headers: { cookie: alice }, payload: { file: 'outside.html' } })
+    expect(published.statusCode, published.body).toBe(409)
+    expect(await lstat(archived('outside.html')).catch(() => null)).toBeNull()
+  })
+
+  it('mints https preview links on the preview name behind the named entry', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.delay = 10
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'preview it' } })
+    const id = created.json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    const archived = (file: string): string => {
+      const page = built.db.pageByTask(id)!
+      return path.join(built.config.artifactsDir, 'pages', page.id, `v${page.current_version}`, file)
+    }
+    await mkdir(path.join(dir, 'public'), { recursive: true })
+    await writeFile(path.join(dir, 'public', 'index.html'), '<h1>INSIDE</h1>')
+
+    const plain = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/preview`, headers: { cookie: alice }, payload: {} })
+    expect(plain.statusCode, plain.body).toBe(200)
+    expect(plain.json().url).toMatch(/^http:\/\/localhost:3027\/p\//)
+
+    const tlsLogin = await built.app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'x-forwarded-proto': 'https' },
+      payload: { username: 'alice', password: 'password-123' },
+    })
+    const tlsCookie = String(Array.isArray(tlsLogin.headers['set-cookie']) ? tlsLogin.headers['set-cookie'][0] : tlsLogin.headers['set-cookie']).split(';')[0]
+    const tls = await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${id}/preview`,
+      headers: { cookie: tlsCookie, 'x-forwarded-proto': 'https', 'x-forwarded-host': 'z.atelier.test' },
+      payload: {},
+    })
+    expect(tls.statusCode, tls.body).toBe(200)
+    const grantUrl = new RegExp(`^https://page\\.atelier\\.test/p/[0-9a-f]{32}/(\\d+)\\.([\\w-]{43})\\.([\\w.-]+)/index\\.html$`).exec(tls.json().url)
+    expect(grantUrl, tls.json().url).not.toBeNull()
+    expect(Number(grantUrl![1])).toBeGreaterThan(Math.floor(Date.now() / 1000))
+    expect(grantUrl![3]).toBe(built.db.task(id)!.user_id)
+
+    // The office fast-lane app name must not mint a preview on its own :3025
+    // origin; the page name serves the preview and an ancestor entry covers it.
+    const lan = await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${id}/preview`,
+      headers: { cookie: tlsCookie, 'x-forwarded-proto': 'https', 'x-forwarded-host': 'lan.zing.atelier.test' },
+      payload: {},
+    })
+    expect(lan.statusCode, lan.body).toBe(200)
+    expect(lan.json().url).toMatch(/^https:\/\/page\.atelier\.test\/p\//)
+  })
+})
+
+describe('ask.user', () => {
+  async function waitingTask(built: BuiltApp, alice: string): Promise<string> {
+    state.mode = 'ask'
+    state.delay = 20
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'which language?' },
+    })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'waiting_user'
+    })
+    return taskId
+  }
+
+  it('resumes with the answer and finishes', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const taskId = await waitingTask(built, alice)
+
+    state.mode = 'finish'
+    const answered = await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${taskId}/messages`,
+      headers: { cookie: alice },
+      payload: { text: '中文' },
+    })
+    expect(answered.statusCode).toBe(202)
+
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'done'
+    })
+  })
+
+  it('can be stopped while waiting', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const taskId = await waitingTask(built, alice)
+
+    const stopped = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/stop`, headers: { cookie: alice } })
+    expect(stopped.statusCode).toBe(200)
+
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+    expect(detail.json().task.status).toBe('cancelled')
+    const events = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie: alice } })
+    expect((events.json().events as { kind: string; payload: { status?: string } }[])
+      .some((event) => event.kind === 'task.status' && event.payload.status === 'cancelled')).toBe(true)
+  })
+
+  it('can be continued after a stop', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const taskId = await waitingTask(built, alice)
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/stop`, headers: { cookie: alice } })
+    await waitFor(async () => (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })).json().task.status === 'cancelled')
+
+    const resumed = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/continue`, headers: { cookie: alice } })
+    expect(resumed.statusCode, resumed.body).toBe(202)
+
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'waiting_user'
+    })
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+    expect((detail.json().messages as { text: string }[]).some((message) => message.text.includes('接着上次没做完的做'))).toBe(true)
+  })
+})
+
+describe('step limit', () => {
+  it('fails with step_limit and keeps the artefact', async () => {
+    state.hitLimit = true
+    state.delay = 100
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'run forever' },
+    })
+    const taskId = created.json().task.id as string
+    const userId = built.db.userByUsername('alice')!.id
+    const dir = built.tasks.deps.paths.task(userId, taskId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(path.join(dir, 'out.md'), '# partial\n')
+
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'failed'
+    })
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+    expect(detail.json().task.error.category).toBe('step_limit')
+    expect(detail.json().deliverables.map((item: { name: string }) => item.name)).toEqual(['out.md'])
+  })
+})
+
+describe('health and notifications', () => {
+  it('reports only staging counts publicly and paths to admins', async () => {
+    const { built, admin } = await harness()
+    await mkdir(path.join(built.config.storageRoot, 'staging', 'u1', 'tok'), { recursive: true })
+    await writeFile(path.join(built.config.storageRoot, 'staging', 'u1', 'tok', 'secret.txt'), 'x')
+
+    const health = await built.app.inject({ method: 'GET', url: '/healthz' })
+    expect(health.statusCode).toBe(200)
+    expect(health.json().stagingDebug).toBeUndefined()
+    expect(health.json().staging).toEqual({ users: 1, files: 1 })
+
+    expect((await built.app.inject({ method: 'GET', url: '/api/admin/staging' })).statusCode).toBe(401)
+    const staging = await built.app.inject({ method: 'GET', url: '/api/admin/staging', headers: { cookie: admin } })
+    expect(staging.statusCode).toBe(200)
+    expect(staging.json().entries[0].path).toBe(path.join('u1', 'tok', 'secret.txt'))
+  })
+
+  it('notifies a finished background task but not while its page is open', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '写报告' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'done'
+    })
+    const feed = await built.app.inject({ method: 'GET', url: '/api/notifications', headers: { cookie: alice } })
+    const rows = feed.json().notifications as { kind: string; taskId: string }[]
+    expect(rows.some((row) => row.kind === 'task_done' && row.taskId === taskId)).toBe(true)
+
+    state.mode = 'ask'
+    const waiting = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '再等等' } })
+    const waitingId = waiting.json().task.id as string
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${waitingId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'waiting_user'
+    })
+    await built.tasks.pauseStaleAsks(-1)
+    const paused = await built.app.inject({ method: 'GET', url: `/api/tasks/${waitingId}`, headers: { cookie: alice } })
+    expect(paused.json().task.status).toBe('interrupted')
+    expect(paused.json().task.error.message).toContain('24 小时')
+  })
+})
+describe('turns that end without task.finish', () => {
+  it('turns the closing wrap-up into the finish summary instead of losing it', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.mode = 'plain'
+    state.reply = '第 3 页的图挪上去了，7、8、9 月都露出来了。\n\n已修好第 3 页：图挪上去了，月份都露出来了，年份改成 2026。'
+
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '改第 3 页' } })
+    expect([201, 202]).toContain(created.statusCode)
+    const taskId = created.json().task.id as string
+    await waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+      return response.json().task.status === 'done'
+    })
+
+    const history = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie: alice } })
+    const finish = (history.json().events as { kind: string; payload: { name?: string; args?: { summary?: string } } }[])
+      .find((event) => event.kind === 'tool.call' && event.payload.name === 'task.finish')
+    expect(finish?.payload.args?.summary).toBe('已修好第 3 页：图挪上去了，月份都露出来了，年份改成 2026。')
+  })
+})
+
+
+describe('streamed text', () => {
+  it('coalesces token writes and indexes the message once after it is complete', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.mode = 'plain'
+    state.chunks = Array.from({ length: 60 }, (_, index) => `第${index}段。`)
+    const appends = vi.spyOn(built.db, 'appendMessageText')
+    const indexes = vi.spyOn(built.db, 'indexMessage')
+
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '写一段' } })
+    expect([201, 202]).toContain(created.statusCode)
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+
+    const message = built.db.messages(taskId).find((row) => row.role === 'assistant')!
+    expect(message.text).toBe(state.chunks.join(''))
+    expect(appends.mock.calls.length).toBeLessThanOrEqual(2)
+    expect(indexes.mock.calls.length).toBe(1)
+    expect(built.db.raw.prepare('SELECT body FROM history_docs WHERE id = ?').get(`m:${message.id}`)).toEqual({ body: message.text })
+    const events = await built.log.history(taskId, 0)
+    expect(events.filter((event) => event.kind === 'task.token')).toHaveLength(60)
+  })
+})
+
+describe('task search', () => {
+  it('matches title, request, conversation and deliverable names, and stays inside the user', async () => {
+    const { built, admin } = await harness({ concurrent: 6 })
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+
+    const make = async (cookie: string, prompt: string): Promise<string> => {
+      const response = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie }, payload: { prompt } })
+      expect([201, 202]).toContain(response.statusCode)
+      return response.json().task.id as string
+    }
+    const ppt = await make(alice, '做一份周会汇报')
+    const translate = await make(alice, '把这份报告翻成中文')
+    await make(alice, '整理发票')
+    const mine = await make(bob, '季度销售复盘 PPT')
+    const percent = await make(alice, '完成度 100% 的周报')
+    let lastStatus = ''
+    const finished = await waitFor(async () => {
+      lastStatus = (await built.app.inject({ method: 'GET', url: `/api/tasks/${ppt}`, headers: { cookie: alice } })).json().task.status
+      return lastStatus === 'done'
+    }, 30_000).then(() => true, () => false)
+    if (!finished) {
+      const history = (await built.app.inject({ method: 'GET', url: `/api/tasks/${ppt}/events/history`, headers: { cookie: alice } })).json().events as { kind: string; payload: unknown }[]
+      console.log('TIMEOUT', lastStatus, JSON.stringify(history.slice(-12).map((event) => [event.kind, event.payload])))
+    }
+
+    built.db.addMessage({ id: crypto.randomUUID(), taskId: translate, role: 'assistant', text: '附录提到蓝色鲸鱼的迁徙路线', seq: 9 })
+    built.db.addDeliverable({ id: crypto.randomUUID(), taskId: ppt, path: 'deliverables/季度汇报.pptx', name: '季度汇报.pptx', size: 10, mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' })
+
+    const search = async (q: string, cookie = alice) => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks?q=${encodeURIComponent(q)}`, headers: { cookie } })
+      expect(response.statusCode).toBe(200)
+      return (response.json().tasks as { id: string }[]).map((task) => task.id)
+    }
+    expect(await search('蓝色鲸鱼')).toEqual([translate])
+    expect(await search('季度汇报')).toEqual([ppt])
+    expect(await search('汇报')).toContain(ppt)
+    expect(await search('汇报')).not.toContain(mine)
+    expect(await search('%')).toEqual([percent])
+  }, 40_000)
+
+  it('lets the ops key search every account without a SQL error', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const make = async (cookie: string, prompt: string): Promise<string> => {
+      const response = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie }, payload: { prompt } })
+      expect([201, 202]).toContain(response.statusCode)
+      return response.json().task.id as string
+    }
+    const aliceTask = await make(alice, '季度复盘汇报')
+    const bobTask = await make(bob, '月度复盘汇报')
+
+    const ops = await built.app.inject({
+      method: 'GET',
+      url: '/api/tasks?q=%E5%A4%8D%E7%9B%98',
+      headers: { 'x-api-key': 'test-ops-key' },
+    })
+    expect(ops.statusCode, ops.body).toBe(200)
+    const ids = (ops.json().tasks as { id: string }[]).map((task) => task.id)
+    expect(ids).toEqual(expect.arrayContaining([aliceTask, bobTask]))
+
+    const listed = await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { 'x-api-key': 'test-ops-key' } })
+    expect(listed.statusCode, listed.body).toBe(200)
+  })
+
+  it('marks a failed model call as a model problem, not a tool problem', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.mode = 'throw'
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '写促销文案' } })
+    const id = created.json().task.id as string
+    await waitFor(async () => (await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: alice } })).json().task.status === 'failed')
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: alice } })
+    expect(detail.json().task.error.category).toBe('model_unavailable')
+  })
+
+  it('retries the prompt in a fresh task and carries the uploads over', async () => {
+    const { built, admin, dir } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: '把进货单整理成表格', attachments: ['uploads/单.txt'] },
+    })
+    const id = created.json().task.id as string
+    const owner = built.db.task(id)!.user_id
+    const uploads = path.join(dir, 'storage', 'users', owner, 'tasks', id, 'uploads')
+    await mkdir(uploads, { recursive: true })
+    await writeFile(path.join(uploads, '单.txt'), '玫瑰 20 扎')
+    await waitFor(async () => built.db.task(id)?.status === 'done', 10_000)
+
+    const retried = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/retry`, headers: { cookie: alice } })
+    expect(retried.statusCode, retried.body).toBe(201)
+    const fresh = retried.json().task.id as string
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${fresh}`, headers: { cookie: alice } })
+    expect(detail.json().task.prompt).toBe('把进货单整理成表格')
+    const userMessage = (detail.json().messages as { role: string; attachments?: string[] }[]).find((m) => m.role === 'user')
+    expect(userMessage?.attachments).toEqual(['uploads/单.txt'])
+    expect(await readFile(path.join(dir, 'storage', 'users', owner, 'tasks', fresh, 'uploads', '单.txt'), 'utf8')).toBe('玫瑰 20 扎')
+  })
+
+  it('lets a project editor retry a colleague task and copies that owner\'s uploads', async () => {
+    const { built, admin, dir } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const carol = await createUser(built, admin, 'carol')
+    const project = await built.app.inject({
+      method: 'POST',
+      url: '/api/projects',
+      headers: { cookie: alice },
+      payload: { name: '进货' },
+    })
+    const projectId = project.json().project.id as string
+    expect((await built.app.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/members`,
+      headers: { cookie: alice },
+      payload: { username: 'bob', access: 'edit' },
+    })).statusCode).toBe(201)
+
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: '把进货单整理成表格', attachments: ['uploads/单.txt'], projectId },
+    })
+    const id = created.json().task.id as string
+    const ownerId = built.db.task(id)!.user_id
+    const sourceUploads = path.join(dir, 'storage', 'users', ownerId, 'tasks', id, 'uploads')
+    await mkdir(sourceUploads, { recursive: true })
+    await writeFile(path.join(sourceUploads, '单.txt'), '玫瑰 20 扎')
+    await waitFor(async () => built.db.task(id)?.status === 'done', 10_000)
+
+    const retried = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/retry`, headers: { cookie: bob } })
+    expect(retried.statusCode, retried.body).toBe(201)
+    const fresh = retried.json().task.id as string
+    const freshOwner = built.db.task(fresh)!.user_id
+    expect(built.db.user(freshOwner)!.username).toBe('bob')
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${fresh}`, headers: { cookie: bob } })
+    expect(detail.json().messages[0].attachments).toEqual(['uploads/单.txt'])
+    expect(await readFile(path.join(dir, 'storage', 'users', freshOwner, 'tasks', fresh, 'uploads', '单.txt'), 'utf8')).toBe('玫瑰 20 扎')
+
+    expect((await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/retry`, headers: { cookie: carol } })).statusCode).toBe(404)
+  })
+})
+
+describe('task list metadata', () => {
+  it('pins to the top, renames, archives, and keeps other users out', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const older = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '先建的' } })).json().task.id as string
+    const newer = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '后建的' } })).json().task.id as string
+
+    const pinned = await built.app.inject({ method: 'PATCH', url: `/api/tasks/${older}`, headers: { cookie: alice }, payload: { pinned: true } })
+    expect(pinned.statusCode, pinned.body).toBe(200)
+    const listed = (await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { cookie: alice } })).json().tasks as { id: string; pinned: boolean; archived: boolean }[]
+    expect(listed.map((task) => task.id).slice(0, 2)).toEqual([older, newer])
+    expect(listed[0]!.pinned).toBe(true)
+
+    const renamed = await built.app.inject({ method: 'PATCH', url: `/api/tasks/${newer}`, headers: { cookie: alice }, payload: { title: '  改成新标题  ' } })
+    expect(renamed.json().title).toBe('改成新标题')
+    expect((await built.app.inject({ method: 'GET', url: `/api/tasks/${newer}`, headers: { cookie: alice } })).json().task.title).toBe('改成新标题')
+
+    const archived = await built.app.inject({ method: 'PATCH', url: `/api/tasks/${newer}`, headers: { cookie: alice }, payload: { archived: true } })
+    expect(archived.statusCode).toBe(200)
+    const after = (await built.app.inject({ method: 'GET', url: `/api/tasks`, headers: { cookie: alice } })).json().tasks as { id: string; archived: boolean }[]
+    expect(after.find((task) => task.id === newer)?.archived).toBe(true)
+
+    expect((await built.app.inject({ method: 'PATCH', url: `/api/tasks/${newer}`, headers: { cookie: bob }, payload: { pinned: true } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'PATCH', url: `/api/tasks/${newer}`, headers: { cookie: alice }, payload: {} })).statusCode).toBe(400)
+  })
+})
+
+describe('unread', () => {
+  it('marks finished work unread per person and clears it when that person opens the task', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const project = (await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '对账' } })).json().project.id as string
+    expect((await built.app.inject({ method: 'POST', url: `/api/projects/${project}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'edit' } })).statusCode).toBe(201)
+    const id = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '对一下账', projectId: project } })).json().task.id as string
+    await waitFor(async () => built.db.task(id)?.status === 'done', 10_000)
+
+    const unreadFor = async (cookie: string): Promise<boolean | undefined> => {
+      const list = (await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { cookie } })).json().tasks as { id: string; unread: boolean }[]
+      return list.find((task) => task.id === id)?.unread
+    }
+    expect(await unreadFor(alice)).toBe(true)
+    expect(await unreadFor(bob)).toBe(true)
+
+    await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: alice } })
+    expect(await unreadFor(alice)).toBe(false)
+    expect(await unreadFor(bob)).toBe(true)
+
+    built.db.addMessage({ id: 'extra-reply', taskId: id, role: 'assistant', text: '又补了一句', seq: 99 })
+    expect(await unreadFor(alice)).toBe(true)
+    await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: bob } })
+    expect(await unreadFor(bob)).toBe(false)
+    expect(await unreadFor(alice)).toBe(true)
+  })
+})
+
+describe('web push subscriptions', () => {
+  it('returns the key, subscribes, reports reachability and unsubscribes', async () => {
+    const push = { publicKey: 'public-key', reachable: async () => true, send: async () => ({ sent: 1 }) } as unknown as Pusher
+    const { built, admin } = await harness({ push })
+    const alice = await createUser(built, admin, 'alice')
+    const status = (await built.app.inject({ method: 'GET', url: '/api/push', headers: { cookie: alice } })).json()
+    expect(status).toEqual({ publicKey: 'public-key', subscribed: 0, reachable: true })
+
+    const endpoint = 'https://fcm.googleapis.com/fcm/send/abc'
+    const added = await built.app.inject({
+      method: 'POST',
+      url: '/api/push',
+      headers: { cookie: alice },
+      payload: { endpoint, keys: { p256dh: 'p', auth: 'a' } },
+    })
+    expect(added.json()).toEqual({ subscribed: 1 })
+    expect(built.db.pushSubscriptions(built.db.userByUsername('alice')!.id)).toHaveLength(1)
+
+    const removed = await built.app.inject({ method: 'DELETE', url: '/api/push', headers: { cookie: alice }, payload: { endpoint } })
+    expect(removed.json()).toEqual({ subscribed: 0 })
+  })
+})
+
+describe('delete', () => {
+  async function seed(built: BuiltApp, alice: string): Promise<{ id: string; ownerId: string; dir: string; token: string }> {
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '假合同摘要', attachments: ['uploads/contract.txt'] } })
+    expect(created.statusCode).toBe(201)
+    const id = created.json().task.id as string
+    const ownerId = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(ownerId, id)
+    await mkdir(path.join(dir, 'uploads'), { recursive: true })
+    await mkdir(path.join(dir, 'public'), { recursive: true })
+    await writeFile(path.join(dir, 'uploads', 'contract.txt'), '合同正文')
+    await writeFile(path.join(dir, 'summary.md'), '# 摘要')
+    await writeFile(path.join(dir, 'public', 'index.html'), '<h1>摘要</h1>')
+    const delivered = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/deliverables`, headers: { cookie: alice }, payload: { paths: ['summary.md'] } })
+    expect(delivered.statusCode).toBe(201)
+    const preview = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/preview`, headers: { cookie: alice }, payload: { file: 'index.html' } })
+    expect(preview.statusCode).toBe(200)
+    const share = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/share`, headers: { cookie: alice } })
+    const token = share.json().token as string
+    built.db.addNotification({ id: `n-${id}`, userId: ownerId, kind: 'task_done', title: '完成', body: '看结果', taskId: id })
+    await waitFor(async () => built.db.task(id)?.status === 'done', 10_000)
+    return { id, ownerId, dir, token }
+  }
+
+  it('removes the task from every route, link and disk location', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const { id, dir, token } = await seed(built, alice)
+    const artifact = path.join(built.config.artifactsDir, id)
+    const delivered = path.join(built.config.storageRoot, 'deliverables', id)
+
+    const removed = await built.app.inject({ method: 'DELETE', url: `/api/tasks/${id}`, headers: { cookie: alice } })
+    expect(removed.statusCode, removed.body).toBe(200)
+
+    expect((await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: alice } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/tasks/${id}/files/download?path=uploads/contract.txt`, headers: { cookie: alice } })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/preview`, headers: { cookie: alice }, payload: {} })).statusCode).toBe(404)
+    expect((await built.app.inject({ method: 'GET', url: `/api/shared/${token}`, headers: { cookie: alice } })).statusCode).toBe(404)
+
+    const search = await built.app.inject({ method: 'GET', url: '/api/tasks?q=%E5%81%87%E5%90%88%E5%90%8C', headers: { cookie: alice } })
+    expect(search.json().tasks).toHaveLength(0)
+    expect(built.db.notifications(built.db.userByUsername('alice')!.id, 50)).toHaveLength(0)
+    expect(built.db.messages(id)).toHaveLength(0)
+    expect(built.db.shareByTask(id)).toBeUndefined()
+
+    for (const target of [dir, artifact, delivered, path.join(built.config.dataDir, 'events', `${id}.jsonl`)]) {
+      await expect(stat(target)).rejects.toThrow()
+    }
+    const map = JSON.parse(await readFile(built.config.previewMapPath, 'utf8')) as Record<string, unknown>
+    expect(map[id]).toBeUndefined()
+  })
+
+  it('keeps a private attachment copy for schedules made from the task', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const { id, ownerId } = await seed(built, alice)
+
+    const scheduled = await built.app.inject({
+      method: 'POST',
+      url: '/api/schedules',
+      headers: { cookie: alice },
+      payload: { sourceTaskId: id, prompt: '每周更新摘要', cron: '0 9 * * 1', timezone: 'Asia/Shanghai' },
+    })
+    expect(scheduled.statusCode, scheduled.body).toBe(201)
+    const scheduleId = scheduled.json().schedule.id as string
+    const snapshot = path.join(built.config.storageRoot, '.meta', 'schedules', ownerId, scheduleId, 'uploads', 'contract.txt')
+    expect(await readFile(snapshot, 'utf8')).toBe('合同正文')
+
+    expect((await built.app.inject({ method: 'DELETE', url: `/api/tasks/${id}`, headers: { cookie: alice } })).statusCode).toBe(200)
+    const row = built.db.schedule(scheduleId)!
+    expect(row.source_task_id).toBeNull()
+    expect(JSON.parse(row.attachments)).toEqual(['uploads/contract.txt'])
+
+    const run = await built.scheduler.runNow(row)
+    await waitFor(async () => built.db.task(run.taskId)?.status === 'done')
+    const fresh = built.db.task(run.taskId)!
+    console.log('DEBUG', await built.tasks.deps.log.history(run.taskId, 0))
+    console.log('DEBUGDIR', fresh.user_id, fresh.id)
+    expect(JSON.parse(built.db.messages(fresh.id)[0]!.attachments)).toEqual(['uploads/contract.txt'])
+    expect(await readFile(path.join(built.tasks.deps.paths.task(fresh.user_id, fresh.id), 'uploads', 'contract.txt'), 'utf8')).toBe('合同正文')
+  })
+
+  it('skips an outside-link snapshot when a schedule inherits attachments', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.delay = 20
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: '整理附件', attachments: ['uploads/leak.txt'] },
+    })
+    const sourceId = created.json().task.id as string
+    const ownerId = built.db.task(sourceId)!.user_id
+    const dir = built.tasks.deps.paths.task(ownerId, sourceId)
+    await mkdir(path.join(dir, 'uploads'), { recursive: true })
+    const outside = path.join(built.config.dataDir, 'canary-schedule.txt')
+    await mkdir(path.dirname(outside), { recursive: true })
+    await writeFile(outside, 'CANARY-SCHEDULE\n')
+    await symlink(outside, path.join(dir, 'uploads', 'leak.txt'))
+
+    const scheduled = await built.app.inject({
+      method: 'POST',
+      url: '/api/schedules',
+      headers: { cookie: alice },
+      payload: { sourceTaskId: sourceId, prompt: '整理附件', cron: '0 9 * * 1', timezone: 'Asia/Shanghai' },
+    })
+    expect(scheduled.statusCode, scheduled.body).toBe(201)
+    const scheduleId = scheduled.json().schedule.id as string
+    const snapshot = path.join(built.config.storageRoot, 'users', ownerId, 'home', '.schedules', scheduleId, 'uploads', 'leak.txt')
+    await mkdir(path.dirname(snapshot), { recursive: true })
+    await rm(snapshot, { force: true })
+    await symlink(outside, snapshot)
+
+    const run = await built.scheduler.runNow(built.db.schedule(scheduleId)!)
+    await waitFor(async () => built.db.task(run.taskId)?.status === 'done')
+    const fresh = built.db.task(run.taskId)!
+    await expect(stat(path.join(built.tasks.deps.paths.task(fresh.user_id, fresh.id), 'uploads', 'leak.txt'))).rejects.toThrow()
+    const log = await built.tasks.deps.log.history(run.taskId, 0)
+    expect(log.some((event) => event.kind === 'log' && event.payload.message.includes('跳过'))).toBe(true)
+  })
+})
+
+describe('export', () => {
+  it('skips attachments whose task directory is already gone', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'gone' } })
+    const id = created.json().task.id as string
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'uploads' } })
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'x', attachments: ['uploads/missing.txt'] } })
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    await rm(dir, { recursive: true, force: true })
+    const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
+    expect(exported.statusCode, exported.body.slice(0, 200)).toBe(200)
+    expect(exported.rawPayload.subarray(0, 2).toString()).toBe('PK')
+  })
+
+  it('requires a session', async () => {
+    const { built } = await harness()
+    expect((await built.app.inject({ method: 'GET', url: '/api/export' })).statusCode).toBe(401)
+  })
+
+  it('zips only the caller’s own tasks, with conversation, attachments and deliverables', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const project = await built.app.inject({ method: 'POST', url: '/api/projects', headers: { cookie: alice }, payload: { name: '合同' } })
+    const projectId = project.json().project.id as string
+    await built.app.inject({ method: 'POST', url: `/api/projects/${projectId}/members`, headers: { cookie: alice }, payload: { username: 'bob', access: 'edit' } })
+
+    const mine = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'ALICE-PROMPT 摘要合同', attachments: ['uploads/合同.txt'], projectId },
+    })
+    const myId = mine.json().task.id as string
+    const myDir = built.tasks.deps.paths.task(built.db.userByUsername('alice')!.id, myId)
+    await mkdir(path.join(myDir, 'uploads'), { recursive: true })
+    await writeFile(path.join(myDir, 'uploads', '合同.txt'), '甲方乙方')
+    await writeFile(path.join(myDir, 'summary.md'), '# 我的摘要')
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${myId}/deliverables`, headers: { cookie: alice }, payload: { paths: ['summary.md'] } })
+
+    const theirs = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: bob },
+      payload: { prompt: 'BOB-TASK 别人的任务', projectId },
+    })
+    await waitFor(async () => built.db.task(myId)?.status === 'done' && built.db.task(theirs.json().task.id)?.status === 'done')
+
+    const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
+    expect(exported.statusCode).toBe(200)
+    expect(exported.headers['content-type']).toBe('application/zip')
+    expect(exported.headers['content-disposition']).toMatch(/atelier-export-alice-.*\.zip/)
+    const body = exported.rawPayload
+    expect(body.includes('合同.txt')).toBe(true)
+    expect(body.includes('summary.md')).toBe(true)
+    expect(body.includes('task.md')).toBe(true)
+    expect(body.includes('ALICE-PROMPT') || body.includes('ALICE-PROMPT 摘要合同')).toBe(true)
+    expect(body.includes('BOB-TASK')).toBe(false)
+
+    const bobs = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: bob } })
+    expect(bobs.statusCode).toBe(200)
+    expect(bobs.rawPayload.includes('BOB-TASK')).toBe(true)
+    expect(bobs.rawPayload.includes('ALICE-PROMPT')).toBe(false)
+  })
+
+  it('exports an inside-link attachment and leaves an outside link out', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    state.delay = 20
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: '导出附件', attachments: ['uploads/inside.txt', 'uploads/leak.txt'] },
+    })
+    const id = created.json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    await mkdir(path.join(dir, 'uploads'), { recursive: true })
+    const outside = path.join(built.config.dataDir, 'canary-export.txt')
+    await mkdir(path.dirname(outside), { recursive: true })
+    await writeFile(outside, 'CANARY-EXPORT\n')
+    await writeFile(path.join(dir, 'real.txt'), 'INSIDE-EXPORT\n')
+    await symlink(outside, path.join(dir, 'uploads', 'leak.txt'))
+    await symlink(path.join(dir, 'real.txt'), path.join(dir, 'uploads', 'inside.txt'))
+    await waitFor(async () => built.db.task(id)?.status === 'done', 10_000)
+
+    const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
+    expect(exported.statusCode).toBe(200)
+    const file = path.join(built.config.dataDir, 'export.zip')
+    await writeFile(file, exported.rawPayload)
+    const names = await zipNames(file)
+    expect(names.some((name) => name.endsWith('/attachments/inside.txt'))).toBe(true)
+    expect(names.some((name) => name.endsWith('/attachments/leak.txt'))).toBe(false)
+    const entry = names.find((name) => name.endsWith('/attachments/inside.txt'))!
+    expect(await zipText(file, entry)).toBe('INSIDE-EXPORT\n')
+  })
+})
+
+describe('staged attachment ingest', () => {
+  it('only accepts own staging files that really stay inside it', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const me = await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: alice } })
+    const userId = me.json().user.id as string
+    const other = await createUser(built, admin, 'bob')
+    const otherId = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: other } })).json().user.id as string
+
+    const stage = path.join(built.config.storageRoot, 'staging', userId, 'tok')
+    await mkdir(stage, { recursive: true })
+    await writeFile(path.join(stage, 'note.txt'), 'STAGED\n')
+    const outside = path.join(built.config.dataDir, 'canary-ingest.txt')
+    await writeFile(outside, 'HOST\n')
+    await symlink(outside, path.join(stage, 'link.txt'))
+
+    const valid = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: '带附件', attachments: [`staging/${userId}/tok/note.txt`] },
+    })
+    expect(valid.statusCode, valid.body).toBe(201)
+    const id = valid.json().task.id as string
+    const dir = built.tasks.deps.paths.task(userId, id)
+    expect(await readFile(path.join(dir, 'uploads', 'note.txt'), 'utf8')).toBe('STAGED\n')
+
+    const rejected: [string, string][] = [
+      ['traversal', `staging/../../${path.relative(path.join(built.config.storageRoot, 'staging', '..', '..'), '/etc/hostname')}`],
+      ['absolute', '/etc/hostname'],
+      ['other user', `staging/${otherId}/tok/note.txt`],
+      ['symlink outside', `staging/${userId}/tok/link.txt`],
+    ]
+    for (const [label, entry] of rejected) {
+      const response = await built.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: { cookie: alice },
+        payload: { prompt: `拒收 ${label}`, attachments: [entry] },
+      })
+      expect(response.statusCode, `${label}: ${response.body}`).toBe(400)
+      expect(response.json().error.code, label).toBe('path_outside')
+    }
+  })
+})
+
+describe('metadata outside the sandbox tree', () => {
+  it('restores and purges a forged trash entry with .. paths', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'trash' } })
+    const id = created.json().task.id as string
+    const owner = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(owner, id)
+    const meta = path.join(built.config.storageRoot, '.meta', 'trash', owner, id)
+    await mkdir(meta, { recursive: true })
+    const canary = path.join(built.config.dataDir, 'canary-trash.txt')
+    await writeFile(canary, 'HOST-TRASH\n')
+    // Stash lives outside the task tree; the index names it via ..
+    const stash = path.join(meta, '1699999999999-forged-stash-forged.txt')
+    await writeFile(stash, 'HOST-TRASH\n')
+    const relStash = path.relative(meta, stash)
+    const relTarget = path.relative(dir, canary)
+    await writeFile(path.join(meta, '.index.jsonl'), `${JSON.stringify({ id: '1699999999999-forged', name: 'stash-forged.txt', path: relStash, deletedAt: new Date(0).toISOString() })}\n`)
+
+    const restored = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/trash/restore`, headers: { cookie: alice }, payload: { id: '1699999999999-forged' } })
+    expect(restored.statusCode, restored.body).toBe(200)
+    expect(await readFile(canary, 'utf8')).toBe('HOST-TRASH\n')
+
+    // purge: a second forged entry whose stash is an external directory
+    const doomed = path.join(meta, '1699999999999-doomed-doomed-dir')
+    await mkdir(doomed, { recursive: true })
+    const relDoomed = path.relative(meta, doomed)
+    await writeFile(path.join(meta, '.index.jsonl'), `${JSON.stringify({ id: '1699999999999-doomed', name: 'doomed-dir', path: relDoomed, deletedAt: new Date(0).toISOString() })}\n`)
+    const adminPurge = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/trash/purge`, headers: { cookie: alice }, payload: {} }).catch(() => null)
+    void adminPurge
+    const purge = await built.app.inject({ method: 'POST', url: '/api/admin/trash/purge', headers: { cookie: admin }, payload: { taskId: id } })
+    expect(purge.statusCode, purge.body).toBe(200)
+    expect(await lstat(doomed).catch(() => null)).toBeNull()
+  })
+
+  it('does not overwrite a host file through a scheduled snapshot symlink', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'sched', attachments: ['uploads/x.txt'] } })
+    const id = created.json().task.id as string
+    const owner = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(owner, id)
+    await mkdir(path.join(dir, 'uploads'), { recursive: true })
+    await writeFile(path.join(dir, 'uploads', 'x.txt'), 'NEW-CONTENT\n')
+    const schedule = await built.app.inject({
+      method: 'POST',
+      url: '/api/schedules',
+      headers: { cookie: alice },
+      payload: { sourceTaskId: id, prompt: '每周跑', cron: '0 9 * * 1', timezone: 'Asia/Shanghai' },
+    })
+    expect(schedule.statusCode, schedule.body).toBe(201)
+    const sid = schedule.json().schedule.id as string
+    const snapshot = path.join(built.config.storageRoot, '.meta', 'schedules', owner, sid, 'uploads')
+    const outside = path.join(built.config.dataDir, 'canary-schedule')
+    await mkdir(outside, { recursive: true })
+    await writeFile(path.join(outside, 'x.txt'), 'HOST-OLD\n')
+    await rm(snapshot, { recursive: true, force: true })
+    await symlink(outside, snapshot)
+    const removed = await built.app.inject({ method: 'DELETE', url: `/api/tasks/${id}`, headers: { cookie: alice } })
+    expect(removed.statusCode, removed.body).toBe(200)
+    // The link target is not the documented path, so the snapshot copy is
+    // skipped instead of writing into whatever the link points at.
+    expect(await readFile(path.join(outside, 'x.txt'), 'utf8')).toBe('HOST-OLD\n')
+  })
+
+  it('does not restore a host directory through a version symlink', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'versions' } })
+    const id = created.json().task.id as string
+    const owner = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(owner, id)
+    const external = path.join(built.config.dataDir, 'version-outside')
+    await mkdir(external, { recursive: true })
+    await writeFile(path.join(external, 'secret.txt'), 'HOST-VERSION\n')
+    const versions = path.join(built.config.storageRoot, '.meta', 'versions', owner, id)
+    await mkdir(path.join(versions, '.meta'), { recursive: true })
+    await writeFile(path.join(versions, '.meta', '9.json'), JSON.stringify({ n: 9, createdAt: new Date().toISOString(), reason: 'forged', reflink: true, bytes: 1 }))
+    await symlink(external, path.join(versions, '9'))
+    const restored = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/versions/9/restore`, headers: { cookie: alice }, payload: {} })
+    expect(restored.statusCode, restored.body).toBe(404)
+    expect(await lstat(path.join(dir, 'secret.txt')).catch(() => null)).toBeNull()
+  })
+})
+
+describe('inherit hardening', () => {
+  it('normalizes attachment entries to uploads/<name>', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'x', attachments: ['uploads/../uploads/./leak.txt'] },
+    })
+    expect(created.statusCode, created.body).toBe(201)
+    const id = created.json().task.id as string
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: alice } })
+    const user = (detail.json().messages as { role: string; attachments?: string[] }[]).find((m) => m.role === 'user')
+    expect(user?.attachments).toEqual(['uploads/leak.txt'])
+  })
+
+  it('skips a source upload that is a symlink outside the task', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'x', attachments: ['uploads/leak.txt'] } })
+    const id = created.json().task.id as string
+    const owner = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(owner, id)
+    await mkdir(path.join(dir, 'uploads'), { recursive: true })
+    const host = path.join(built.config.dataDir, 'host-secret.txt')
+    await writeFile(host, 'HOST\n')
+    await symlink(host, path.join(dir, 'uploads', 'leak.txt'))
+    const retried = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/retry`, headers: { cookie: alice } })
+    expect(retried.statusCode, retried.body).toBe(201)
+    const fresh = retried.json().task.id as string
+    const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${fresh}`, headers: { cookie: alice } })
+    const user = (detail.json().messages as { role: string; attachments?: string[] }[]).find((m) => m.role === 'user')
+    expect(user?.attachments ?? []).toEqual([])
+  })
+})
+
+describe('trash restore through linked parents', () => {
+  it('does not write into a host dir through a linked parent', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'trash-link' } })
+    const id = created.json().task.id as string
+    const owner = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(owner, id)
+    await mkdir(path.join(dir, 'notes'), { recursive: true })
+    await writeFile(path.join(dir, 'notes', 'a.txt'), 'A')
+    const trashed = await built.app.inject({ method: 'DELETE', url: `/api/tasks/${id}/files?path=notes/a.txt`, headers: { cookie: alice } })
+    expect(trashed.statusCode, trashed.body).toBe(200)
+    const trashedId = trashed.json().trashed.id as string
+    // Parent is swapped for a link to the host data dir (no race needed).
+    await rm(path.join(dir, 'notes'), { recursive: true, force: true })
+    await symlink(built.config.dataDir, path.join(dir, 'notes'))
+    const restored = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/trash/restore`, headers: { cookie: alice }, payload: { id: trashedId } })
+    expect(restored.statusCode, restored.body).toBe(400)
+    expect(await readFile(path.join(built.config.dataDir, 'a.txt'), 'utf8').catch(() => null)).toBeNull()
+  })
+})
+
+describe('file writes through linked parents', () => {
+  it('rejects writing into a host dir through a linked parent', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'write-link' } })
+    const id = created.json().task.id as string
+    const owner = built.db.task(id)!.user_id
+    const dir = built.tasks.deps.paths.task(owner, id)
+    const made = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'notes' } })
+    expect(made.statusCode, made.body).toBe(201)
+    const seeded = await built.app.inject({ method: 'PUT', url: `/api/tasks/${id}/files/content?path=notes/x.txt`, headers: { cookie: alice, 'content-type': 'text/plain' }, payload: 'X' })
+    expect(seeded.statusCode, seeded.body).toBe(200)
+    await rm(path.join(dir, 'notes'), { recursive: true, force: true })
+    await symlink(built.config.dataDir, path.join(dir, 'notes'))
+    const written = await built.app.inject({ method: 'PUT', url: `/api/tasks/${id}/files/content?path=notes/x.txt`, headers: { cookie: alice, 'content-type': 'text/plain' }, payload: 'X' })
+    expect(written.statusCode, written.body).toBe(400)
+    expect(await readFile(path.join(built.config.dataDir, 'x.txt'), 'utf8').catch(() => null)).toBeNull()
+    const renamed = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/rename`, headers: { cookie: alice }, payload: { from: 'notes/x.txt', to: 'notes/y.txt' } })
+    expect(renamed.statusCode, renamed.body).toBe(400)
+    const deleted = await built.app.inject({ method: 'DELETE', url: `/api/tasks/${id}/files?path=notes/x.txt`, headers: { cookie: alice } })
+    expect(deleted.statusCode, deleted.body).toBe(400)
+    expect((await stat(built.config.dataDir)).isDirectory()).toBe(true)
+  })
+})
+
+describe('text preview', () => {
+  it('returns inline text up to 2 MiB instead of cutting at 512K', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'big-text' } })
+    const id = created.json().task.id as string
+    const body = 'x'.repeat(600 * 1024)
+    const written = await built.app.inject({ method: 'PUT', url: `/api/tasks/${id}/files/content?path=big.txt`, headers: { cookie: alice, 'content-type': 'text/plain' }, payload: body })
+    expect(written.statusCode, written.body).toBe(200)
+    const shown = await built.app.inject({ method: 'GET', url: `/api/tasks/${id}/files/content?path=big.txt`, headers: { cookie: alice } })
+    expect(shown.statusCode, shown.body.slice(0, 200)).toBe(200)
+    expect(shown.json().text.length).toBe(body.length)
+    expect(shown.json().truncated).toBe(false)
+  })
+})
+
+describe('content handles', () => {
+  it('closes handles on inline, binary and office-shaped answers', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'fd' } })
+    const id = created.json().task.id as string
+    await built.app.inject({ method: 'PUT', url: `/api/tasks/${id}/files/content?path=a.txt`, headers: { cookie: alice, 'content-type': 'text/plain' }, payload: 'A' })
+    await built.app.inject({ method: 'PUT', url: `/api/tasks/${id}/files/content?path=b.bin`, headers: { cookie: alice, 'content-type': 'application/octet-stream' }, payload: Buffer.from([0, 1, 2]) })
+    const fds = async (): Promise<number> => (await readdir('/proc/self/fd')).length
+    const before = await fds()
+    for (let n = 0; n < 20; n += 1) {
+      await built.app.inject({ method: 'GET', url: `/api/tasks/${id}/files/content?path=a.txt`, headers: { cookie: alice } })
+      await built.app.inject({ method: 'GET', url: `/api/tasks/${id}/files/content?path=b.bin`, headers: { cookie: alice } })
+    }
+    expect(await fds()).toBeLessThanOrEqual(before + 4)
+  })
+})
+
+describe('follow-up attachments', () => {
+  it('normalizes message attachments to uploads/<name>', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'msg' } })
+    const id = created.json().task.id as string
+    const sent = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'look', attachments: ['uploads/notes/../报告..终版.pdf', '/etc/passwd', 'uploads/ok.txt'] } })
+    expect(sent.statusCode, sent.body).toBe(202)
+    const stored = JSON.parse(built.db.messages(id).at(-1)!.attachments ?? '[]') as string[]
+    expect(stored).toEqual(['uploads/报告..终版.pdf', 'uploads/ok.txt'])
+  })
+})
+
+describe('attachment validation', () => {
+  it('does not leave a queued task when an attachment path is rejected', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'bad file', attachments: ['staging/someone/file.pdf'] } })
+    expect(created.statusCode, created.body).toBe(400)
+    const listed = await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { cookie: alice } })
+    expect(listed.json().tasks).toHaveLength(0)
+    expect(built.db.queuedTasks()).toHaveLength(0)
+  })
+})
+
+describe('export', () => {
+  it('skips attachments whose task directory is already gone', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'gone' } })
+    const id = created.json().task.id as string
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'uploads' } })
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'x', attachments: ['uploads/missing.txt'] } })
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    await rm(dir, { recursive: true, force: true })
+    const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
+    expect(exported.statusCode, exported.body.slice(0, 200)).toBe(200)
+    expect(exported.rawPayload.subarray(0, 2).toString()).toBe('PK')
+  })
+
+  it('packs many attachments and closes their handles', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'export' } })
+    const id = created.json().task.id as string
+    const made = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'uploads' } })
+    expect(made.statusCode, made.body).toBe(201)
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    const files: string[] = []
+    for (let n = 0; n < 250; n += 1) {
+      await writeFile(path.join(dir, 'uploads', `f${n}.txt`), String(n))
+      files.push(`uploads/f${n}.txt`)
+    }
+    for (let n = 0; n < files.length; n += 10) {
+      const messaged = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'files', attachments: files.slice(n, n + 10) } })
+      expect(messaged.statusCode, messaged.body).toBe(202)
+    }
+    const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
+    expect(exported.statusCode, exported.body.slice(0, 200)).toBe(200)
+    expect(exported.headers['content-type']).toContain('application/zip')
+    expect(exported.rawPayload.includes(Buffer.from('f249.txt'))).toBe(true)
+  })
+})
+
+describe('public size cap', () => {
+  it('refuses to archive a public/ tree over 32 MiB', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'big public' } })
+    const id = created.json().task.id as string
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'public' } })
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    await writeFile(path.join(dir, 'public', 'big.bin'), Buffer.alloc(33 * 1024 * 1024))
+    const published = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/preview`, headers: { cookie: alice }, payload: { file: 'big.bin' } })
+    expect(published.statusCode, published.body).toBe(413)
+  })
+})
+
+describe('task removal metadata', () => {
+  it('deletes trash and version copies with the task', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'cleanup' } })
+    const id = created.json().task.id as string
+    await built.app.inject({ method: 'PUT', url: `/api/tasks/${id}/files/content?path=a.txt`, headers: { cookie: alice, 'content-type': 'text/plain' }, payload: 'A' })
+    await built.app.inject({ method: 'DELETE', url: `/api/tasks/${id}/files?path=a.txt`, headers: { cookie: alice } })
+    const owner = built.db.task(id)!.user_id
+    const trash = built.tasks.deps.paths.root + '/.meta/trash/' + owner + '/' + id
+    expect(await stat(trash).catch(() => null)).not.toBeNull()
+    const removed = await built.app.inject({ method: 'DELETE', url: `/api/tasks/${id}`, headers: { cookie: alice } })
+    expect(removed.statusCode, removed.body).toBe(200)
+    expect(await stat(trash).catch(() => null)).toBeNull()
+  })
+})
+
+describe('user agent', () => {
+  it('gives each user one agent and one main chat', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const first = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })
+    expect(first.statusCode).toBe(200)
+    const agent = first.json().agent
+    expect(agent.name).toBe('噜噜')
+    expect(agent.mainChatId).toBeTruthy()
+    const second = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })
+    expect(second.json().agent.mainChatId).toBe(agent.mainChatId)
+    expect(built.db.raw.prepare('SELECT COUNT(*) AS n FROM agents WHERE user_id = ?').get(built.db.userByUsername('alice')!.id)).toEqual({ n: 1 })
+  })
+
+  it('shows the platform name for legacy users still called 小助手', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    built.db.raw.prepare('UPDATE agents SET name = ? WHERE user_id = ?').run('小助手', built.db.userByUsername('alice')!.id)
+    const view = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json()
+    expect(view.agent.name).toBe('噜噜')
+  })
+
+  it('starts a round per user message and keeps process and bubbles apart', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId
+    state.mode = 'plain'
+    state.reply = '第一轮答复'
+    const first = await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '第一句' } })
+    expect(first.statusCode).toBe(202)
+    await waitFor(async () => built.db.rounds(main).length === 1)
+    const firstRound = built.db.rounds(main)[0]!
+    await waitFor(async () => built.db.round(firstRound.id)?.status === 'done')
+    state.reply = '第二轮答复'
+    const second = await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '第二句' } })
+    expect(second.statusCode).toBe(202)
+    await waitFor(async () => built.db.rounds(main).length === 2)
+    const secondRound = built.db.rounds(main)[0]!
+    await waitFor(async () => built.db.round(secondRound.id)?.status === 'done')
+    const history = (await built.app.inject({ method: 'GET', url: `/api/tasks/${main}/history`, headers: { cookie: alice } })).json().rounds as { round: { id: string }; bubbles: { roundId: string; text: string }[] }[]
+    expect(history).toHaveLength(2)
+    for (const entry of history) for (const bubble of entry.bubbles) expect(bubble.roundId).toBe(entry.round.id)
+    expect(history.flatMap((entry) => entry.bubbles.map((bubble) => bubble.text)).sort()).toEqual(['第一轮答复', '第二轮答复'])
+    state.mode = 'finish'
+    state.reply = ''
+  })
+
+  it('switches the active pet without touching chats or memories, and refuses another user pet', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const bob = await createUser(built, admin, 'bob')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const bobId = built.db.userByUsername('bob')!.id
+    const now = Date.now()
+    for (const id of ['cat', 'fox', 'bobs']) {
+      built.db.raw.prepare("INSERT INTO item_definitions (id, kind, creator_id, operator_id, operator_since, content_hash, manifest, clips, created_at) VALUES (?, 'character', 'platform', 'platform', ?, 'x', '{}', '[]', ?)").run(id, now, now)
+      built.db.raw.prepare("INSERT INTO pets (id, owner_id, character_id, name, via, created_at) VALUES (?, ?, ?, ?, 'default', ?)").run(`p-${id}`, id === 'bobs' ? bobId : aliceId, id, `宠物${id}`, now)
+    }
+    const view = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${view.mainChatId}/messages`, headers: { cookie: alice }, payload: { text: '记住我喜欢蓝色' } })
+    built.db.addMemory({ id: crypto.randomUUID(), userId: aliceId, text: '喜欢蓝色' })
+    const switched = await built.app.inject({ method: 'PATCH', url: '/api/agent', headers: { cookie: alice }, payload: { activePetId: 'p-fox' } })
+    expect(switched.statusCode).toBe(200)
+    expect(switched.json().agent.activePetId).toBe('p-fox')
+    expect((await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId).toBe(view.mainChatId)
+    expect(built.db.memories(aliceId).map((row) => row.text)).toContain('喜欢蓝色')
+    const foreign = await built.app.inject({ method: 'PATCH', url: '/api/agent', headers: { cookie: alice }, payload: { activePetId: 'p-bobs' } })
+    expect(foreign.statusCode).toBe(404)
+  })
+
+  it('does not delete the last pet and deletes a side chat', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const now = Date.now()
+    built.db.raw.prepare("INSERT INTO item_definitions (id, kind, creator_id, operator_id, operator_since, content_hash, manifest, clips, created_at) VALUES ('cat', 'character', 'platform', 'platform', ?, 'x', '{}', '[]', ?)").run(now, now)
+    built.db.raw.prepare("INSERT INTO pets (id, owner_id, character_id, name, via, created_at) VALUES ('p-one', ?, 'cat', '唯一', 'default', ?)").run(aliceId, now)
+    await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })
+    expect((await built.app.inject({ method: 'DELETE', url: '/api/agent/pets/p-one', headers: { cookie: alice } })).statusCode).toBe(409)
+    const chat = (await built.app.inject({ method: 'POST', url: '/api/agent/chats', headers: { cookie: alice } })).json().chat
+    expect((await built.app.inject({ method: 'DELETE', url: `/api/tasks/${chat.id}`, headers: { cookie: alice } })).statusCode).toBe(200)
+    const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId
+    expect((await built.app.inject({ method: 'DELETE', url: `/api/tasks/${main}`, headers: { cookie: alice } })).statusCode).toBe(409)
+  })
+})
+
+
+  it('deletes the agent, chats and notes, then rebuilds one', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const view = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent
+    built.db.addMemory({ id: crypto.randomUUID(), userId: aliceId, text: '要删的笔记', scope: 'agent' })
+    expect((await built.app.inject({ method: 'DELETE', url: '/api/agent', headers: { cookie: alice } })).statusCode).toBe(200)
+    expect(built.db.memories(aliceId)).toHaveLength(0)
+    const fresh = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent
+    expect(fresh.mainChatId).not.toBe(view.mainChatId)
+  })
+
+  it('debounces a state flip so token noise cannot jerk the clip', async () => {
+    {
+      const { built, admin } = await harness()
+      const alice = await createUser(built, admin, 'alice')
+      const aliceId = built.db.userByUsername('alice')!.id
+      const main = built.db.ensureMainTask(aliceId)
+      const roundId = crypto.randomUUID()
+      built.db.createRound(roundId, main.id)
+      const seen: string[] = []
+      const seenRounds: (string | undefined)[] = []
+      const append = built.log.append.bind(built.log)
+      built.log.append = async (taskId: string, kind: string, payload: unknown) => {
+        if (kind === 'agent.state') {
+          seen.push((payload as { state: string }).state + ':' + String(Date.now() % 100000))
+          seenRounds.push((payload as { roundId?: string }).roundId)
+        }
+        return append(taskId, kind as never, payload as never)
+      }
+      await built.agentState.note(main.id, aliceId, 'task.status', { taskId: main.id, status: 'running' })
+      await built.agentState.note(main.id, aliceId, 'task.token', { taskId: main.id, messageId: 'm', text: '一' })
+      built.db.setTaskStatus(main.id, 'done')
+      expect(built.db.task(main.id)?.status).toBe('done')
+      await built.agentState.note(main.id, aliceId, 'task.status', { taskId: main.id, status: 'done' })
+      expect(built.db.raw.prepare("SELECT id,status,kind FROM tasks WHERE user_id = ? AND deleted_at IS NULL AND status IN ('queued','running','waiting_user')").all(aliceId)).toEqual([])
+      await built.agentState.refresh(aliceId, main.id)
+      await new Promise((resolve) => setTimeout(resolve, 1_700))
+      expect(seen.map((entry) => entry.split(':')[0])).toEqual(['idle'])
+      expect(seenRounds[0]).toBe(roundId)
+    }
+  })
+
+describe('proactive check', () => {
+  async function dueSetup() {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    built.db.ensureAgent(aliceId)
+    built.db.raw.prepare("UPDATE agents SET check_last_at = NULL, check_window = '00:00-23:59', check_per_day = 2 WHERE user_id = ?").run(aliceId)
+    return { built, aliceId }
+  }
+
+  it('stays quiet when the model says NO_REPLY, in the conversation too', async () => {
+    const { built, aliceId } = await dueSetup()
+    const main = built.db.ensureMainTask(aliceId).id
+    state.mode = 'plain'
+    state.reply = 'NO_REPLY'
+    await built.agentCheck.tick(Date.parse('2026-12-04T12:00:00+08:00'))
+    await waitFor(async () => built.db.taskCards(aliceId).some((task) => task.status === 'done'), 6_000)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(built.db.raw.prepare("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND kind = 'agent_check'").get(aliceId)).toEqual({ n: 0 })
+    expect(built.db.messages(main).filter((row) => row.role === 'assistant')).toHaveLength(0)
+    expect(built.db.raw.prepare('SELECT COUNT(*) AS n FROM history_docs WHERE task_id = ? AND body LIKE ?').get(main, '%NO_REPLY%')).toEqual({ n: 0 })
+    expect(state.tools).not.toContain('shell.run')
+    expect(state.tools).toContain('web.search')
+    state.mode = 'finish'
+    state.reply = ''
+  })
+
+  it('reports a real finding once and only with read tools', async () => {
+    const { built, aliceId } = await dueSetup()
+    const main = built.db.ensureMainTask(aliceId).id
+    state.mode = 'plain'
+    state.reply = '邮箱里有 3 封没读的，其中 1 封是发票。'
+    await built.agentCheck.tick(Date.parse('2026-12-04T12:00:00+08:00'))
+    await waitFor(async () => built.db.taskCards(aliceId).some((task) => task.status === 'done'), 6_000)
+    await waitFor(async () => built.db.messages(main).some((row) => row.text.includes('发票')), 3_000)
+    const reports = built.db.messages(main).filter((row) => row.role === 'assistant')
+    expect(reports).toHaveLength(1)
+    expect(reports[0]?.text).toContain('发票')
+    expect(reports[0]?.text).not.toContain('NO_REPLY')
+    expect(state.tools).not.toContain('shell.run')
+    const notified = async () =>
+      (built.db.raw.prepare("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND kind = 'agent_check'").get(aliceId) as { n: number }).n
+    await waitFor(async () => (await notified()) === 1, 3_000)
+    expect(await notified()).toBe(1)
+    state.mode = 'finish'
+    state.reply = ''
+  })
+
+  it('respects the daily notification cap', async () => {
+    const { built, aliceId } = await dueSetup()
+    built.db.raw.prepare("UPDATE agents SET check_per_day = 1 WHERE user_id = ?").run(aliceId)
+    const main = built.db.ensureMainTask(aliceId)
+    built.db.addNotification({ id: crypto.randomUUID(), userId: aliceId, kind: 'agent_check', title: 'x', body: 'y', taskId: main.id })
+    await built.agentCheck.tick(Date.parse('2026-12-04T12:00:00+08:00'))
+    expect(built.db.taskCards(aliceId)).toHaveLength(0)
+  })
+})
+
+describe('round categories and activity', () => {
+  const historyOf = async (built: BuiltApp, cookie: string, taskId: string) =>
+    (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/history`, headers: { cookie } })).json() as { rounds: { round: { summary: { category?: string } | null } }[] }
+
+  it('stores a failure category on the finished round', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId
+    state.mode = 'throw'
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '失败一次' } })
+    await waitFor(async () => (await historyOf(built, alice, main)).rounds.length > 0 && (await historyOf(built, alice, main)).rounds[0]!.round.summary !== null)
+    expect((await historyOf(built, alice, main)).rounds[0]!.round.summary?.category).toBe('upstream_error')
+    state.mode = 'finish'
+  })
+
+  it('marks a stopped round as stopped_by_user', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId
+    state.mode = 'plain'
+    state.delay = 500
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '慢一点' } })
+    await waitFor(async () => built.db.task(main)?.status === 'running')
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/stop`, headers: { cookie: alice } })
+    await waitFor(async () => (await historyOf(built, alice, main)).rounds[0]?.round.summary !== null)
+    expect((await historyOf(built, alice, main)).rounds[0]!.round.summary?.category).toBe('stopped_by_user')
+    state.delay = 20
+    state.mode = 'finish'
+  })
+
+  it('reports activity without raw arguments or tokens', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const main = built.db.ensureMainTask(aliceId)
+    const roundId = crypto.randomUUID()
+    built.db.createRound(roundId, main.id)
+    built.agentActivity.note(aliceId, roundId, 'tool.call', { taskId: main.id, callId: 'c1', name: 'web.fetch', args: { url: 'https://example.com/secret?token=abc', apiKey: 'sk-secret' } })
+    const first = crypto.randomUUID()
+    const second = crypto.randomUUID()
+    built.db.createTask({ id: first, userId: aliceId, kind: 'task', parentId: main.id, depth: 1, batchId: roundId, title: '一', prompt: '一', status: 'running' })
+    built.db.createTask({ id: second, userId: aliceId, kind: 'task', parentId: main.id, depth: 1, batchId: roundId, title: '二', prompt: '二', status: 'done' })
+    built.db.setTaskStatus(main.id, 'running')
+    built.db.saveUsageRules(aliceId, '全部: 10点/天 暂停')
+    const activity = (await built.app.inject({ method: 'GET', url: '/api/agent/activity', headers: { cookie: alice } })).json()
+    expect(activity.roundId).toBe(roundId)
+    expect(activity.batch).toEqual({ total: 2, done: 1 })
+    expect(activity.quota).toMatchObject({ rule: '全部', limit: 10, used: 0, paused: false })
+    expect(activity.steps[0]).toMatchObject({ kind: 'search', target: { kind: 'domain', value: 'example.com' } })
+    expect(JSON.stringify(activity)).not.toContain('sk-secret')
+    expect(JSON.stringify(activity)).not.toContain('token=abc')
+  })
+})
+  it('reports a finished task card to its parent only once', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const parent = built.db.ensureMainTask(aliceId)
+    built.db.createTask({ id: 'child', userId: aliceId, kind: 'task', parentId: parent.id, title: '子任务', prompt: 'x', status: 'done' })
+    const child = built.db.task('child')!
+    await built.tasks.reportChild(child)
+    await built.tasks.reportChild(child)
+    const notices = built.db.raw.prepare("SELECT COUNT(*) AS n FROM messages WHERE task_id = ? AND role = 'assistant'").get(parent.id)
+    expect(notices).toEqual({ n: 1 })
+  })
+
+describe('context integration', () => {
+  it('compresses a real turn before sending and keeps the earliest agreement', async () => {
+    const sections = ['1. 用户明确说过的约定和边界', '2. 话题和进展', '3. 文件、网页、旁聊的线索', '4. 称呼和说话方式', '5. 已推翻的旧结论', '6. 试过但失败的做法']
+    const summarizer = async () => ({ text: sections.map((line) => `${line}\n最早约定：苹果`).join('\n'), inputTokens: 100, outputTokens: 20 })
+    {
+      const { built, admin } = await harness({ summarizer, config: { modelContextWindow: 15_000, modelMaxOutputTokens: 1_024 } })
+      const alice = await createUser(built, admin, 'alice')
+      const aliceId = built.db.userByUsername('alice')!.id
+      const main = built.db.ensureMainTask(aliceId).id
+      state.mode = 'plain'
+      state.reply = '收到。'
+      for (let index = 0; index < 80; index += 1) {
+        const text = index === 0 ? `最早约定：苹果。${'内容'.repeat(600)}` : `${'内容'.repeat(600)}`
+        await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text } })
+        await waitFor(async () => ['done', 'failed'].includes(built.db.task(main)?.status ?? ''), 180_000)
+      }
+      expect(built.db.task(main)?.status).toBe('done')
+      const summary = built.db.activeSummary(main)
+      expect(summary?.text).toContain('最早约定：苹果')
+      const usage = built.db.raw.prepare("SELECT COUNT(*) AS n FROM model_usage WHERE purpose = 'compact'").get()
+      expect((usage as { n: number }).n).toBeGreaterThan(0)
+      state.mode = 'finish'
+      state.reply = ''
+    }
+  }, 480_000)
+})
+
+  it('stops the round on compression failure and keeps every original', async () => {
+    const summarizer = async () => {
+      return { text: '没有分段', inputTokens: 10, outputTokens: 1 }
+    }
+    {
+      const { built, admin } = await harness({ summarizer, config: { modelContextWindow: 8_192, modelMaxOutputTokens: 1_024 } })
+      const alice = await createUser(built, admin, 'alice')
+      const aliceId = built.db.userByUsername('alice')!.id
+      const main = built.db.ensureMainTask(aliceId).id
+      state.mode = 'plain'
+      state.reply = '收到。'
+      for (let index = 0; index < 45; index += 1) {
+        await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '内容'.repeat(600) } })
+        await waitFor(async () => ['done', 'failed'].includes(built.db.task(main)?.status ?? ''), 120_000)
+        if (built.db.task(main)?.status === 'failed') break
+      }
+      const task = built.db.task(main)!
+      expect(task.status).toBe('failed')
+      expect(task.error_category).toBe('context_overflow')
+      // History tools count toward the budget too, so it trips a little earlier; every original stays.
+      expect(built.db.messages(main).filter((row) => row.role === 'user').length).toBeGreaterThanOrEqual(5)
+      expect(built.db.activeSummary(main)).toBeUndefined()
+      await waitFor(async () => built.db.rounds(main).some((round) => (round.summary ?? '').includes('context_overflow')), 3_000)
+      expect(built.db.rounds(main).map((round) => round.summary).join(' ')).toContain('context_overflow')
+      state.mode = 'finish'
+      state.reply = ''
+    }
+  }, 300_000)
+
+  it('invalidates summaries when a memory is deleted', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const main = built.db.ensureMainTask(aliceId)
+    built.db.addMessage({ id: 'm', taskId: main.id, role: 'user', text: 'x', seq: 1 })
+    built.db.saveSummary({ id: 's', taskId: main.id, userId: aliceId, text: 'x', from: 0, to: 1, dataVersion: built.db.dataVersion(aliceId) })
+    const memory = built.db.addMemory({ id: crypto.randomUUID(), userId: aliceId, text: '喜欢蓝' })
+    const before = built.db.dataVersion(aliceId)
+    await built.app.inject({ method: 'DELETE', url: `/api/memories/${memory.id}`, headers: { cookie: alice } })
+    expect(built.db.activeSummary(main.id)).toBeUndefined()
+    expect(built.db.dataVersion(aliceId)).toBe(before + 1)
+  })
+
+describe('A47 ending results', () => {
+  it('keeps one true result bubble and does not append the finish summary twice', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId
+    state.mode = 'summaried'
+    state.reply = '周六上午去动物园，先看熊猫馆。'
+    state.summary = '已经按你说的做完了'
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '查攻略' } })
+    await waitFor(async () => ['done','failed'].includes(built.db.task(main)?.status ?? ''))
+    await waitFor(async () => built.db.rounds(main).some((round) => round.status === 'done'), 3_000)
+    const bubbles = built.db.rounds(main).flatMap((round) => built.db.bubbles(round.id)).filter((bubble) => bubble.type === 'text')
+    expect(bubbles.map((bubble) => (bubble.text ?? '').trim())).toEqual(['周六上午去动物园，先看熊猫馆。'])
+    state.mode = 'finish'; state.reply = ''; state.summary = ''
+  })
+
+  it('fails the round instead of inventing a done template when there is no result', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId
+    state.mode = 'plain'
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '查攻略' } })
+    await waitFor(async () => ['done', 'failed'].includes(built.db.task(main)?.status ?? ''))
+    expect(built.db.task(main)?.status).toBe('failed')
+    // The round settles after the status flip and an awaited snapshot.
+    await waitFor(async () => built.db.rounds(main).every((round) => round.status !== 'running'))
+    const failed = built.db.rounds(main).at(-1)
+    expect(failed?.summary).toContain('upstream_error')
+    expect(built.db.messages(main).map((row) => row.text).join(' ')).not.toContain('已经按你说的做完了')
+    state.mode = 'finish'
+  })
+
+  it('accepts an attachment-only message in a side chat', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const side = (await built.app.inject({ method: 'POST', url: '/api/agent/chats', headers: { cookie: alice } })).json().chat.id as string
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${side}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'uploads' } })
+    await writeFile(path.join(built.tasks.deps.paths.task(aliceId, side), 'uploads', '账单.pdf'), '%PDF-1.4 test')
+    state.mode = 'finish'; state.reply = '收到附件。'
+    const sent = await built.app.inject({ method: 'POST', url: `/api/tasks/${side}/messages`, headers: { cookie: alice }, payload: { text: '', attachments: ['uploads/账单.pdf'] } })
+    expect(sent.statusCode, sent.body).toBe(202)
+    expect(built.db.messages(side)).toHaveLength(1)
+    expect(built.db.messages(side)[0]?.attachments).toContain('账单.pdf')
+    await waitFor(async () => ['done','failed'].includes(built.db.task(side)?.status ?? ''))
+    expect(built.db.bubbles(built.db.rounds(side)[0]!.id).some((bubble) => (bubble.text ?? '').includes('收到附件'))).toBe(true)
+    state.reply = ''
+  })
+})
+
+  it('keeps one page bubble when a page republishes in the same round', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const main = built.db.ensureMainTask(aliceId)
+    const round = crypto.randomUUID()
+    built.db.createRound(round, main.id)
+    const payload = { taskId: main.id, pageId: 'p1', pageVersion: 1, title: '网页', url: '/pages/p1', path: 'public/index.html', expiresAt: 0 }
+    await built.tasks.emit(main.id, 'preview.ready', payload)
+    await built.tasks.emit(main.id, 'preview.ready', { ...payload, pageVersion: 2 })
+    expect(built.db.bubbles(round).filter((bubble) => bubble.type === 'page')).toHaveLength(1)
+  })
+
+describe('task cards', () => {
+  it('only nests one level and caps a round at three cards', async () => {
+    const { built, admin } = await harness({ concurrent: 10 })
+    await createUser(built, admin, 'alice', 10)
+    const owner = built.db.userByUsername('alice')!
+    const session = { id: owner.id, username: owner.username, display_name: owner.display_name, role: owner.role } as never
+    const main = built.db.ensureMainTask(owner.id)
+    state.delay = 5_000
+    const round = 'batch-one'
+    for (let index = 1; index <= 3; index += 1) {
+      await built.tasks.dispatch(main, session, round, `card ${index}`, `prompt ${index}`)
+    }
+    await expect(built.tasks.dispatch(main, session, round, 'card 4', 'prompt 4')).rejects.toThrow('一次最多派 3 张')
+    const child = built.db.batchCards(main.id, round)[0]!
+    await expect(built.tasks.dispatch(child, session, 'batch-two', 'nested', 'nested prompt')).rejects.toThrow('任务卡不能再派任务卡')
+    await expect(built.tasks.create(session, { prompt: 'deep', kind: 'task', depth: 2 })).rejects.toThrow('任务卡不能再派任务卡')
+    state.delay = 20
+  })
+
+  it('queues the sixth running card and starts it after one ends', async () => {
+    const { built, admin } = await harness({ concurrent: 10 })
+    await createUser(built, admin, 'alice', 10)
+    const owner = built.db.userByUsername('alice')!
+    const session = { id: owner.id, username: owner.username, display_name: owner.display_name, role: owner.role } as never
+    const main = built.db.ensureMainTask(owner.id)
+    state.delay = 5_000
+    const ids: string[] = []
+    for (let index = 1; index <= 5; index += 1) {
+      ids.push((await built.tasks.dispatch(main, session, `batch-${index}`, `card ${index}`, `prompt ${index}`)).taskId)
+    }
+    const sixth = await built.tasks.dispatch(main, session, 'batch-6', 'card 6', 'prompt 6')
+    expect(sixth.queued).toBe(true)
+    expect(built.db.task(sixth.taskId)!.status).toBe('queued')
+    expect(sixth.position).toBeGreaterThan(0)
+    built.tasks.stop(session, ids[0]!)
+    await waitFor(async () => built.db.task(sixth.taskId)!.status === 'running')
+    state.delay = 20
+  })
+
+  it('does not give cards the dispatch tool', async () => {
+    const { built, admin } = await harness({ concurrent: 10 })
+    await createUser(built, admin, 'alice', 10)
+    const owner = built.db.userByUsername('alice')!
+    const session = { id: owner.id, username: owner.username, display_name: owner.display_name, role: owner.role } as never
+    const main = built.db.ensureMainTask(owner.id)
+    state.delay = 5_000
+    state.tools = []
+    await built.tasks.message(session, main.id, 'go')
+    await waitFor(async () => state.calls >= 1)
+    expect(state.tools).toContain('task.dispatch')
+    state.tools = []
+    const card = await built.tasks.create(session, { prompt: 'alone', kind: 'task', parentId: main.id, depth: 1 })
+    await waitFor(async () => state.calls >= 2)
+    expect(state.tools).not.toContain('task.dispatch')
+    state.delay = 20
+    state.mode = 'finish'
+  })
+})
+
+describe('batch report', () => {
+  it('reports once after every card settles and carries deliverables', async () => {
+    const { built, admin } = await harness({ concurrent: 10 })
+    const alice = await createUser(built, admin, 'alice', 10)
+    const parent = built.db.ensureMainTask(built.db.userByUsername('alice')!.id)
+    const batch = 'batch-report'
+    const ids = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+    const deliverable = crypto.randomUUID()
+    ids.forEach((id, index) => {
+      built.db.createTask({ id, userId: parent.user_id, kind: 'task', parentId: parent.id, depth: 1, batchId: batch, title: `卡 ${index + 1}`, prompt: '做', status: index === 1 ? 'failed' : 'done' })
+      built.db.addMessage({ id: crypto.randomUUID(), taskId: id, role: 'assistant', text: `结果 ${index + 1}`, seq: 1 })
+    })
+    built.db.addDeliverable({ id: deliverable, taskId: ids[0]!, path: 'public/a.html', name: 'a.html', size: 1, mime: 'text/html' })
+    const before = built.db.messages(parent.id).length
+    await built.tasks.reportChild(built.db.task(ids[0]!)!)
+    await built.tasks.reportChild(built.db.task(ids[1]!)!)
+    await built.tasks.reportChild(built.db.task(ids[2]!)!)
+    const messages = built.db.messages(parent.id)
+    expect(messages).toHaveLength(before + 1)
+    expect(messages.at(-1)!.text).toContain('这一批 3 件都结束了')
+    const round = built.db.round(messages.at(-1)!.round_id!)!
+    expect(built.db.bubbles(round.id)).toMatchObject([{ type: 'deliverable', deliverable_id: deliverable }])
+    const events = (await built.app.inject({ method: 'GET', url: `/api/tasks/${parent.id}/events/history`, headers: { cookie: alice } })).json().events as { kind: string; payload: { deliverableId?: string; messageId: string } }[]
+    const bubbleEvent = events.find((event) => event.kind === 'message.bubble' && event.payload.deliverableId === deliverable)
+    expect(bubbleEvent?.payload.messageId).toBe(built.db.bubbles(round.id)[0]!.id)
+    const history = (await built.app.inject({ method: 'GET', url: `/api/tasks/${parent.id}/history`, headers: { cookie: alice } })).json()
+    const bubble = history.rounds.flatMap((entry: { bubbles: unknown[] }) => entry.bubbles).find((item: { deliverableId?: string }) => item.deliverableId === deliverable)
+    expect(bubble).toMatchObject({ deliverableSize: 1, deliverableMime: 'text/html' })
+  })
+
+  it('waits while any card in the batch is still running', async () => {
+    const { built, admin } = await harness({ concurrent: 10 })
+    await createUser(built, admin, 'alice', 10)
+    const parent = built.db.ensureMainTask(built.db.userByUsername('alice')!.id)
+    const done = crypto.randomUUID()
+    const running = crypto.randomUUID()
+    for (const [id, status] of [[done, 'done'], [running, 'running']] as const) {
+      built.db.createTask({ id, userId: parent.user_id, kind: 'task', parentId: parent.id, depth: 1, batchId: 'batch-wait', title: id, prompt: 'p', status })
+    }
+    const before = built.db.messages(parent.id).length
+    await built.tasks.reportChild(built.db.task(done)!)
+    expect(built.db.messages(parent.id)).toHaveLength(before)
+  })
+})
+
+describe('quota gate', () => {
+  it('stops before the model when paused and runs after a grant', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceRow = built.db.userByUsername('alice')!
+    const main = built.db.ensureMainTask(aliceRow.id)
+    const cookie = alice
+    await built.app.inject({ method: 'PUT', url: '/api/agent/limits', headers: { cookie }, payload: { text: '全部: 1点/小时 暂停' } })
+    const first = await built.app.inject({ method: 'POST', url: `/api/tasks/${main.id}/messages`, headers: { cookie }, payload: { text: '跑一下' } })
+    expect(first.statusCode).toBe(202)
+    await waitFor(async () => built.db.task(main.id)!.status === 'failed')
+    expect(state.calls).toBe(0)
+    expect(built.db.task(main.id)!.error_category).toBe('quota_exceeded')
+    expect(built.db.rounds(main.id)[0]!.summary).toContain('quota_exceeded')
+    expect(built.db.notifications(aliceRow.id, 10).some((row) => row.kind === 'usage_paused')).toBe(true)
+    await built.app.inject({ method: 'POST', url: '/api/agent/limits/grant', headers: { cookie }, payload: { scope: 'all', period: 'hour', points: 100 } })
+    const second = await built.app.inject({ method: 'POST', url: `/api/tasks/${main.id}/messages`, headers: { cookie }, payload: { text: '再来' } })
+    expect(second.statusCode).toBe(202)
+    await waitFor(async () => built.db.task(main.id)!.status === 'done')
+    expect(state.calls).toBe(1)
+  })
+
+  it('stops every card without another model call', async () => {
+    const { built, admin } = await harness({ concurrent: 10 })
+    await createUser(built, admin, 'alice', 10)
+    const owner = built.db.userByUsername('alice')!
+    const session = { id: owner.id, username: owner.username, display_name: owner.display_name, role: owner.role } as never
+    const main = built.db.ensureMainTask(owner.id)
+    state.delay = 5_000
+    for (let index = 1; index <= 5; index += 1) await built.tasks.dispatch(main, session, `stop-${index}`, `card ${index}`, 'p')
+    await waitFor(async () => state.calls >= 5)
+    const calls = state.calls
+    const stopped = (await built.app.inject({ method: 'POST', url: '/api/agent/tasks/stop', headers: { cookie: await loginAs(built, 'alice', 'password-123') } })).json()
+    expect(stopped.stopped).toBe(5)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(state.calls).toBe(calls)
+    expect(built.db.taskCards(owner.id).every((task) => ['cancelled', 'failed'].includes(task.status))).toBe(true)
+    state.delay = 20
+  })
+})
+
+describe('quota reminder', () => {
+  it('notifies once per period and keeps running', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const owner = built.db.userByUsername('alice')!
+    const main = built.db.ensureMainTask(owner.id)
+    await built.app.inject({ method: 'PUT', url: '/api/agent/limits', headers: { cookie: alice }, payload: { text: '全部: 1点/小时 提醒' } })
+    for (const text of ['一', '二']) {
+      const response = await built.app.inject({ method: 'POST', url: `/api/tasks/${main.id}/messages`, headers: { cookie: alice }, payload: { text } })
+      expect(response.statusCode).toBe(202)
+      await waitFor(async () => built.db.task(main.id)!.status === 'done')
+    }
+    expect(state.calls).toBe(2)
+    expect(built.db.notifications(owner.id, 20).filter((row) => row.kind === 'usage_reminder')).toHaveLength(1)
+  })
+})
+
+describe('continuation quota', () => {
+  it('answers a follow-up while another side chat is at the limit', async () => {
+    state.delay = 5_000
+    const { built, admin } = await harness({ concurrent: 1 })
+    const alice = await createUser(built, admin, 'alice', 1)
+    const send = (prompt: string) => built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt } })
+
+    const done = await send('先做完')
+    const doneId = (done.json() as { task: { id: string } }).task.id
+    await waitFor(async () => built.db.task(doneId)?.status === 'running')
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${doneId}/stop`, headers: { cookie: alice } })
+    await waitFor(async () => built.db.task(doneId)?.status === 'cancelled')
+    await waitFor(async () => !built.tasks.busy(doneId))
+
+    const base = state.calls
+    const busy = await send('占着名额')
+    const busyId = (busy.json() as { task: { id: string } }).task.id
+    await waitFor(async () => built.db.task(busyId)?.status === 'running')
+    await waitFor(async () => state.calls === base + 1)
+    const before = state.calls
+
+    const follow = await built.app.inject({ method: 'POST', url: `/api/tasks/${doneId}/messages`, headers: { cookie: alice }, payload: { text: '接着做' } })
+    expect(follow.statusCode).toBe(202)
+    expect(follow.json().queued).toBe(false)
+    expect(built.db.task(doneId)?.status).toBe('running')
+    await waitFor(async () => state.calls === before + 1)
+
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${busyId}/stop`, headers: { cookie: alice } })
+
+  })
+
+  it('takes one message for a repeated clientId', async () => {
+    state.delay = 20
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '写一份' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+
+    const send = () =>
+      built.app.inject({
+        method: 'POST',
+        url: `/api/tasks/${taskId}/messages`,
+        headers: { cookie: alice },
+        payload: { text: '再补一句', clientId: 'client-1' },
+      })
+    const first = await send()
+    const second = await send()
+    expect(first.statusCode).toBe(202)
+    expect(second.statusCode).toBe(202)
+    expect(second.json().duplicate).toBe(true)
+    expect(second.json().messageId).toBe(first.json().messageId)
+    expect(built.db.messages(taskId).filter((row) => row.text === '再补一句')).toHaveLength(1)
+
+    const raced = await Promise.all([send(), send()])
+    expect(raced.map((row) => row.json().messageId)).toEqual([first.json().messageId, first.json().messageId])
+    expect(built.db.messages(taskId).filter((row) => row.text === '再补一句')).toHaveLength(1)
+
+    const other = await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${taskId}/messages`,
+      headers: { cookie: alice },
+      payload: { text: '再补一句', clientId: 'client-2' },
+    })
+    expect(other.json().messageId).not.toBe(first.json().messageId)
+    expect(built.db.messages(taskId).filter((row) => row.text === '再补一句')).toHaveLength(2)
+  })
+})
+
+describe('task list and history paging', () => {
+  it('counts come with the list, detail and history return pages', async () => {
+    const { built, admin } = await harness({ concurrent: 6 })
+    const alice = await createUser(built, admin, 'pager')
+    const me = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: alice } })).json().user.id as string
+    const id = crypto.randomUUID()
+    built.db.createTask({ id, userId: me, title: '分页', prompt: 'x', status: 'done' })
+    for (let index = 0; index < 120; index += 1) {
+      built.db.addMessage({ id: crypto.randomUUID(), taskId: id, role: index % 2 === 0 ? 'user' : 'assistant', text: `m${index}`, seq: index + 1 })
+    }
+    for (let index = 0; index < 25; index += 1) built.db.createRound(crypto.randomUUID(), id)
+
+    const listed = (await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { cookie: alice } })).json().tasks as { id: string; title: string; messageCount: number; deliverableCount: number; unread: boolean }[]
+    const row = listed.find((task) => task.title === '分页')!
+    expect(row.messageCount).toBe(120)
+    expect(row.deliverableCount).toBe(0)
+    expect(row.unread).toBe(true)
+
+    const texts = async (query: string): Promise<string[]> => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${id}${query}`, headers: { cookie: alice } })
+      expect(response.statusCode).toBe(200)
+      return (response.json().messages as { text: string }[]).map((message) => message.text)
+    }
+    const latest = await texts('')
+    expect(latest).toHaveLength(100)
+    expect(latest.at(-1)).toBe('m119')
+    expect((await texts('?limit=20')).at(0)).toBe('m100')
+    expect((await texts('?limit=20')).at(-1)).toBe('m119')
+    expect((await texts('?before=101&limit=10')).at(0)).toBe('m90')
+
+    const history = async (query: string): Promise<number> => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${id}/history${query}`, headers: { cookie: alice } })
+      expect(response.statusCode).toBe(200)
+      return (response.json().rounds as unknown[]).length
+    }
+    expect(await history('')).toBe(20)
+    expect(await history('?limit=25')).toBe(25)
+  })
+})
+
+describe('task warm-up', () => {
+  it('claims one sandbox per task and skips the second call', async () => {
+    const { built, admin } = await harness({ concurrent: 6 })
+    const alice = await createUser(built, admin, 'warmer')
+    const other = await createUser(built, admin, 'warmer2')
+    const mine = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: alice } })).json().user.id as string
+    const id = crypto.randomUUID()
+    built.db.createTask({ id, userId: mine, title: '预热', prompt: 'x', status: 'done' })
+    const acquire = vi.spyOn(built.exec, 'acquire').mockResolvedValue({ status: 'ready', tier: 'L1' })
+
+    const first = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/warm`, headers: { cookie: alice } })
+    expect(first.statusCode).toBe(200)
+    expect(first.json()).toEqual({ warmed: true })
+    expect(acquire).toHaveBeenCalledTimes(1)
+    expect(acquire).toHaveBeenCalledWith(id, mine, 'L1', 0, mine)
+
+    const second = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/warm`, headers: { cookie: alice } })
+    expect(second.json()).toEqual({ warmed: false })
+    expect(acquire).toHaveBeenCalledTimes(1)
+
+    expect((await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/warm`, headers: { cookie: other } })).statusCode).toBe(404)
+  })
+})

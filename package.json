@@ -1,0 +1,41 @@
+{
+  "name": "cellar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sandboxed agent workspace: Fastify API, PWA shell, shared event contract, hardened sandbox image.",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "packageManager": "npm@11.20.0",
+  "workspaces": [
+    "apps/api",
+    "apps/web",
+    "packages/shared",
+    "packages/storage",
+    "apps/sandboxd",
+    "packages/sandbox"
+  ],
+  "scripts": {
+    "check": "npm run typecheck:shared && npm run typecheck:storage && npm run typecheck:sandboxd && npm run typecheck:api && npm run typecheck:web",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck:shared": "tsc -p packages/shared/tsconfig.json --noEmit",
+    "typecheck:storage": "tsc -p packages/storage/tsconfig.json --noEmit",
+    "typecheck:api": "tsc -p apps/api/tsconfig.json --noEmit",
+    "typecheck:web": "tsc -p apps/web/tsconfig.json --noEmit",
+    "build": "npm run build -w @cellar/shared && npm run build -w @atelier/storage && npm run build -w @cellar/api && npm run build -w @cellar/web",
+    "dev": "npm run dev --workspaces --if-present --parallel",
+    "dev:api": "npm run dev -w @cellar/api",
+    "dev:web": "npm run dev -w @cellar/web",
+    "start": "npm run start -w @cellar/api",
+    "dev:sandboxd": "npm run dev -w @atelier/sandboxd",
+    "typecheck:sandboxd": "tsc -p apps/sandboxd/tsconfig.json --noEmit",
+    "test:gate-pick": "node deploy/preview-gate.pick.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "undici": "7.16.0"
+  }
+}

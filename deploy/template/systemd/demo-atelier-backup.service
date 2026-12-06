@@ -1,0 +1,9 @@
+[Unit]
+Description=Atelier backup (demo)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash @@ROOT@@/scripts/backup.sh
+Nice=10
+IOSchedulingClass=idle
