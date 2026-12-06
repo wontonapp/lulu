@@ -160,14 +160,22 @@ export class FastReply {
       ended: false,
     }
     this.#active.set(task.id, active)
-    active.timer = setTimeout(() => {
-      if (turn.awayFromStep() && !turn.signal.aborted) {
+    const arm = (delay: number): void => {
+      active.timer = setTimeout(() => {
+        if (turn.signal.aborted || active.controller.signal.aborted) {
+          this.#active.delete(task.id)
+          return
+        }
+        // The step moved under us (a tool started, a stream resumed): try again.
+        if (!turn.awayFromStep()) {
+          arm(300)
+          return
+        }
         void this.#run(task, user, lines, ids, turn, active).catch(() => undefined)
-      } else {
-        this.#active.delete(task.id)
-      }
-    }, turn.msUntilAway())
-    active.timer.unref()
+      }, delay)
+      active.timer.unref()
+    }
+    arm(turn.msUntilAway())
   }
 
   async #run(task: TaskRow, user: UserRow, lines: string[], ids: string[], turn: FastTurn, active: Active): Promise<void> {
