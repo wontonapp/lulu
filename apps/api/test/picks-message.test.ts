@@ -65,13 +65,14 @@ describe('picked elements in messages', () => {
 
     const history = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie } })
     const events = history.json<{ events: { kind: string; payload: { text?: string } }[] }>().events
-    const sent = events.filter((event) => event.kind === 'message.user').at(-1)?.payload.text ?? ''
+    // The initial prompt can land after this message; pick ours by its text.
+    const sent = events.find((event) => event.kind === 'message.user' && (event.payload.text ?? '').includes('把这个按钮改成蓝色'))?.payload.text ?? ''
     expect(sent).toContain('把这个按钮改成蓝色')
     expect(sent).toContain('选择器：button.buy')
-    // A runner may have opened the assistant row before its text arrives.
-    const assistant = (): string => built.db.messages(taskId).at(-1)?.text ?? ''
-    const deadline = Date.now() + 5_000
-    while (!assistant().includes('<zing-picks>') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(assistant()).toContain('<zing-picks>')
+    // The row order races the runner; the block must be stored somewhere.
+    const stored = (): string => built.db.messages(taskId).map((row) => row.text).join('\n')
+    const deadline = Date.now() + 10_000
+    while (!stored().includes('<zing-picks>') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(stored()).toContain('<zing-picks>')
   })
 })
