@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type { Db } from '../db.js'
 import { HttpError } from '../tasks.js'
 import type { MintContext } from './context.js'
+import { STARTER_CHARACTERS } from './constants.js'
 import { itemById, viewItem } from './items.js'
 import type { Tier } from './blind.js'
 
@@ -48,7 +49,10 @@ export function adminSetEntry(ctx: MintContext, machineId: string, input: Record
   const item = itemById(ctx.db, itemId)
   if (!item) throw new HttpError(404, 'not_found', '没有这款')
   if (item.kind !== machine.kind) throw new HttpError(400, 'invalid_input', '类型对不上')
-  ctx.db.raw.prepare('INSERT INTO blind_entries (machine_id, item_id, tier) VALUES (?, ?, ?) ON CONFLICT(machine_id, item_id) DO UPDATE SET tier = excluded.tier')
+  if (item.creator_id !== 'platform') throw new HttpError(400, 'invalid_input', '只有官方作品能进扭蛋池')
+  if ((STARTER_CHARACTERS as readonly string[]).includes(item.id)) throw new HttpError(400, 'invalid_input', '新手猫不进扭蛋池')
+  if (item.status !== 'active') throw new HttpError(400, 'invalid_input', '这款不在架上')
+  ctx.db.raw.prepare('INSERT INTO blind_entries (machine_id, item_id, tier, manual) VALUES (?, ?, ?, 1) ON CONFLICT(machine_id, item_id) DO UPDATE SET tier = excluded.tier, manual = 1')
     .run(machineId, itemId, tier)
   return adminMachines(ctx.db).find((row) => row.id === machineId)
 }

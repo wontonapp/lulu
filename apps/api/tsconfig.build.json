@@ -1,6 +1,8 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "tsBuildInfoFile": "dist/.tsbuildinfo",
+    "noEmit": false,
     "rootDir": "src",
     "outDir": "dist",
     "sourceMap": true,

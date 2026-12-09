@@ -64,11 +64,11 @@ export function AdminMachines() {
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2 rounded-lg border p-2">
         <Input value={newTitle} onChange={(event) => setNewTitle(event.target.value)} placeholder="新机器名" className="w-40" />
-        <select className="h-9 rounded-md border border-input bg-card pl-2.5 text-sm" value={newKind} onChange={(event) => { const next = event.target.value as 'character' | 'transform'; setNewKind(next); if (next === 'transform') setNewCategory('potion') }}>
+        <select className="h-9 rounded-md border border-input bg-card dark:bg-muted pl-2.5 text-sm" value={newKind} onChange={(event) => { const next = event.target.value as 'character' | 'transform'; setNewKind(next); if (next === 'transform') setNewCategory('potion') }}>
           <option value="character">角色</option>
           <option value="transform">药水</option>
         </select>
-        <select className="h-9 rounded-md border border-input bg-card pl-2.5 text-sm" value={newCategory} onChange={(event) => setNewCategory(event.target.value as AdminMachine['category'])}>
+        <select className="h-9 rounded-md border border-input bg-card dark:bg-muted pl-2.5 text-sm" value={newCategory} onChange={(event) => setNewCategory(event.target.value as AdminMachine['category'])}>
           <option value="theme">主题</option>
           <option value="basic">基础</option>
           <option value="potion">药水</option>
@@ -95,7 +95,7 @@ export function AdminMachines() {
             />
             <span className="text-xs text-muted-foreground">{CATEGORY[machine.category]} · {machine.kind === 'character' ? '角色' : '药水'} · {machine.entries.length} 款</span>
             <div className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
-              <span className="text-xs text-muted-foreground tabular-nums">{machine.price} 点/次</span>
+              <span className="text-xs text-muted-foreground tabular-nums">{machine.price} 点数/次</span>
               <Button
                 size="sm"
                 onClick={() => save.mutate(
@@ -117,7 +117,7 @@ export function AdminMachines() {
                 <Cover clip={undefined} portrait={entry.portraitSmall ?? entry.portrait} alt={entry.name} className="w-9 shrink-0 rounded" noToggle />
                 <span className="min-w-0 flex-1 truncate text-xs">{entry.name}</span>
                 <select
-                  className="h-7 w-16 rounded border border-input bg-card pr-6 pl-1.5 text-xs"
+                  className="h-7 w-16 rounded border border-input bg-card dark:bg-muted pr-6 pl-1.5 text-xs"
                   value={entry.tier}
                   aria-label={`${entry.name} 档位`}
                   onChange={(event) => setEntry.mutate({ machineId: machine.id, itemId: entry.itemId, tier: event.target.value })}

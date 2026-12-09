@@ -36,7 +36,7 @@ export const ANALYTICS_FEATURES = {
   wechat: '微信',
   lulu: '噜噜主动',
   social: '好友与群聊',
-  mint: '铸造',
+  mint: '设计',
   gacha: '扭蛋',
   potion: '药水',
   trade: '交易',
@@ -57,7 +57,7 @@ export const ANALYTICS_EVENTS = {
   'auth.register': { feature: 'account', props: {} },
   'auth.login': { feature: 'account', props: {} },
   'auth.logout': { feature: 'account', props: {} },
-  'onboarding.step': { feature: 'onboarding', props: { step: oneOf('start', 'pet_picked', 'named', 'first_message', 'completed') } },
+  'onboarding.step': { feature: 'onboarding', props: { step: oneOf('start', 'pet_picked', 'named', 'first_message', 'need_saved', 'quiet_saved', 'platforms_skipped', 'skipped', 'all_skipped', 'completed') } },
   'onboarding.completed': { feature: 'onboarding', props: {} },
   'message.sent': {
     feature: 'chat',
@@ -67,11 +67,14 @@ export const ANALYTICS_EVENTS = {
   'chat.seen': { feature: 'chat', props: { kind: MESSAGE_KINDS, ms: count } },
   'chat.first_token': { feature: 'chat', props: { kind: MESSAGE_KINDS, ms: count } },
   'chat.fast_reply': { feature: 'chat', props: { intent: oneOf('answered', 'steer', 'stop', 'new_work'), ms: count, tokens: count } },
+  'suggest.shown': { feature: 'chat', props: { source: oneOf('history', 'followup', 'autocomplete'), surface: oneOf('desktop', 'mobile') } },
+  'suggest.accepted': { feature: 'chat', props: { source: oneOf('history', 'followup', 'autocomplete'), surface: oneOf('desktop', 'mobile') } },
   'task.started': { feature: 'task', props: { kind: TASK_KINDS } },
   'task.finished': { feature: 'task', props: { kind: TASK_KINDS, durationMs: count } },
   'task.failed': { feature: 'task', props: { kind: TASK_KINDS, durationMs: count, cause: text } },
   'task.waiting': { feature: 'task', props: { kind: TASK_KINDS, durationMs: count } },
   'task.stopped': { feature: 'task', props: { kind: TASK_KINDS, durationMs: count, where: oneOf('queued', 'running', 'waiting') } },
+  'connector.viewed': { feature: 'connector', props: { source: text } },
   'connector.connected': { feature: 'connector', props: { catalog: text } },
   'connector.failed': { feature: 'connector', props: { catalog: text, reason: text } },
   'connector.disconnected': { feature: 'connector', props: { catalog: text } },
@@ -91,6 +94,7 @@ export const ANALYTICS_EVENTS = {
   'bounty.taken': { feature: 'bounty', props: {} },
   'bounty.delivered': { feature: 'bounty', props: {} },
   'bounty.accepted': { feature: 'bounty', props: {} },
+  'bounty.settled': { feature: 'bounty', props: {} },
   'checkin.done': { feature: 'checkin', props: {} },
   'cobuild.task_started': { feature: 'cobuild', props: {} },
   'quota.hit': { feature: 'quota', props: { scope: oneOf('all', 'chat', 'group'), action: oneOf('pause', 'remind') } },
@@ -135,15 +139,18 @@ export const ANALYTICS_EVENT_LABELS: Record<AnalyticsEventName, string> = {
   'onboarding.step': '新手引导一步',
   'onboarding.completed': '走完新手引导',
   'message.sent': '发消息',
-  'side.opened': '开旁聊',
+  'side.opened': '开临时会话',
   'chat.seen': '噜噜看到消息',
   'chat.first_token': '噜噜开口',
   'chat.fast_reply': '噜噜先回一句',
+  'suggest.shown': '显示输入建议',
+  'suggest.accepted': '采纳输入建议',
   'task.started': '任务开始',
   'task.finished': '任务完成',
   'task.failed': '任务失败',
   'task.waiting': '等用户回答',
   'task.stopped': '任务被停',
+  'connector.viewed': '打开连接说明',
   'connector.connected': '连上连接器',
   'connector.failed': '连接器失败',
   'connector.disconnected': '断开连接器',
@@ -154,7 +161,7 @@ export const ANALYTICS_EVENT_LABELS: Record<AnalyticsEventName, string> = {
   'friend.accepted': '成为好友',
   'group.created': '建群',
   'group.joined': '入群',
-  'mint.order_created': '开铸造单',
+  'mint.order_created': '新建设计单',
   'gacha.opened': '扭蛋',
   'potion.used': '用药水',
   'trade.created': '发起交换',
@@ -163,6 +170,7 @@ export const ANALYTICS_EVENT_LABELS: Record<AnalyticsEventName, string> = {
   'bounty.taken': '接悬赏',
   'bounty.delivered': '交悬赏',
   'bounty.accepted': '收悬赏',
+  'bounty.settled': '结算悬赏',
   'checkin.done': '签到',
   'cobuild.task_started': '开共建卡',
   'quota.hit': '撞到用量上限',
@@ -177,8 +185,8 @@ export const ANALYTICS_EVENT_LABELS: Record<AnalyticsEventName, string> = {
 
 /** Known property values in Chinese; anything else falls back to 其他. */
 export const ANALYTICS_VALUE_LABELS: Record<string, Record<string, string>> = {
-  step: { start: '开始引导', pet_picked: '选好猫', named: '起好名字', first_message: '在主对话说第一句', completed: '引导完成' },
-  kind: { main: '主对话', side: '旁聊', dm: '私聊', group: '群聊', task: '任务卡', friend: '好友私聊', cobuild: '共建', character: '角色', transform: '变身' },
+  step: { start: '开始引导', pet_picked: '选好噜噜', named: '起好名字', first_message: '在主对话说第一句', need_saved: '记下第一件事', quiet_saved: '定了安静时段', platforms_skipped: '先不连平台', skipped: '跳过一项', all_skipped: '以后再说', completed: '引导完成' },
+  kind: { main: '主对话', side: '临时会话', dm: '私聊', group: '群聊', task: '任务', friend: '好友私聊', cobuild: '共建', character: '角色', transform: '药水' },
   where: { queued: '排队中', running: '运行中', waiting: '等回答' },
   intent: { answered: '答一句', steer: '改方向', stop: '停', new_work: '新活' },
   scope: { all: '整个账号', chat: '单个聊天', group: '群' },
@@ -198,23 +206,25 @@ export const ANALYTICS_VALUE_LABELS: Record<string, Record<string, string>> = {
     context_overflow: '上下文超长', transport_unavailable: '通道不可用', connector_missing: '缺连接器', stopped_by_user: '用户停下',
   },
   target: {
-    'chat.send': '发送', 'dm.send': '发私聊', 'group.send': '发群聊', 'side.new': '新建旁聊',
-    'onboarding.pick': '选猫', 'gacha.draw': '扭一下', 'task.stop': '停任务',
+    'chat.send': '发送', 'dm.send': '发私聊', 'group.send': '发群聊', 'side.new': '新建临时会话',
+    'onboarding.pick': '选噜噜', 'gacha.draw': '扭一下', 'task.stop': '停任务',
   },
   route: {
     '/': '主对话', '/login': '登录', '/login/forgot': '找回密码', '/login/forgot/:token': '重置密码', '/register': '注册',
     '/help': '帮助', '/help/:page': '帮助页', '/contacts': '通讯录', '/add/:userId': '加好友', '/dm/:taskId': '私聊',
     '/group/:groupId': '群聊', '/share/:token': '分享', '/shared/:token': '分享', '/scheduled': '定时任务', '/tasks': '任务列表',
-    '/projects': '项目', '/side/new': '新旁聊', '/side/:taskId': '旁聊', '/memory': '记忆', '/settings': '设置', '/me': '我的',
+    '/projects': '项目', '/side/new': '新临时会话', '/side/:taskId': '临时会话', '/memory': '记忆', '/settings': '设置', '/me': '我的',
     '/_lab': '实验室', '/pages': '网页', '/pages/:id': '网页', '/v/:token': '网页分享', '/admin': '管理后台',
-    '/admin/pets': '后台噜噜', '/pets': '噜噜', '/welcome': '欢迎', '/pets/starter': '选猫', '/pets/shop': '商店',
-    '/pets/shop/:itemId': '商品', '/pets/machines/:id': '扭蛋机', '/pets/transfers': '转让', '/pets/mint': '铸造',
-    '/pets/mint/:orderId': '铸造单', '/pets/queue': '设计队列', '/pets/activities': '活动', '/pets/bounties': '悬赏',
+    '/admin/pets': '后台噜噜', '/lulu': '噜噜页', '/lulu/persona': '名字和性格', '/lulu/proactive': '安静时段', '/pets': '我的噜噜', '/welcome': '欢迎', '/pets/starter': '选噜噜', '/pets/shop': '商店',
+    '/pets/shop/:itemId': '商品', '/pets/machines/:id': '扭蛋机', '/pets/transfers': '交换', '/pets/mint': '设计',
+    '/pets/mint/:orderId': '设计单', '/pets/queue': '设计队列', '/pets/activities': '活动', '/pets/bounties': '悬赏',
     '/pets/:petId': '噜噜详情', '/projects/:projectId': '项目', '/t/:taskId': '任务',
     '/admin/analytics': '分析概览', '/admin/analytics/funnel': '分析漏斗', '/admin/analytics/features': '功能使用',
     '/admin/analytics/timeline': '用户时间线', '/admin/analytics/experiments': '实验', '/admin/analytics/experiments/:key': '实验结果',
   },
   variant: { control: '对照组', variant: '实验组' },
+  source: { history: '历史输入', followup: '后续问题', autocomplete: '续写' },
+  surface: { desktop: '桌面', mobile: '手机' },
 }
 
 function milliseconds(ms: number): string {
@@ -238,7 +248,7 @@ export function analyticsValueLabel(key: string, value: string | number | boolea
   return ANALYTICS_VALUE_LABELS[key]?.[value] ?? '其他'
 }
 
-/** "选好猫" style summary: label plus translated fields, never raw JSON. */
+/** "选好噜噜" style summary: label plus translated fields, never raw JSON. */
 export function describeAnalyticsEvent(name: string, props: string | null | undefined): string {
   const label = analyticsEventLabel(name)
   if (!props) return label

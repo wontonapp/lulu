@@ -1,10 +1,13 @@
+// The host shells here export a proxy; loopback must bypass it.
+process.env.NO_PROXY = '127.0.0.1,localhost,::1'
+
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { chromium } from 'playwright-core'
 
 import { KEY, type Harness, eventually, sandboxRuntime, startHarness } from './harness.ts'
 
 // Real wall clock on purpose: the daemon's idle timers are what is under test.
-const PAUSE_MS = 1_500
+const PAUSE_MS = 5_000
 
 let available = false
 let harness: Harness | undefined
@@ -40,6 +43,9 @@ describe('browser sandbox under live CDP', () => {
       const context = browser.contexts()[0] ?? (await browser.newContext())
       const page = context.pages()[0] ?? (await context.newPage())
       await page.goto('about:blank')
+      // A held CDP connection freezes the idle timer instead of re-arming it
+      // every zero milliseconds.
+      expect(harness.pool.find('t-idle')?.pauseTimer).toBeUndefined()
 
       // Two and a half idle windows pass with the connection open.
       await new Promise((resolve) => setTimeout(resolve, PAUSE_MS * 2.5))

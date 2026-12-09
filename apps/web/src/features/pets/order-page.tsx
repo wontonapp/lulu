@@ -1,9 +1,9 @@
 import { isReservedName, RESERVED_NAME_HINT } from '@cellar/shared'
-import { ArrowLeft, Check, ImageOff, RotateCcw } from '@/components/icons'
+import { Check, RotateCcw } from '@/components/icons'
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
-
+import { CatHead, LuluImage } from '@/components/cat-head'
 import { ErrorState } from '@/components/error-state'
 import {
   AlertDialog,
@@ -81,9 +81,9 @@ function DraftCard({ orderId, draft, index, picked, onPick, disabled, onRestart,
         {draft.files.length > 0 ? (
           <Cover clip={draft.files[0]} alt={`草稿 ${index + 1}`} className="rounded-none border-0" />
         ) : (
-          <div className="grid aspect-square place-items-center gap-1.5 bg-muted/50 text-xs text-muted-foreground">
-            <ImageOff className="size-6" />
-            这版没画出来
+          <div className="relative aspect-square bg-muted/50">
+            <CatHead className="absolute inset-0 size-full" />
+            <p className="absolute inset-x-0 bottom-0 bg-muted/80 px-2 py-1.5 text-xs text-muted-foreground backdrop-blur-[1px]">这版没画出来</p>
           </div>
         )}
         {rejected && draft.files.length > 0 && (
@@ -187,7 +187,7 @@ function DraftCard({ orderId, draft, index, picked, onPick, disabled, onRestart,
           <div className="mt-1 flex gap-1">
             {draft.similar.map((one) => (
               <Link key={one.id} to={`/pets/shop/${one.id}`} className="block w-12 overflow-hidden rounded border">
-                {one.portrait && <img src={one.portrait} alt={one.name} className="aspect-square w-full object-cover" loading="lazy" />}
+                <LuluImage src={one.portrait} fallback={one.portraitFallback} transparent={one.transparentPortrait} alt={one.name} className="aspect-square w-full" />
                 <span className="block truncate px-0.5 text-[10px]">{one.name}</span>
               </Link>
             ))}
@@ -196,7 +196,7 @@ function DraftCard({ orderId, draft, index, picked, onPick, disabled, onRestart,
       )}
       {check.tone === 'warn' && draft.check?.upstream !== undefined && (
         <div className="border-t px-2 py-1.5 text-[11px]">
-          <p className="text-warn">画面审核没跑完（上游出错），草稿本身可用：可以重试审核，或直接选这版确认。</p>
+          <p className="text-warn">审核服务出了点问题，草稿本身可用：可以重试审核，或直接选这版确认。</p>
           <div className="mt-1 flex items-center gap-2">
             <Button
               size="sm"
@@ -282,8 +282,8 @@ function SignatureEditor({ order, open, onOpenChange }: { order: Order; open: bo
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>改特色动作</DialogTitle>
-          <DialogDescription>这是这个角色独有的动作，只有头。英文描述会直接进提示词。</DialogDescription>
+          <DialogTitle>改专属动作</DialogTitle>
+          <DialogDescription>这是这个角色独有的动作，身体按定妆图来。英文描述会直接用于生成动作。</DialogDescription>
         </DialogHeader>
         <div className="space-y-2 text-sm">
           <label className="block space-y-1">
@@ -292,7 +292,7 @@ function SignatureEditor({ order, open, onOpenChange }: { order: Order; open: bo
           </label>
           <label className="block space-y-1">
             <span className="text-xs text-muted-foreground">秒数</span>
-            <select className="h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm dark:bg-input/30" value={seconds} onChange={(event) => setSeconds(Number(event.target.value))}>
+            <select className="h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm dark:bg-muted" value={seconds} onChange={(event) => setSeconds(Number(event.target.value))}>
               {[3, 4, 5, 6, 7, 8].map((value) => <option key={value} value={value}>{value} 秒</option>)}
             </select>
           </label>
@@ -311,6 +311,15 @@ function SignatureEditor({ order, open, onOpenChange }: { order: Order; open: bo
   )
 }
 
+// The order stream is the truth while connected; polling only covers a down stream.
+export function useOrderPoll(order: { refetch: () => unknown }, live: 'live' | 'down', terminal: boolean): void {
+  useEffect(() => {
+    if (terminal || live === 'live') return
+    const timer = window.setInterval(() => void order.refetch(), 3_000)
+    return () => window.clearInterval(timer)
+  }, [terminal, live, order.refetch])
+}
+
 export function OrderPage() {
   const { orderId } = useParams()
   const order = useOrder(orderId)
@@ -322,18 +331,14 @@ export function OrderPage() {
   const [signatureOpen, setSignatureOpen] = useState(false)
   const [picked, setPicked] = useState('')
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [restoreConfirm, setRestoreConfirm] = useState(false)
   const [confirmName, setConfirmName] = useState('')
   const [abandonOpen, setAbandonOpen] = useState(false)
   const [extraOpen, setExtraOpen] = useState(false)
   const [error, setError] = useState('')
   const [now, setNow] = useState(Date.now())
   const readOnly = order.data?.viewer === 'admin'
-  // The stream is the fast path; a running version still polls as a fallback.
-  useEffect(() => {
-    if (terminal || (order.data?.status !== 'drafting' && live === 'live')) return
-    const timer = window.setInterval(() => void order.refetch(), 3_000)
-    return () => window.clearInterval(timer)
-  }, [terminal, live, order.data?.status, order.refetch])
+  useOrderPoll(order, live, terminal)
   useEffect(() => {
     if (order.data?.status !== 'drafting') return
     const timer = window.setInterval(() => setNow(Date.now()), 1_000)
@@ -407,7 +412,7 @@ export function OrderPage() {
     abandon.mutate(row.id, {
       onSuccess: () => {
         setAbandonOpen(false)
-        toast.success('已放弃，预扣已原路退回')
+        toast.success('已放弃，先扣的点数已原路退回')
       },
       onError: (failure) => setError(petError(failure).hint),
     })
@@ -416,7 +421,6 @@ export function OrderPage() {
   return (
     <div className="mx-auto max-w-4xl px-4 py-3">
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <Button variant="ghost" size="sm" asChild><Link to="/pets/mint"><ArrowLeft /> 设计</Link></Button>
         <span className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
           {readOnly && <Tag>只读</Tag>}
           {drafting && !readOnly && (live === 'live' ? <><Dot tone="ok" /> 实时更新中</> : <><Dot tone="warn" /> 实时连接已断开，正改用定时刷新</>)}
@@ -449,7 +453,7 @@ export function OrderPage() {
       </p>
       {!closed && (
         <p className="mb-3 text-xs text-muted-foreground">
-          这一单预扣 {row.heldCredits} 点。
+          这一单先扣 {row.heldCredits} 点数。
         </p>
       )}
       {row.status === 'minted' && row.definitionId && (
@@ -466,7 +470,7 @@ export function OrderPage() {
         <section className="mb-4 rounded-lg border bg-card p-4 text-sm">
           <p className="font-medium">{cancelled && row.attempts === 0 ? '超过 7 天没确认，订单已自动放弃' : '这笔单已放弃'}</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            {row.heldCredits} 点预扣已退回
+            {row.heldCredits} 点数已退回
             {row.attempts > 3 ? '；第 4 次起加购草稿的点数不退' : ''}
           </p>
         </section>
@@ -492,14 +496,16 @@ export function OrderPage() {
               {(row.request.actions ?? []).length > 0 && (
                 <p className="mt-1">
                   动作：{(row.request.actions ?? []).map((action) => `${action.name} ${action.durationSec} 秒`).join(' · ')} ·{' '}
-                  预扣 {row.heldCredits} 点
+                  先扣 {row.heldCredits} 点数
                 </p>
               )}
             </details>
-            {row.kind === 'character' && row.request.signature && row.status === 'review' && !readOnly && (
+            {row.kind === 'character' && row.request.signature && (
               <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-                特色动作：{row.request.signature.name}（{row.request.signature.durationSec} 秒）
-                <Button size="sm" variant="ghost" className="h-6 px-1 text-xs" onClick={() => setSignatureOpen(true)}>改</Button>
+                专属动作：{row.request.signature.name}（{row.request.signature.durationSec} 秒）
+                {!readOnly && row.status === 'review' && (
+                  <Button size="sm" variant="ghost" className="h-6 px-1 text-xs" onClick={() => setSignatureOpen(true)}>改</Button>
+                )}
               </p>
             )}
           </div>
@@ -532,7 +538,7 @@ export function OrderPage() {
             )}
             {!readOnly && (
               <Button size="sm" className="mt-2" disabled={start.isPending} onClick={() => (nextCostsPoint ? setExtraOpen(true) : startDraft())}>
-                {start.isPending ? <Spinner /> : <RotateCcw />} 再生成一版{nextCostsPoint ? '（下一次扣 1 点）' : `（还能免费重出 ${freeLeft} 次）`}
+                {start.isPending ? <Spinner /> : <RotateCcw />} 再生成一版{nextCostsPoint ? '（下一次扣 1 点数）' : `（还能免费重出 ${freeLeft} 次）`}
               </Button>
             )}
           </section>
@@ -545,7 +551,7 @@ export function OrderPage() {
             <span className="flex items-center gap-2"><Dot tone="seal" /> 第 {row.attempts} 版 · 已等 {formatDuration(elapsed * 1000)}</span>
             {row.estimateSeconds !== null && <span className="text-xs font-normal text-muted-foreground">通常约 {formatDuration(row.estimateSeconds * 1000)}</span>}
           </div>
-          {row.jobs.length === 0 && <p className="text-xs text-muted-foreground">已经交给生成队列，等机器接单。</p>}
+          {row.jobs.length === 0 && <p className="text-xs text-muted-foreground">正在排队生成。</p>}
           {row.jobs.map((job, index) => <JobRow key={`${job.action}-${index}`} job={job} />)}
         </section>
       )}
@@ -566,7 +572,7 @@ export function OrderPage() {
                 onPick={() => setPicked(draft.id)}
                 disabled={row.status !== 'review'}
                 restartPending={start.isPending}
-                cost={nextCostsPoint ? '（扣 1 点）' : ''}
+                cost={nextCostsPoint ? '（扣 1 点数）' : ''}
                 onRestart={() => (nextCostsPoint ? setExtraOpen(true) : startDraft())}
               />
             ))}
@@ -577,7 +583,7 @@ export function OrderPage() {
         </p>
       )}
       {current?.check?.vision === false && (
-            <p className="mt-2 text-xs text-warn">当前平台模型没做画面审核，草稿标了「未审核」，请自己看清楚再决定。</p>
+            <p className="mt-2 text-xs text-warn">这次没有自动审核画面，草稿标了「未审核」，请自己看清楚再决定。</p>
           )}
         </section>
       )}
@@ -597,7 +603,7 @@ export function OrderPage() {
           )}
           {!waitingRelease && (
             <Button className="w-full sm:w-auto" variant={available.length > 0 ? 'outline' : 'default'} disabled={start.isPending} onClick={() => (nextCostsPoint ? setExtraOpen(true) : startDraft())}>
-              {start.isPending ? <Spinner /> : <RotateCcw />} 再生成一版{nextCostsPoint ? '（下一次扣 1 点）' : `（还能免费重出 ${freeLeft} 次）`}
+              {start.isPending ? <Spinner /> : <RotateCcw />} 再生成一版{nextCostsPoint ? '（下一次扣 1 点数）' : `（还能免费重出 ${freeLeft} 次）`}
             </Button>
           )}
           {pickedDraft?.check?.warnings?.length ? (
@@ -612,11 +618,17 @@ export function OrderPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>确认用这版草稿正式设计？</AlertDialogTitle>
             <AlertDialogDescription>
-              确认后会分配永久编号并结算预扣，你会得到 1 份自用和最多 9 份经营权；其余草稿会被删掉，正式成品不含水印。此操作不能撤销。
+              确认后会分配永久编号并结掉先扣的点数，你会得到 1 份自用，最多还能卖 9 份；其余草稿会被删掉，正式成品不含水印。此操作不能撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <Input value={confirmName} maxLength={20} placeholder="名字" aria-label="名字" aria-invalid={isReservedName(confirmName.trim())} onChange={(event) => setConfirmName(event.target.value)} />
           {isReservedName(confirmName.trim()) && <p className="text-xs text-destructive">{RESERVED_NAME_HINT}</p>}
+          {row.kind === 'character' && row.request.signature && row.status === 'review' && !readOnly && (
+            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              专属动作：{row.request.signature.name}（{row.request.signature.durationSec} 秒）
+              <Button size="sm" variant="ghost" className="h-6 px-1 text-xs" onClick={() => { setConfirmOpen(false); setRestoreConfirm(true); setSignatureOpen(true) }}>改</Button>
+            </p>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
             <AlertDialogAction onClick={runConfirm} disabled={confirm.isPending || confirmName.trim() === '' || isReservedName(confirmName.trim())}>确认设计</AlertDialogAction>
@@ -624,15 +636,21 @@ export function OrderPage() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {row.kind === 'character' && row.request.signature && !readOnly && (
-        <SignatureEditor order={row} open={signatureOpen} onOpenChange={setSignatureOpen} />
+      {row.kind === 'character' && row.request.signature && row.status === 'review' && !readOnly && (
+        <SignatureEditor order={row} open={signatureOpen} onOpenChange={(open) => {
+          setSignatureOpen(open)
+          if (!open && restoreConfirm) {
+            setRestoreConfirm(false)
+            setConfirmOpen(true)
+          }
+        }} />
       )}
 
       <AlertDialog open={abandonOpen} onOpenChange={setAbandonOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>放弃这笔设计单？</AlertDialogTitle>
-            <AlertDialogDescription>预扣的额度会原路退回；第 4 次起加购草稿的点数不退。</AlertDialogDescription>
+            <AlertDialogDescription>先扣的点数会原路退回；第 4 次起加购草稿的点数不退。</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>再想想</AlertDialogCancel>
@@ -644,12 +662,12 @@ export function OrderPage() {
       <AlertDialog open={extraOpen} onOpenChange={setExtraOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>另扣 1 点再生成一版？</AlertDialogTitle>
-            <AlertDialogDescription>前 3 次免费草稿已经用完。这一版会扣 1 点（先扣不可交易额度），放弃订单也不退。</AlertDialogDescription>
+            <AlertDialogTitle>另扣 1 点数再生成一版？</AlertDialogTitle>
+            <AlertDialogDescription>前 3 次免费草稿已经用完。这一版会扣 1 点数（先扣不可交易点数），放弃订单也不退。</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => { setExtraOpen(false); startDraft() }}>扣 1 点生成</AlertDialogAction>
+            <AlertDialogAction onClick={() => { setExtraOpen(false); startDraft() }}>扣 1 点数生成</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

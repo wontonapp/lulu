@@ -1,12 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { dmsKey } from '@/lib/query-keys'
+import { contactsKey } from '@/lib/query-keys'
 
+import { overviewKey } from '@/features/agents/data'
 import { useLive } from '@/features/events/live'
 import type { ContactSearchHit, ContactView, DmView, FriendCard } from '@cellar/shared'
 
 import { api } from '@/lib/api'
+import { useCacheVerified } from '@/lib/query-cache'
 
-export const contactsKey = ['contacts'] as const
-export const dmsKey = ['dms'] as const
+export { contactsKey } from '@/lib/query-keys'
+export { dmsKey } from '@/lib/query-keys'
+
 
 export interface ContactsPayload {
   contacts: ContactView[]
@@ -18,17 +23,21 @@ export interface ContactsPayload {
 
 export function useContacts() {
   const live = useLive()
+  const verified = useCacheVerified()
   return useQuery({
     queryKey: contactsKey,
     queryFn: () => api<ContactsPayload>('/api/contacts'),
+    enabled: verified,
     refetchInterval: live ? false : 15_000,
   })
 }
 
 export function useDms() {
   const live = useLive()
+  const verified = useCacheVerified()
   return useQuery({
     queryKey: dmsKey,
+    enabled: verified,
     queryFn: () => api<{ dms: { id: string; taskId: string; peer: { userId: string; name: string; image: string | null }; lastMessage: string | null; unread: number; takeover: boolean; typing: boolean; updatedAt: string }[] }>('/api/dms'),
     refetchInterval: live ? false : 60_000,
   })
@@ -45,7 +54,7 @@ export function useContactSearch(query: string) {
 export function useCard(userId: string | null) {
   return useQuery({
     queryKey: ['card', userId],
-    queryFn: () => api<{ card: FriendCard; status: string | null; starred: boolean }>(`/api/contacts/${encodeURIComponent(userId!)}/card`),
+    queryFn: () => api<{ card: FriendCard; status: string | null; starred: boolean; trusted: boolean }>(`/api/contacts/${encodeURIComponent(userId!)}/card`),
     enabled: userId !== null,
   })
 }
@@ -58,6 +67,9 @@ function useContactMutation<TArg>(work: (arg: TArg) => Promise<unknown>) {
       void client.invalidateQueries({ queryKey: contactsKey })
       void client.invalidateQueries({ queryKey: dmsKey })
       void client.invalidateQueries({ queryKey: ['contact-search'] })
+      void client.invalidateQueries({ queryKey: ['dm'] })
+      void client.invalidateQueries({ queryKey: ['card'] })
+      void client.invalidateQueries({ queryKey: overviewKey })
     },
   })
 }
@@ -84,6 +96,12 @@ export function useStarFriend() {
   )
 }
 
+export function useTrustFriend() {
+  return useContactMutation((input: { userId: string; trusted: boolean }) =>
+    api(`/api/contacts/${encodeURIComponent(input.userId)}`, { method: 'PATCH', body: { trusted: input.trusted } }),
+  )
+}
+
 export function useBlockUser() {
   return useContactMutation((userId: string) => api(`/api/contacts/${encodeURIComponent(userId)}/block`, { method: 'POST' }))
 }
@@ -101,12 +119,13 @@ export function useOpenDm() {
 }
 
 /** `since` keeps the unread boundary at the moment the thread was opened. */
-export function useDm(taskId: string | null, since: number | null = null, enabled = true) {
+export function useDm(taskId: string | null) {
   const live = useLive()
+  const verified = useCacheVerified()
   return useQuery({
     queryKey: ['dm', taskId],
-    queryFn: () => api<{ dm: DmView }>(`/api/dms/${encodeURIComponent(taskId!)}`, { query: since === null ? {} : { since } }),
-    enabled: taskId !== null && enabled,
+    queryFn: () => api<{ dm: DmView }>(`/api/dms/${encodeURIComponent(taskId!)}`),
+    enabled: taskId !== null && verified,
     refetchInterval: live ? false : (query) => (query.state.data?.dm.typing ? 2_000 : 4_000),
   })
 }

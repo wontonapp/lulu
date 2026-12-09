@@ -11,20 +11,23 @@ import { buildApp, type BuiltApp } from '../src/app.js'
 // These boot full apps; a loaded box can stretch a single case past 30s.
 vi.setConfig({ testTimeout: 60_000 })
 
-const state = { delay: 20, db: null as null | { task(id: string): { agent_check?: number } | undefined }, mode: 'finish' as 'finish' | 'ask' | 'plain' | 'throw' | 'summaried', hitLimit: false, reply: '', chunks: [] as string[], summary: '', calls: 0, tools: [] as string[], visitor: false }
+const state = { delay: 20, db: null as null | { task(id: string): { agent_check?: number } | undefined }, lastSystem: '', lastPrompt: '', mode: 'finish' as 'finish' | 'ask' | 'plain' | 'throw' | 'summaried', hitLimit: false, reply: '', chunks: [] as string[], summary: '', calls: 0, tools: [] as string[], visitor: false, gate: null as Promise<void> | null, shard: '' as '' | 'follow-only' }
 
 vi.mock('../src/agent.js', () => ({
   buildTools: (context: { visitor?: boolean }) => {
     state.visitor = context.visitor === true
-    return state.visitor ? { 'web.search': {} } : { 'task.dispatch': {}, 'web.search': {}, 'shell.run': {} }
+    return state.visitor ? { 'web_search': {} } : { 'task_dispatch': {}, 'web_search': {}, 'shell_run': {} }
   },
   classifyError: () => 'tool_failed',
-  runTurn: async ({ taskId, hooks, tools }: { taskId: string; hooks: { signal: AbortSignal; assistantToken(text: string): Promise<void>; setFinished(summary: string): void; setWaiting(): void }; tools: Record<string, unknown> }) => {
-    // The agent-check timer runs its own turns; those do not belong to a test.
+  runTurn: async ({ taskId, hooks, tools, prelude, prompt, onUsage }: { taskId: string; prelude?: { content: string | { type: string; text?: string }[] }[]; prompt?: unknown; onUsage?: (phase: 'first' | 'follow', usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number; cacheWriteTokens: number }) => void; hooks: { signal: AbortSignal; assistantToken(text: string): Promise<void>; setFinished(summary: string): void; setWaiting(): void }; tools: Record<string, unknown> }) => {
+    // The heartbeat timer runs its own turns; those do not belong to a test.
     if (state.db?.task(taskId)?.agent_check !== 1) state.calls += 1
+    state.lastSystem = (prelude?.map((m) => (typeof m.content === 'string' ? m.content : m.content.map((p) => p.text ?? '').join(''))).join('\n') ?? '') + '\n' + (typeof prompt === 'string' ? prompt : '')
+    state.lastPrompt = JSON.stringify(prompt)
     state.tools = Object.keys(tools)
     if (state.mode === 'throw') throw new Error('stub model exploded')
-    if (!hooks.signal.aborted) {
+    if (state.gate) await state.gate
+    else if (!hooks.signal.aborted) {
       await Promise.race([
         new Promise((resolve) => setTimeout(resolve, state.delay)),
         new Promise((resolve) => hooks.signal.addEventListener('abort', resolve, { once: true })),
@@ -35,6 +38,7 @@ vi.mock('../src/agent.js', () => ({
     else if (!state.hitLimit && state.mode !== 'plain') hooks.setFinished(state.summary || 'done')
     for (const chunk of state.chunks) await hooks.assistantToken(chunk)
     if (state.reply) await hooks.assistantToken(state.reply)
+    if (state.shard === 'follow-only') onUsage?.('follow', { inputTokens: 7, outputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0 })
     return { status: state.mode === 'ask' ? 'waiting_user' : 'done', hitLimit: state.hitLimit, usage: { inputTokens: 1, outputTokens: 1 } }
   },
 }))
@@ -77,7 +81,7 @@ async function harness(options: { concurrent?: number; push?: Pusher; context?: 
   apps.push(built)
   closers.push(async () => {
     await built.app.close().catch(() => undefined)
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
 
   const login = await built.app.inject({
@@ -142,6 +146,7 @@ afterEach(async () => {
 beforeEach(() => {
   state.delay = 20
   state.mode = 'finish'
+  state.gate = null
   state.hitLimit = false
   state.reply = ''
   state.chunks = []
@@ -149,6 +154,45 @@ beforeEach(() => {
   state.tools = []
   state.visitor = false
 })
+describe('private cache tags', () => {
+  it('ties the agent and history tags to the account and the body, not a sequence', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'etag-alice')
+    const bob = await createUser(built, admin, 'etag-bob')
+    const first = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })
+    expect(first.statusCode, first.body).toBe(200)
+    expect(first.headers['cache-control']).toBe('private, no-cache')
+    expect(typeof (first.json() as { agent: { unreadMessages?: unknown } }).agent.unreadMessages).toBe('number')
+    expect(first.headers.vary).toBe('Cookie')
+    const tag = String(first.headers.etag)
+    expect(tag.startsWith('W/"')).toBe(true)
+    const again = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice, 'if-none-match': tag } })
+    expect(again.statusCode).toBe(304)
+    expect(again.body).toBe('')
+    const other = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: bob } })
+    expect(other.headers.etag).not.toBe(tag)
+    // Alice's tag presented with Bob's cookie must be a 200, never a 304.
+    const crossed = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: bob, 'if-none-match': tag } })
+    expect(crossed.statusCode).toBe(200)
+    expect(crossed.headers.etag).toBe(other.headers.etag)
+    // Same sequence, different body: the tag must move.
+    const rename = await built.app.inject({ method: 'PATCH', url: '/api/agent', headers: { cookie: alice }, payload: { name: '新名字' } })
+    expect(rename.statusCode, rename.body).toBe(200)
+    const changed = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice, 'if-none-match': tag } })
+    expect(changed.statusCode).toBe(200)
+    expect(changed.headers.etag).not.toBe(tag)
+
+    const task = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'tag the history' } })
+    expect(task.statusCode, task.body).toBe(201)
+    const id = task.json().task.id
+    const history = await built.app.inject({ method: 'GET', url: `/api/tasks/${id}/history`, headers: { cookie: alice } })
+    expect(history.statusCode, history.body).toBe(200)
+    expect(history.headers['cache-control']).toBe('private, no-cache')
+    const historyTag = String(history.headers.etag)
+    expect((await built.app.inject({ method: 'GET', url: `/api/tasks/${id}/history`, headers: { cookie: alice, 'if-none-match': historyTag } })).statusCode).toBe(304)
+  })
+})
+
 describe('accounts and isolation', () => {
   it('rejects anonymous task access and hides other users tasks', async () => {
     const { built, admin } = await harness()
@@ -221,6 +265,104 @@ describe('queue', () => {
   })
 })
 
+describe('first token and detail reads', () => {
+  it('reports the first token when text arrives, not when the model call starts', async () => {
+    state.delay = 400
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const track = vi.spyOn(built.analytics, 'track')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '说句话' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => state.calls === 1)
+    expect(track.mock.calls.some(([, name]) => name === 'chat.first_token')).toBe(false)
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+    expect(track.mock.calls.filter(([, name]) => name === 'chat.first_token')).toHaveLength(1)
+    track.mockRestore()
+    state.delay = 20
+  })
+
+  it('reads the message page once when rendering a task detail', async () => {
+    state.delay = 20
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '写三句' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'done' && !built.tasks.busy(taskId))
+    const pages = vi.spyOn(built.db, 'messagesPage')
+    const full = vi.spyOn(built.db, 'messages')
+    await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })
+    expect(pages.mock.calls.filter(([id]) => id === taskId)).toHaveLength(1)
+    expect(full.mock.calls.filter(([id]) => id === taskId)).toHaveLength(0)
+    pages.mockRestore()
+    full.mockRestore()
+  })
+})
+
+describe('answering a paused ask', () => {
+  it('keeps the answer-the-question label across the typing window', async () => {
+    state.mode = 'ask'
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '问一句' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'waiting_user')
+
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/messages`, headers: { cookie: alice }, payload: { text: '回答', typing: true } })
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/typing`, headers: { cookie: alice }, payload: { hasText: false } })
+    await waitFor(async () => state.calls === 2)
+    expect(state.lastPrompt).toContain('回答了你上一个问题')
+    state.mode = 'finish'
+    state.delay = 20
+  })
+})
+
+describe('interjected rounds', () => {
+  it('keeps the running turn tokens on its own round', async () => {
+    state.mode = 'finish'
+    state.chunks = ['甲一']
+    state.delay = 900
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '跑个长命令' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+    const first = built.db.messages(taskId).find((row) => row.role === 'user')!
+
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/messages`, headers: { cookie: alice }, payload: { text: '插一句' } })
+    await waitFor(async () => built.db.messages(taskId).filter((row) => row.role === 'user').length === 2)
+
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+    const events = (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie: alice } })).json().events as { kind: string; payload: { roundId?: string; text?: string } }[]
+    const tokens = events.filter((event) => event.kind === 'task.token' && event.payload.text)
+    expect(tokens.length).toBeGreaterThan(0)
+    // Under load the line can start its own round; no token may land in a
+    // round that is not one of the user lines, and the first round keeps its own.
+    const rounds = new Set(built.db.messages(taskId).filter((row) => row.role === 'user').map((row) => row.round_id ?? ''))
+    for (const token of tokens) expect(rounds.has(token.payload.roundId ?? '')).toBe(true)
+    expect(tokens.some((token) => token.payload.roundId === first.round_id)).toBe(true)
+    state.delay = 20
+    state.chunks = []
+  })
+
+  it('settles the round of a line the running turn absorbed', async () => {
+    state.mode = 'finish'
+    state.delay = 900
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '跑个长命令' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+
+    const second = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/messages`, headers: { cookie: alice }, payload: { text: '插一句' } })
+    expect(second.statusCode, second.body).toBe(202)
+    await waitFor(async () => built.db.messages(taskId).filter((row) => row.role === 'user').length === 2)
+    // The line can land between steps: the next turn absorbs it, then settles.
+    await waitFor(async () => built.db.rounds(taskId).every((round) => round.status !== 'running'))
+    expect(built.db.task(taskId)?.status).toBe('done')
+    state.delay = 20
+  })
+})
+
 describe('graceful drain', () => {
   it('finishes the running task and only queues new submissions', async () => {
     state.delay = 400
@@ -253,6 +395,55 @@ describe('graceful drain', () => {
 
     built.tasks.recover()
     await waitFor(async () => built.db.task(queued)?.status === 'done')
+  })
+
+  it('keeps the database open until a stopped runner has actually left start()', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const gate = Promise.withResolvers<void>()
+    state.gate = gate.promise
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: { cookie: alice },
+      payload: { prompt: 'close me mid-turn' },
+    })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+
+    const closing = built.app.close()
+    // Old shutdown gave up after a fixed 300 ms and closed the DB under the runner.
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(built.db.open).toBe(true)
+    gate.resolve()
+    await closing
+    expect(built.db.open).toBe(false)
+  })
+
+  it('stops new emits and waits for journal writes already queued', async () => {
+    const { built } = await harness()
+    const append = built.log.append
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    built.log.append = (async (...args: unknown[]) => {
+      started.resolve()
+      await release.promise
+      return Reflect.apply(append, built.log, args)
+    }) as typeof built.log.append
+    const emitted = built.tasks.emit('t-queued', 'log', { level: 'info', message: '稍后再写' })
+    await started.promise
+    let finished = false
+    const shutting = built.tasks.shutdown(Date.now() + 2_000).then((left) => {
+      finished = true
+      return left
+    })
+    expect(await built.tasks.emit('t-late', 'log', { level: 'info', message: '停写后' })).toBeUndefined()
+    expect(finished).toBe(false)
+    release.resolve()
+    expect(await shutting).toBe(0)
+    await emitted
+    expect(await readFile(path.join(built.config.dataDir, 'events', 't-queued.jsonl'), 'utf8')).toContain('稍后再写')
+    await expect(stat(path.join(built.config.dataDir, 'events', 't-late.jsonl'))).rejects.toThrow()
   })
 
   it('aborts on timeout, resumes once, and leaves the second interruption to the user', async () => {
@@ -757,7 +948,7 @@ describe('deliverables', () => {
       payload: {},
     })
     expect(tls.statusCode, tls.body).toBe(200)
-    const grantUrl = new RegExp(`^https://page\\.atelier\\.test/p/[0-9a-f]{32}/(\\d+)\\.([\\w-]{43})\\.([\\w.-]+)/index\\.html$`).exec(tls.json().url)
+    const grantUrl = new RegExp(`^https://page\\.atelier\\.test:8889/p/[0-9a-f]{32}/(\\d+)\\.([\\w-]{43})\\.([\\w.-]+)/index\\.html$`).exec(tls.json().url)
     expect(grantUrl, tls.json().url).not.toBeNull()
     expect(Number(grantUrl![1])).toBeGreaterThan(Math.floor(Date.now() / 1000))
     expect(grantUrl![3]).toBe(built.db.task(id)!.user_id)
@@ -771,11 +962,11 @@ describe('deliverables', () => {
       payload: {},
     })
     expect(lan.statusCode, lan.body).toBe(200)
-    expect(lan.json().url).toMatch(/^https:\/\/page\.atelier\.test\/p\//)
+    expect(lan.json().url).toMatch(/^https:\/\/page\.atelier\.test:8889\/p\//)
   })
 })
 
-describe('ask.user', () => {
+describe('ask_user', () => {
   async function waitingTask(built: BuiltApp, alice: string): Promise<string> {
     state.mode = 'ask'
     state.delay = 20
@@ -912,13 +1103,21 @@ describe('health and notifications', () => {
       const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${waitingId}`, headers: { cookie: alice } })
       return response.json().task.status === 'waiting_user'
     })
-    await built.tasks.pauseStaleAsks(-1)
-    const paused = await built.app.inject({ method: 'GET', url: `/api/tasks/${waitingId}`, headers: { cookie: alice } })
-    expect(paused.json().task.status).toBe('interrupted')
-    expect(paused.json().task.error.message).toContain('24 小时')
+    const hints: string[] = []
+    built.userEvents.subscribe(built.db.userByUsername('alice')!.id, 0, (events) => hints.push(...events.map((event) => event.kind)))
+    // One second in the future: the row may have been written in this same ms.
+    await built.tasks.pauseStaleAsks(-1_000)
+    await vi.waitFor(() => expect(hints).toContain('task'))
+    // Pausing aborts the runner asynchronously; the settle must not put it back to waiting.
+    const paused = await vi.waitFor(async () => {
+      const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${waitingId}`, headers: { cookie: alice } })
+      expect(response.json().task.status).toBe('interrupted')
+      return response.json().task
+    }, { timeout: 20_000 })
+    expect(paused.error.message).toContain('24 小时')
   })
 })
-describe('turns that end without task.finish', () => {
+describe('turns that end without task_finish', () => {
   it('turns the closing wrap-up into the finish summary instead of losing it', async () => {
     const { built, admin } = await harness()
     const alice = await createUser(built, admin, 'alice')
@@ -935,7 +1134,7 @@ describe('turns that end without task.finish', () => {
 
     const history = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie: alice } })
     const finish = (history.json().events as { kind: string; payload: { name?: string; args?: { summary?: string } } }[])
-      .find((event) => event.kind === 'tool.call' && event.payload.name === 'task.finish')
+      .find((event) => event.kind === 'tool.call' && event.payload.name === 'task_finish')
     expect(finish?.payload.args?.summary).toBe('已修好第 3 页：图挪上去了，月份都露出来了，年份改成 2026。')
   })
 })
@@ -962,6 +1161,25 @@ describe('streamed text', () => {
     expect(built.db.raw.prepare('SELECT body FROM history_docs WHERE id = ?').get(`m:${message.id}`)).toEqual({ body: message.text })
     const events = await built.log.history(taskId, 0)
     expect(events.filter((event) => event.kind === 'task.token')).toHaveLength(60)
+    expect(events.filter((event) => event.kind === 'message.bubble' && event.payload.type === 'text')).toHaveLength(1)
+  })
+
+  it('restores a streamed tail from the event log after a hard kill', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const taskId = built.db.ensureMainTask(aliceId).id
+    const roundId = crypto.randomUUID()
+    built.db.createRound(roundId, taskId)
+    const messageId = crypto.randomUUID()
+    built.db.addMessage({ id: messageId, taskId, role: 'assistant', text: '前半段', roundId, seq: built.db.nextMessageSeq(taskId) })
+    const bubbleId = crypto.randomUUID()
+    built.db.addBubble({ id: bubbleId, roundId, taskId, type: 'text', text: '前半段' })
+    await built.log.append(taskId, 'message.assistant', { taskId, messageId, state: 'start' })
+    await built.log.append(taskId, 'task.token', { taskId, messageId, text: '前半段，尾段没落库' })
+    await built.tasks.reconcileStreams(taskId)
+    expect(built.db.message(messageId)?.text).toBe('前半段，尾段没落库')
+    expect(built.db.bubbles(roundId)[0]?.text).toBe('前半段，尾段没落库')
   })
 })
 
@@ -1158,15 +1376,86 @@ describe('unread', () => {
     expect(await unreadFor(alice)).toBe(true)
     expect(await unreadFor(bob)).toBe(true)
 
-    await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: alice } })
+    const latest = built.db.messages(id).at(-1)!.seq
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/read`, headers: { cookie: alice }, payload: { seq: latest } })
     expect(await unreadFor(alice)).toBe(false)
     expect(await unreadFor(bob)).toBe(true)
 
-    built.db.addMessage({ id: 'extra-reply', taskId: id, role: 'assistant', text: '又补了一句', seq: 99 })
+    const reply = built.db.createRound('extra-round', id)
+    built.db.addMessage({ id: 'extra-reply', taskId: id, role: 'assistant', text: '又补了一句', roundId: reply.id, seq: 99 })
     expect(await unreadFor(alice)).toBe(true)
-    await built.app.inject({ method: 'GET', url: `/api/tasks/${id}`, headers: { cookie: bob } })
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/read`, headers: { cookie: bob }, payload: { seq: 99 } })
     expect(await unreadFor(bob)).toBe(false)
     expect(await unreadFor(alice)).toBe(true)
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/read`, headers: { cookie: alice }, payload: { seq: 99 } })
+
+    const emptyRound = built.db.createRound('empty-round', id)
+    built.db.addMessage({ id: 'empty-reply', taskId: id, role: 'assistant', text: '  ', roundId: emptyRound.id, seq: 100 })
+    expect(await unreadFor(alice)).toBe(false)
+    expect(await unreadFor(bob)).toBe(false)
+
+    const notice = built.db.createNoticeRound('notice-round', id, 'other-task')
+    built.db.addMessage({ id: 'notice', taskId: id, role: 'assistant', text: '旁聊做好了', roundId: notice.id, seq: 101 })
+    expect(await unreadFor(alice)).toBe(false)
+    expect(await unreadFor(bob)).toBe(false)
+  })
+
+  it('does not call an empty draft or a notice unread on the main chat', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: alice } })).json().user.id as string
+    const main = built.db.ensureMainTask(aliceId)
+    const first = built.db.createRound('main-round', main.id)
+    built.db.addMessage({ id: 'main-reply', taskId: main.id, role: 'assistant', text: '答过了', roundId: first.id, seq: 1 })
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${main.id}/read`, headers: { cookie: alice }, payload: { seq: 1 } })
+    const unread = async (): Promise<boolean | undefined> => ((await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent as { unread: boolean }).unread
+    expect(await unread()).toBe(false)
+
+    const empty = built.db.createRound('main-empty', main.id)
+    built.db.addMessage({ id: 'main-empty-reply', taskId: main.id, role: 'assistant', text: '', roundId: empty.id, seq: 2 })
+    expect(await unread()).toBe(false)
+    built.db.createNoticeRound('main-notice', main.id, 'side-task')
+    built.db.addMessage({ id: 'main-notice-reply', taskId: main.id, role: 'assistant', text: '通知', roundId: 'main-notice', seq: 3 })
+    expect(await unread()).toBe(false)
+  })
+
+  it('does not mark a side chat unread from the reader or an empty draft', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: alice } })).json().user.id as string
+    const side = (await built.app.inject({ method: 'POST', url: '/api/agent/chats', headers: { cookie: alice } })).json().chat.id as string
+    const unread = async (): Promise<boolean | undefined> => ((await built.app.inject({ method: 'GET', url: '/api/agent/chats', headers: { cookie: alice } })).json().chats as { id: string; unread: boolean }[]).find((chat) => chat.id === side)?.unread
+
+    const mine = built.db.createRound('side-mine', side)
+    built.db.addMessage({ id: 'side-mine', taskId: side, role: 'user', text: '我先说', roundId: mine.id, seq: 1, senderId: aliceId })
+    expect(await unread()).toBe(false)
+    const empty = built.db.createRound('side-empty', side)
+    built.db.addMessage({ id: 'side-empty', taskId: side, role: 'assistant', text: '', roundId: empty.id, seq: 2 })
+    expect(await unread()).toBe(false)
+    const real = built.db.createRound('side-real', side)
+    built.db.addMessage({ id: 'side-real', taskId: side, role: 'assistant', text: '答一句', roundId: real.id, seq: 3 })
+    expect(await unread()).toBe(true)
+  })
+
+  it('keeps paging when the newest page is all empty drafts', async () => {
+    state.delay = 20
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: alice } })).json().user.id as string
+    const id = (await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '说三句' } })).json().task.id as string
+    await waitFor(async () => built.db.task(id)?.status === 'done' && !built.tasks.busy(id))
+    let seq = 10
+    for (const text of ['第一句', '第二句']) {
+      const round = built.db.createRound(`round-${seq}`, id)
+      built.db.addMessage({ id: `user-${seq}`, taskId: id, role: 'user', text, roundId: round.id, seq: seq++, senderId: aliceId })
+      built.db.addMessage({ id: `assistant-${seq}`, taskId: id, role: 'assistant', text, roundId: round.id, seq: seq++ })
+    }
+    for (let n = 0; n < 3; n += 1) {
+      const round = built.db.createRound(`empty-${seq}`, id)
+      built.db.addMessage({ id: `empty-${seq}`, taskId: id, role: 'assistant', text: ' ', roundId: round.id, seq: seq++ })
+    }
+    const page = (await built.app.inject({ method: 'GET', url: `/api/tasks/${id}?limit=2`, headers: { cookie: alice } })).json().messages as { text: string }[]
+    expect(page.map((row) => row.text)).toEqual(['第二句', '第二句'])
   })
 })
 
@@ -1176,7 +1465,7 @@ describe('web push subscriptions', () => {
     const { built, admin } = await harness({ push })
     const alice = await createUser(built, admin, 'alice')
     const status = (await built.app.inject({ method: 'GET', url: '/api/push', headers: { cookie: alice } })).json()
-    expect(status).toEqual({ publicKey: 'public-key', subscribed: 0, reachable: true })
+    expect(status).toEqual({ publicKey: 'public-key', subscribed: 0, reachable: true, any: false })
 
     const endpoint = 'https://fcm.googleapis.com/fcm/send/abc'
     const added = await built.app.inject({
@@ -1187,6 +1476,7 @@ describe('web push subscriptions', () => {
     })
     expect(added.json()).toEqual({ subscribed: 1 })
     expect(built.db.pushSubscriptions(built.db.userByUsername('alice')!.id)).toHaveLength(1)
+    expect(((await built.app.inject({ method: 'GET', url: '/api/push', headers: { cookie: alice } })).json() as { any: boolean }).any).toBe(true)
 
     const removed = await built.app.inject({ method: 'DELETE', url: '/api/push', headers: { cookie: alice }, payload: { endpoint } })
     expect(removed.json()).toEqual({ subscribed: 0 })
@@ -1211,7 +1501,7 @@ describe('delete', () => {
     expect(preview.statusCode).toBe(200)
     const share = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/share`, headers: { cookie: alice } })
     const token = share.json().token as string
-    built.db.addNotification({ id: `n-${id}`, userId: ownerId, kind: 'task_done', title: '完成', body: '看结果', taskId: id })
+    built.db.addNotification({ id: `n-${id}`, userId: ownerId, kind: 'task_done', target: { type: 'task', taskId: id }, title: '完成', body: '看结果', taskId: id })
     await waitFor(async () => built.db.task(id)?.status === 'done', 10_000)
     return { id, ownerId, dir, token }
   }
@@ -1324,7 +1614,7 @@ describe('export', () => {
     await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'uploads' } })
     await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'x', attachments: ['uploads/missing.txt'] } })
     const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
     expect(exported.statusCode, exported.body.slice(0, 200)).toBe(200)
     expect(exported.rawPayload.subarray(0, 2).toString()).toBe('PK')
@@ -1664,15 +1954,18 @@ describe('content handles', () => {
 })
 
 describe('follow-up attachments', () => {
-  it('normalizes message attachments to uploads/<name>', async () => {
+  it('rejects an attachment outside uploads/ and keeps legal names', async () => {
     const { built, admin } = await harness()
     const alice = await createUser(built, admin, 'alice')
     const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'msg' } })
     const id = created.json().task.id as string
-    const sent = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'look', attachments: ['uploads/notes/../报告..终版.pdf', '/etc/passwd', 'uploads/ok.txt'] } })
+    const rejected = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'look', attachments: ['uploads/notes/../报告..终版.pdf', '/etc/passwd', 'uploads/ok.txt'] } })
+    expect(rejected.statusCode, rejected.body).toBe(400)
+    expect(rejected.json().error.code).toBe('path_outside')
+    expect(built.db.messages(id)).toHaveLength(1)
+    const sent = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'look', attachments: ['uploads/notes/../报告..终版.pdf', 'uploads/ok.txt'] } })
     expect(sent.statusCode, sent.body).toBe(202)
-    const stored = JSON.parse(built.db.messages(id).at(-1)!.attachments ?? '[]') as string[]
-    expect(stored).toEqual(['uploads/报告..终版.pdf', 'uploads/ok.txt'])
+    expect(JSON.parse(built.db.messages(id).at(-1)!.attachments)).toEqual(['uploads/报告..终版.pdf', 'uploads/ok.txt'])
   })
 })
 
@@ -1697,10 +1990,27 @@ describe('export', () => {
     await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/files/mkdir`, headers: { cookie: alice }, payload: { path: 'uploads' } })
     await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: 'x', attachments: ['uploads/missing.txt'] } })
     const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
     expect(exported.statusCode, exported.body.slice(0, 200)).toBe(200)
     expect(exported.rawPayload.subarray(0, 2).toString()).toBe('PK')
+  })
+
+  it('exports only uploads/ attachments from historical rows', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: 'old' } })
+    const id = created.json().task.id as string
+    const dir = built.tasks.deps.paths.task(built.db.task(id)!.user_id, id)
+    await mkdir(path.join(dir, 'uploads'), { recursive: true })
+    await writeFile(path.join(dir, 'uploads', 'ok.txt'), 'ok')
+    await writeFile(path.join(dir, 'work.pdf'), 'work')
+    built.db.createRound('old-round', id)
+    built.db.addMessage({ id: 'old-message', taskId: id, role: 'user', text: 'old', attachments: ['staging/../work.pdf', 'uploads/ok.txt'], roundId: 'old-round', senderId: built.db.task(id)!.user_id, seq: 2 })
+    const exported = await built.app.inject({ method: 'GET', url: '/api/export', headers: { cookie: alice } })
+    expect(exported.statusCode, exported.body.slice(0, 200)).toBe(200)
+    expect(exported.rawPayload.includes(Buffer.from('attachments/ok.txt'))).toBe(true)
+    expect(exported.rawPayload.includes(Buffer.from('attachments/work.pdf'))).toBe(false)
   })
 
   it('packs many attachments and closes their handles', async () => {
@@ -1865,6 +2175,7 @@ describe('user agent', () => {
       const main = built.db.ensureMainTask(aliceId)
       const roundId = crypto.randomUUID()
       built.db.createRound(roundId, main.id)
+      built.db.setTaskStatus(main.id, 'running')
       const seen: string[] = []
       const seenRounds: (string | undefined)[] = []
       const append = built.log.append.bind(built.log)
@@ -1888,64 +2199,6 @@ describe('user agent', () => {
     }
   })
 
-describe('proactive check', () => {
-  async function dueSetup() {
-    const { built, admin } = await harness()
-    const alice = await createUser(built, admin, 'alice')
-    const aliceId = built.db.userByUsername('alice')!.id
-    built.db.ensureAgent(aliceId)
-    built.db.raw.prepare("UPDATE agents SET check_last_at = NULL, check_window = '00:00-23:59', check_per_day = 2 WHERE user_id = ?").run(aliceId)
-    return { built, aliceId }
-  }
-
-  it('stays quiet when the model says NO_REPLY, in the conversation too', async () => {
-    const { built, aliceId } = await dueSetup()
-    const main = built.db.ensureMainTask(aliceId).id
-    state.mode = 'plain'
-    state.reply = 'NO_REPLY'
-    await built.agentCheck.tick(Date.parse('2026-12-04T12:00:00+08:00'))
-    await waitFor(async () => built.db.taskCards(aliceId).some((task) => task.status === 'done'), 6_000)
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    expect(built.db.raw.prepare("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND kind = 'agent_check'").get(aliceId)).toEqual({ n: 0 })
-    expect(built.db.messages(main).filter((row) => row.role === 'assistant')).toHaveLength(0)
-    expect(built.db.raw.prepare('SELECT COUNT(*) AS n FROM history_docs WHERE task_id = ? AND body LIKE ?').get(main, '%NO_REPLY%')).toEqual({ n: 0 })
-    expect(state.tools).not.toContain('shell.run')
-    expect(state.tools).toContain('web.search')
-    state.mode = 'finish'
-    state.reply = ''
-  })
-
-  it('reports a real finding once and only with read tools', async () => {
-    const { built, aliceId } = await dueSetup()
-    const main = built.db.ensureMainTask(aliceId).id
-    state.mode = 'plain'
-    state.reply = '邮箱里有 3 封没读的，其中 1 封是发票。'
-    await built.agentCheck.tick(Date.parse('2026-12-04T12:00:00+08:00'))
-    await waitFor(async () => built.db.taskCards(aliceId).some((task) => task.status === 'done'), 6_000)
-    await waitFor(async () => built.db.messages(main).some((row) => row.text.includes('发票')), 3_000)
-    const reports = built.db.messages(main).filter((row) => row.role === 'assistant')
-    expect(reports).toHaveLength(1)
-    expect(reports[0]?.text).toContain('发票')
-    expect(reports[0]?.text).not.toContain('NO_REPLY')
-    expect(state.tools).not.toContain('shell.run')
-    const notified = async () =>
-      (built.db.raw.prepare("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND kind = 'agent_check'").get(aliceId) as { n: number }).n
-    await waitFor(async () => (await notified()) === 1, 3_000)
-    expect(await notified()).toBe(1)
-    state.mode = 'finish'
-    state.reply = ''
-  })
-
-  it('respects the daily notification cap', async () => {
-    const { built, aliceId } = await dueSetup()
-    built.db.raw.prepare("UPDATE agents SET check_per_day = 1 WHERE user_id = ?").run(aliceId)
-    const main = built.db.ensureMainTask(aliceId)
-    built.db.addNotification({ id: crypto.randomUUID(), userId: aliceId, kind: 'agent_check', title: 'x', body: 'y', taskId: main.id })
-    await built.agentCheck.tick(Date.parse('2026-12-04T12:00:00+08:00'))
-    expect(built.db.taskCards(aliceId)).toHaveLength(0)
-  })
-})
-
 describe('round categories and activity', () => {
   const historyOf = async (built: BuiltApp, cookie: string, taskId: string) =>
     (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/history`, headers: { cookie } })).json() as { rounds: { round: { summary: { category?: string } | null } }[] }
@@ -1966,14 +2219,16 @@ describe('round categories and activity', () => {
     const alice = await createUser(built, admin, 'alice')
     const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: alice } })).json().agent.mainChatId
     state.mode = 'plain'
-    state.delay = 500
+    state.delay = 2_000
     await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '慢一点' } })
     await waitFor(async () => built.db.task(main)?.status === 'running')
     await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/stop`, headers: { cookie: alice } })
     await waitFor(async () => (await historyOf(built, alice, main)).rounds[0]?.round.summary !== null)
     expect((await historyOf(built, alice, main)).rounds[0]!.round.summary?.category).toBe('stopped_by_user')
+    await waitFor(async () => built.db.task(main)?.status !== 'running')
     state.delay = 20
     state.mode = 'finish'
+    state.gate = null
   })
 
   it('reports activity without raw arguments or tokens', async () => {
@@ -1982,8 +2237,9 @@ describe('round categories and activity', () => {
     const aliceId = built.db.userByUsername('alice')!.id
     const main = built.db.ensureMainTask(aliceId)
     const roundId = crypto.randomUUID()
-    built.db.createRound(roundId, main.id)
-    built.agentActivity.note(aliceId, roundId, 'tool.call', { taskId: main.id, callId: 'c1', name: 'web.fetch', args: { url: 'https://example.com/secret?token=abc', apiKey: 'sk-secret' } })
+    built.db.createRound(roundId, main.id, aliceId)
+    built.steps.note(main.id, roundId, aliceId, 'tool.call', { taskId: main.id, roundId, callId: 'c1', name: 'web_fetch', args: { url: 'https://example.com/secret?token=abc', apiKey: 'sk-secret' } })
+    built.steps.note(main.id, roundId, aliceId, 'tool.result', { taskId: main.id, roundId, callId: 'c1', ok: true, result: { url: 'https://example.com/secret?token=abc', title: '页' } })
     const first = crypto.randomUUID()
     const second = crypto.randomUUID()
     built.db.createTask({ id: first, userId: aliceId, kind: 'task', parentId: main.id, depth: 1, batchId: roundId, title: '一', prompt: '一', status: 'running' })
@@ -1992,9 +2248,14 @@ describe('round categories and activity', () => {
     built.db.saveUsageRules(aliceId, '全部: 10点/天 暂停')
     const activity = (await built.app.inject({ method: 'GET', url: '/api/agent/activity', headers: { cookie: alice } })).json()
     expect(activity.roundId).toBe(roundId)
-    expect(activity.batch).toEqual({ total: 2, done: 1 })
+    expect(activity.batch).toEqual({ total: 2, done: 1, working: 1, waiting: 0 })
+    // A task that asked and waits is neither done nor being worked on.
+    built.db.setTaskStatus(first, 'waiting_user')
+    const asked = (await built.app.inject({ method: 'GET', url: '/api/agent/activity', headers: { cookie: alice } })).json()
+    expect(asked.batch).toEqual({ total: 2, done: 1, working: 0, waiting: 1 })
+    built.db.setTaskStatus(first, 'running')
     expect(activity.quota).toMatchObject({ rule: '全部', limit: 10, used: 0, paused: false })
-    expect(activity.steps[0]).toMatchObject({ kind: 'search', target: { kind: 'domain', value: 'example.com' } })
+    expect(activity.steps[0]).toMatchObject({ kind: 'browse', target: { kind: 'domain', value: 'example.com' } })
     expect(JSON.stringify(activity)).not.toContain('sk-secret')
     expect(JSON.stringify(activity)).not.toContain('token=abc')
   })
@@ -2012,9 +2273,25 @@ describe('round categories and activity', () => {
     expect(notices).toEqual({ n: 1 })
   })
 
+  it('puts a child report on the round it created, not on the turn running meanwhile', async () => {
+    const { built, admin } = await harness()
+    await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const parent = built.db.ensureMainTask(aliceId)
+    const running = crypto.randomUUID()
+    built.db.createRound(running, parent.id, aliceId)
+    built.db.createTask({ id: 'child', userId: aliceId, kind: 'task', parentId: parent.id, title: '子任务', prompt: 'x', status: 'done' })
+    await built.tasks.reportChild(built.db.task('child')!)
+    const reportRound = (built.db.raw.prepare("SELECT round_id AS id FROM messages WHERE task_id = ? AND role = 'assistant'").get(parent.id) as { id: string }).id
+    const notices = (await built.log.history(parent.id, 0)).filter((event) => event.kind === 'task.notice')
+    expect(notices).toHaveLength(1)
+    expect((notices[0]!.payload as { roundId?: string }).roundId).toBe(reportRound)
+    expect(reportRound).not.toBe(running)
+  })
+
 describe('context integration', () => {
   it('compresses a real turn before sending and keeps the earliest agreement', async () => {
-    const sections = ['1. 用户明确说过的约定和边界', '2. 话题和进展', '3. 文件、网页、旁聊的线索', '4. 称呼和说话方式', '5. 已推翻的旧结论', '6. 试过但失败的做法']
+    const sections = ['1. 用户明确说过的约定和边界', '2. 话题和进展', '3. 文件、网页、临时会话的线索', '4. 称呼和说话方式', '5. 已推翻的旧结论', '6. 试过但失败的做法']
     const summarizer = async () => ({ text: sections.map((line) => `${line}\n最早约定：苹果`).join('\n'), inputTokens: 100, outputTokens: 20 })
     {
       const { built, admin } = await harness({ summarizer, config: { modelContextWindow: 15_000, modelMaxOutputTokens: 1_024 } })
@@ -2039,6 +2316,34 @@ describe('context integration', () => {
   }, 480_000)
 })
 
+  it('writes only a follow row when the first step reports no usage', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const main = built.db.ensureMainTask(aliceId).id
+    state.mode = 'plain'
+    state.shard = 'follow-only'
+    try {
+      await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '你好' } })
+      await waitFor(async () => ['done', 'failed'].includes(built.db.task(main)?.status ?? ''), 30_000)
+      const rows = built.db.raw.prepare("SELECT usage_phase, input_tokens FROM model_usage WHERE task_id = ?").all(main) as { usage_phase: string; input_tokens: number }[]
+      expect(rows.map((row) => row.usage_phase)).toEqual(['follow'])
+      expect(rows[0]?.input_tokens).toBe(7)
+    } finally {
+      state.shard = ''
+    }
+  })
+
+  it('serves cache hit rates to admins only', async () => {
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'cache-alice')
+    expect((await built.app.inject({ method: 'GET', url: '/api/admin/cache' })).statusCode).toBe(401)
+    expect((await built.app.inject({ method: 'GET', url: '/api/admin/cache', headers: { cookie: alice } })).statusCode).toBe(403)
+    const ok = await built.app.inject({ method: 'GET', url: '/api/admin/cache', headers: { cookie: admin } })
+    expect(ok.statusCode).toBe(200)
+    expect(ok.json()).toHaveProperty('first.hit')
+  })
+
   it('stops the round on compression failure and keeps every original', async () => {
     const summarizer = async () => {
       return { text: '没有分段', inputTokens: 10, outputTokens: 1 }
@@ -2051,7 +2356,7 @@ describe('context integration', () => {
       state.mode = 'plain'
       state.reply = '收到。'
       for (let index = 0; index < 45; index += 1) {
-        await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '内容'.repeat(600) } })
+        await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie: alice }, payload: { text: '内容'.repeat(300) } })
         await waitFor(async () => ['done', 'failed'].includes(built.db.task(main)?.status ?? ''), 120_000)
         if (built.db.task(main)?.status === 'failed') break
       }
@@ -2159,8 +2464,37 @@ describe('task cards', () => {
     }
     await expect(built.tasks.dispatch(main, session, round, 'card 4', 'prompt 4')).rejects.toThrow('一次最多派 3 张')
     const child = built.db.batchCards(main.id, round)[0]!
-    await expect(built.tasks.dispatch(child, session, 'batch-two', 'nested', 'nested prompt')).rejects.toThrow('任务卡不能再派任务卡')
-    await expect(built.tasks.create(session, { prompt: 'deep', kind: 'task', depth: 2 })).rejects.toThrow('任务卡不能再派任务卡')
+    await expect(built.tasks.dispatch(child, session, 'batch-two', 'nested', 'nested prompt')).rejects.toThrow('后台的事不能再往下派')
+    await expect(built.tasks.create(session, { prompt: 'deep', kind: 'task', depth: 2 })).rejects.toThrow('后台的事不能再往下派')
+    state.delay = 20
+  })
+
+  it('takes a spoken title out of the prompt and leaves normal descriptions alone', async () => {
+    const { built, admin } = await harness({ concurrent: 10 })
+    await createUser(built, admin, 'alice', 10)
+    const owner = built.db.userByUsername('alice')!
+    const session = { id: owner.id, username: owner.username, display_name: owner.display_name, role: owner.role } as never
+    const main = built.db.ensureMainTask(owner.id)
+    state.delay = 5_000
+
+    const quoted = await built.tasks.dispatch(main, session, 'quoted', '标题叫《茶饮开店观察》，用深绿色，别太花', '把这三条结论做成一个小网页，深绿色，别太花')
+    const quotedRow = built.db.task(quoted.taskId)!
+    expect(quotedRow.title).toBe('茶饮开店观察')
+    expect(quotedRow.prompt).toBe('把这三条结论做成一个小网页，深绿色，别太花')
+
+    const bare = await built.tasks.dispatch(main, session, 'bare', '', '标题叫茶饮观察，把这三条结论做成一个小网页')
+    const bareRow = built.db.task(bare.taskId)!
+    expect(bareRow.title).toBe('茶饮观察')
+    expect(bareRow.prompt).toBe('把这三条结论做成一个小网页')
+
+    const sentence = '标题是2026年Q1复盘的宣传页，需要深绿色风格并放三张对比图'
+    const normal = await built.tasks.dispatch(main, session, 'normal', '', sentence)
+    expect(built.db.task(normal.taskId)!.prompt).toBe(sentence)
+
+    const punctual = await built.tasks.dispatch(main, session, 'punctual', '', '。做个网页')
+    expect(built.db.task(punctual.taskId)!.title).not.toBe('')
+
+    await expect(built.tasks.dispatch(main, session, 'empty', '', ' ')).rejects.toMatchObject({ category: 'invalid_input' })
     state.delay = 20
   })
 
@@ -2194,11 +2528,11 @@ describe('task cards', () => {
     state.tools = []
     await built.tasks.message(session, main.id, 'go')
     await waitFor(async () => state.calls >= 1)
-    expect(state.tools).toContain('task.dispatch')
+    expect(state.tools).toContain('task_dispatch')
     state.tools = []
     const card = await built.tasks.create(session, { prompt: 'alone', kind: 'task', parentId: main.id, depth: 1 })
     await waitFor(async () => state.calls >= 2)
-    expect(state.tools).not.toContain('task.dispatch')
+    expect(state.tools).not.toContain('task_dispatch')
     state.delay = 20
     state.mode = 'finish'
   })
@@ -2307,6 +2641,49 @@ describe('quota reminder', () => {
   })
 })
 
+describe('rounds close on every stop path', () => {
+  it('a bare stop word closes the round it arrived in', async () => {
+    state.delay = 5_000
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '先做点事' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+
+    const stop = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/messages`, headers: { cookie: alice }, payload: { text: '停' } })
+    expect(stop.statusCode).toBe(202)
+    await waitFor(async () => !built.db.rounds(taskId).some((round) => round.status === 'running'))
+    expect(built.db.rounds(taskId).filter((round) => round.status === 'running')).toHaveLength(0)
+  })
+
+  it('a stop among held lines closes the rounds they opened', async () => {
+    state.delay = 5_000
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '先做点事' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'running')
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/messages`, headers: { cookie: alice }, payload: { text: '再看一眼', typing: true } })
+    await waitFor(async () => built.db.messages(taskId).some((row) => row.text === '再看一眼'))
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/messages`, headers: { cookie: alice }, payload: { text: '停' } })
+    await waitFor(async () => !built.db.rounds(taskId).some((round) => round.status === 'running'))
+    expect(built.db.rounds(taskId).filter((round) => round.status === 'running')).toHaveLength(0)
+  })
+
+  it('a burst closes the rounds only the last message answers', async () => {
+    state.delay = 100
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const first = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '第一句', typing: true } })
+    const taskId = first.json().task.id as string
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/messages`, headers: { cookie: alice }, payload: { text: '第二句', typing: true } })
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+    // The row turns done before the finally closes the round.
+    await waitFor(async () => !built.db.rounds(taskId).some((round) => round.status === 'running'))
+    expect(built.db.rounds(taskId).filter((round) => round.status === 'running')).toHaveLength(0)
+  })
+})
+
 describe('continuation quota', () => {
   it('answers a follow-up while another side chat is at the limit', async () => {
     state.delay = 5_000
@@ -2374,6 +2751,64 @@ describe('continuation quota', () => {
     expect(other.json().messageId).not.toBe(first.json().messageId)
     expect(built.db.messages(taskId).filter((row) => row.text === '再补一句')).toHaveLength(2)
   })
+
+  it('marks a delivered sentence read once the reader confirms its seq', async () => {
+    state.delay = 20
+    const { built, admin } = await harness()
+    const alice = await createUser(built, admin, 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '写一份' } })
+    const taskId = created.json().task.id as string
+    await waitFor(async () => built.db.task(taskId)?.status === 'done')
+    const sent = await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${taskId}/messages`,
+      headers: { cookie: alice },
+      payload: { text: '看一下', clientId: 'client-read' },
+    })
+    const row = built.db.message(sent.json().messageId)!
+    // The Agent handling it is a read receipt of its own; the human's own
+    // confirm must not fake one for a side chat.
+    const handled = (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })).json() as { messages: { id: string; read?: boolean }[] }
+    expect(handled.messages.find((message) => message.id === row.id)?.read).toBe(true)
+    built.db.raw.prepare('UPDATE tasks SET agent_read_seq = 0 WHERE id = ?').run(taskId)
+    const before = (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })).json() as { messages: { id: string; clientId?: string; read?: boolean }[] }
+    expect(before.messages.find((message) => message.id === row.id)).toMatchObject({ clientId: 'client-read', read: false })
+    const read = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/read`, headers: { cookie: alice }, payload: { seq: row.seq } })
+    expect(read.json().readSeq).toBe(row.seq)
+    const after = (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })).json() as { messages: { id: string; read?: boolean }[] }
+    expect(after.messages.find((message) => message.id === row.id)?.read).toBe(false)
+  })
+
+  it('emits a read receipt from another member in a shared task card', async () => {
+    state.delay = 20
+    const { built, admin } = await harness()
+    const hint = vi.fn()
+    built.tasks.deps.hint = hint
+    const alice = await createUser(built, admin, 'alice')
+    const aliceId = built.db.userByUsername('alice')!.id
+    const taskId = crypto.randomUUID()
+    built.db.createTask({ id: taskId, userId: aliceId, kind: 'task', title: '卡', prompt: 'x', status: 'done' })
+    const sent = await built.app.inject({
+      method: 'POST',
+      url: `/api/tasks/${taskId}/messages`,
+      headers: { cookie: alice },
+      payload: { text: '看一下', clientId: 'card-1' },
+    })
+    const row = built.db.message(sent.json().messageId)!
+    await createUser(built, admin, 'bob')
+    const bob = built.db.userByUsername('bob')!
+    const answerId = crypto.randomUUID()
+    built.db.addMessage({ id: answerId, taskId, role: 'user', text: '我也来', seq: built.db.nextMessageSeq(taskId), senderId: bob.id })
+    const answer = built.db.message(answerId)!
+    built.db.raw.prepare('UPDATE tasks SET agent_read_seq = 0 WHERE id = ?').run(taskId)
+    const before = (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: alice } })).json() as { messages: { id: string; read?: boolean }[] }
+    expect(before.messages.find((message) => message.id === row.id)?.read).toBe(false)
+    const read = await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/read`, headers: { cookie: alice }, payload: { seq: answer.seq } })
+    expect(read.json().readSeq).toBe(answer.seq)
+    const events = await built.tasks.deps.log.history(taskId, 0)
+    expect(events.some((event) => event.kind === 'message.read' && (event.payload as { seq?: number }).seq === answer.seq)).toBe(true)
+    expect(hint).toHaveBeenCalledWith(taskId, 'message.read')
+  })
 })
 
 describe('task list and history paging', () => {
@@ -2383,8 +2818,10 @@ describe('task list and history paging', () => {
     const me = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie: alice } })).json().user.id as string
     const id = crypto.randomUUID()
     built.db.createTask({ id, userId: me, title: '分页', prompt: 'x', status: 'done' })
+    const anyRound = crypto.randomUUID()
+    built.db.createRound(anyRound, id)
     for (let index = 0; index < 120; index += 1) {
-      built.db.addMessage({ id: crypto.randomUUID(), taskId: id, role: index % 2 === 0 ? 'user' : 'assistant', text: `m${index}`, seq: index + 1 })
+      built.db.addMessage({ id: crypto.randomUUID(), taskId: id, role: index % 2 === 0 ? 'user' : 'assistant', text: `m${index}`, roundId: anyRound, seq: index + 1 })
     }
     for (let index = 0; index < 25; index += 1) built.db.createRound(crypto.randomUUID(), id)
 

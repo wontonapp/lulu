@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
+import type { VariantResult } from '@cellar/shared'
 import { api } from '@/lib/api'
 
 export interface AnalyticsOverview {
@@ -47,19 +48,6 @@ export interface Experiment {
   primary_metric: string | null
   starts_at: number | null
   ends_at: number | null
-}
-
-export interface VariantResult {
-  name: string
-  exposed: number
-  converters: number
-  rate: number
-  rateCi95: [number, number]
-  lift: number | null
-  ci95: [number, number]
-  pValue: number
-  winProbability: number
-  guardrails: { key: string; value: number; ratio: number }[]
 }
 
 export interface Results {

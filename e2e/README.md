@@ -7,7 +7,7 @@ node e2e/run.mjs 1      # 调研 + Markdown 报告
 node e2e/run.mjs 2      # 番茄钟网页 + 预览
 node e2e/run.mjs 3      # 上传 CSV，L1 里 pandas/matplotlib 出图 + 结论
 node e2e/run.mjs 4      # L2 浏览器打开公开页、截图、总结
-node e2e/run.mjs 5      # 两个示例同事并发，管理员页看沙箱
+node e2e/run.mjs 5      # 两个示例账号并发，管理员页看沙箱
 node e2e/run.mjs 6      # 房贷计算网页 + 内嵌预览
 
 E2E_USER=demo-zhang node e2e/run.mjs 1   # 用演示账号跑

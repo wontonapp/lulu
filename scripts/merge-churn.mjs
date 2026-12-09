@@ -12,13 +12,17 @@ const arg = (name, fallback) => {
 const repo = arg('repo', 'wontonapp/lulu')
 const weeks = Number(arg('weeks', '8'))
 const json = process.argv.includes('--json')
+if (!repo) throw new Error('--repo 不能为空')
+if (!Number.isInteger(weeks) || weeks <= 0) throw new Error('--weeks 必须是正整数')
 
 function api(path) {
-  return JSON.parse(execFileSync('gh', ['api', '--paginate', '-H', 'Accept: application/vnd.github+json', path], { encoding: 'utf8' }) || '[]')
+  const pages = JSON.parse(execFileSync('gh', ['api', '--paginate', '--slurp', '-H', 'Accept: application/vnd.github+json', path], { encoding: 'utf8' }) || '[]')
+  return pages.flat()
 }
 
 const since = Date.now() - weeks * 7 * 24 * 3600 * 1000
-const pulls = api(`repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=100`)
+const allPulls = api(`repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=100`)
+const mergedPulls = allPulls
   .filter((pull) => pull.merged_at && Date.parse(pull.merged_at) >= since)
   .sort((a, b) => Date.parse(a.merged_at) - Date.parse(b.merged_at))
 
@@ -29,11 +33,11 @@ function changed(number) {
 }
 
 const weeksOut = new Map()
-for (const merged of pulls) {
+for (const merged of mergedPulls) {
   const at = Date.parse(merged.merged_at)
   const touched = changed(merged.number)
   let churn = 0
-  for (const other of pulls) {
+  for (const other of allPulls) {
     if (other.number === merged.number) continue
     const opened = Date.parse(other.created_at)
     const closed = other.closed_at ? Date.parse(other.closed_at) : Infinity

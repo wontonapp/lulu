@@ -105,5 +105,7 @@ describe('a message that lands while the runner ends', () => {
     const body = JSON.stringify(state.pending)
     expect(body).toContain('uploads/pack.zip')
     expect(body).toContain('看图')
+    expect(body).not.toContain('<G-')
+    expect(body).not.toContain('别人')
   })
 })

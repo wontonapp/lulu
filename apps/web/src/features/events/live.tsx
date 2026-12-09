@@ -1,12 +1,9 @@
 import { useQueryClient } from '@tanstack/react-query'
+import { contactsKey, creditsKey, dmsKey, groupsKey, notificationsKey, overviewKey, petsKey, potionsKey, tasksKey } from '@/lib/query-keys'
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 
-import { overviewKey } from '@/features/agents/data'
-import { contactsKey, dmsKey } from '@/features/friends/data'
-import { groupsKey } from '@/features/groups/data'
-import { notificationsKey } from '@/features/notifications/data'
-import { creditsKey, petsKey, potionsKey } from '@/features/pets/data'
-import { tasksKey } from '@/features/tasks/queries'
+import { clearStream, noteStream } from '@/lib/network'
+import { useCacheOwner, useCacheRestored, useCacheVerified } from '@/lib/query-cache'
 import { streamSse } from '@/lib/sse'
 
 const LiveContext = createContext(false)
@@ -23,81 +20,195 @@ export function useLive(): boolean {
  */
 export function UserEvents({ children }: { children: ReactNode }) {
   const client = useQueryClient()
+  const verified = useCacheVerified()
+  const owner = useCacheOwner()
+  const restored = useCacheRestored()
   const [live, setLive] = useState(false)
 
   useEffect(() => {
+    if (!verified) {
+      setLive(false)
+      return
+    }
     const controller = new AbortController()
-    let opened = false
+    let revalidated = false
+    let wasDown = false
     const pending = new Set<string>()
     let timer: ReturnType<typeof setTimeout> | undefined
+    let hiddenAt = 0
+    const wake = (): void => {
+      // A parked phone may have missed more than the event ring holds.
+      if (hiddenAt === 0 || Date.now() - hiddenAt < 60_000) return
+      hiddenAt = 0
+      void client.invalidateQueries()
+    }
+    const onVisible = (): void => {
+      if (document.visibilityState === 'hidden') hiddenAt = Date.now()
+      else wake()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', wake)
+    type Target = { queryKey: readonly unknown[]; refetchType?: 'all'; skipEmpty?: boolean }
+    const dirty = new Map<string, Target>()
+    const invalidate = (target: Target): void => {
+      void client.invalidateQueries({ queryKey: target.queryKey, exact: true, ...(target.refetchType ? { refetchType: target.refetchType } : {}) }, { cancelRefetch: false })
+    }
+    const refresh = (target: Target): void => {
+      for (const query of client.getQueryCache().findAll({ queryKey: target.queryKey })) {
+        const exact = { queryKey: query.queryKey, ...(target.refetchType ? { refetchType: target.refetchType } : {}) }
+        if (query.state.fetchStatus === 'fetching') {
+          if (target.skipEmpty && query.state.data === undefined) continue
+          const before = dirty.get(query.queryHash)
+          dirty.set(query.queryHash, { ...exact, ...(before?.refetchType === 'all' || exact.refetchType === 'all' ? { refetchType: 'all' as const } : {}) })
+        } else {
+          invalidate(exact)
+        }
+      }
+    }
+    const refreshAll = (skipEmpty = false): void => refresh({ queryKey: [], ...(skipEmpty ? { skipEmpty: true } : {}) })
+    // A restored snapshot has just sent its own first reads; do not add a
+    // second one after those land.
+    const refreshQuiet = (): void => {
+      for (const query of client.getQueryCache().findAll({ queryKey: [] })) {
+        void client.invalidateQueries({ queryKey: query.queryKey, exact: true }, { cancelRefetch: false })
+      }
+    }
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      const hash = event.query.queryHash
+      if (event.type === 'removed') {
+        dirty.delete(hash)
+        return
+      }
+      if (event.type !== 'updated' || event.query.state.fetchStatus !== 'idle') return
+      const target = dirty.get(hash)
+      if (!target) return
+      dirty.delete(hash)
+      invalidate(target)
+    })
     const flush = (): void => {
       timer = undefined
       const keys = [...pending]
       pending.clear()
+      const wanted = new Map<string, Target>()
+      const want = (queryKey: readonly unknown[], refetchType?: 'all'): void => {
+        const id = JSON.stringify(queryKey)
+        const before = wanted.get(id)
+        wanted.set(id, { queryKey, ...(before?.refetchType === 'all' || refetchType === 'all' ? { refetchType: 'all' as const } : {}) })
+      }
       for (const key of keys) {
         if (key.startsWith('task:')) {
-          void client.invalidateQueries({ queryKey: tasksKey })
-          void client.invalidateQueries({ queryKey: ['project-tasks'] })
-          void client.invalidateQueries({ queryKey: overviewKey })
-          void client.invalidateQueries({ queryKey: ['task', key.slice(5)] })
+          want(tasksKey)
+          want(['project-tasks'])
+          want(overviewKey)
+          const id = key.slice(5)
+          const main = client.getQueryData<{ agent?: { mainChatId?: string } }>(overviewKey)?.agent?.mainChatId
+          const readable = id === main && client.getQueryCache().find({ queryKey: ['task', id] })?.options.queryFn !== undefined
+          want(['task', id], readable ? 'all' : undefined)
+          want(['round-history', id])
         } else if (key.startsWith('dm:')) {
-          void client.invalidateQueries({ queryKey: dmsKey })
-          void client.invalidateQueries({ queryKey: ['dm', key.slice(3)] })
+          want(dmsKey)
+          want(overviewKey)
+          want(['dm', key.slice(3)])
         } else if (key.startsWith('group:')) {
-          void client.invalidateQueries({ queryKey: groupsKey })
-          void client.invalidateQueries({ queryKey: ['group', key.slice(6)] })
-        } else if (key === 'notification') void client.invalidateQueries({ queryKey: notificationsKey })
-        else if (key === 'tasks') void client.invalidateQueries({ queryKey: tasksKey })
+          want(groupsKey)
+          want(overviewKey)
+          want(['group', key.slice(6)])
+        } else if (key === 'notification') want(notificationsKey)
+        else if (key === 'tasks') want(tasksKey)
+        else if (key.startsWith('face:')) want(['group-face', key.slice(5)])
+        else if (key === 'wechat') {
+          want(['wechat'])
+          want(['connect'])
+        } else if (key === 'channels') want(['channels'])
         else if (key === 'contacts') {
-          void client.invalidateQueries({ queryKey: contactsKey })
-          void client.invalidateQueries({ queryKey: dmsKey })
-        } else if (key === 'dms') void client.invalidateQueries({ queryKey: dmsKey })
-        else if (key === 'groups') void client.invalidateQueries({ queryKey: groupsKey })
+          want(contactsKey)
+          want(dmsKey)
+          want(overviewKey)
+        } else if (key === 'dms') {
+          want(dmsKey)
+          want(overviewKey)
+        } else if (key === 'groups') {
+          want(groupsKey)
+          want(overviewKey)
+        }
         else if (key === 'agent') {
-          void client.invalidateQueries({ queryKey: overviewKey })
-          void client.invalidateQueries({ queryKey: ['agent-activity'] })
-        } else if (key === 'activity') void client.invalidateQueries({ queryKey: ['agent-activity'] })
+          want(overviewKey)
+          want(['agent-activity'])
+        } else if (key === 'activity') want(['agent-activity'])
         else if (key === 'quota') {
-          void client.invalidateQueries({ queryKey: ['agent-activity'] })
-          void client.invalidateQueries({ queryKey: ['usage'] })
-          void client.invalidateQueries({ queryKey: creditsKey })
+          want(['agent-activity'])
+          want(['usage'])
+          want(creditsKey)
         } else if (key === 'mint' || key === 'pets') {
-          void client.invalidateQueries({ queryKey: petsKey })
-          void client.invalidateQueries({ queryKey: potionsKey })
-          void client.invalidateQueries({ queryKey: ['machines'] })
-          void client.invalidateQueries({ queryKey: ['machine'] })
-          void client.invalidateQueries({ queryKey: ['opens'] })
-          void client.invalidateQueries({ queryKey: ['resale'] })
-          void client.invalidateQueries({ queryKey: ['trades'] })
-          void client.invalidateQueries({ queryKey: creditsKey })
-        } else if (key === 'schedules') void client.invalidateQueries({ queryKey: ['schedules'] })
-        else if (key === 'admin') void client.invalidateQueries({ queryKey: ['admin'] })
+          want(petsKey)
+          want(potionsKey)
+          want(['machines'])
+          want(['machine'])
+          want(['opens'])
+          want(['resale'])
+          want(['trades'])
+          want(creditsKey)
+        } else if (key === 'schedules') want(['schedules'])
+        else if (key === 'admin') want(['admin'])
+        else if (key === 'boot') refreshAll(true)
+        else if (key === 'connectors') {
+          want(['connectors'])
+          want(['onboarding-guide'])
+        }
       }
+      for (const target of wanted.values()) refresh(target)
     }
     const mark = (key: string): void => {
       pending.add(key)
       timer ??= setTimeout(flush, 50)
     }
+    let nudge: (() => void) | null = null
     void streamSse({
       url: '/api/events',
       signal: controller.signal,
+      nudgeDelayMs: 3_000,
       onOpen: () => {
+        noteStream('user', 'live')
         setLive(true)
-        if (opened) void client.invalidateQueries()
-        opened = true
+        // Live rows carry changes; re-reading every screen on focus is waste.
+        client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, staleTime: 30_000 } })
+        if (wasDown) {
+          wasDown = false
+          refreshAll()
+        } else if (restored && !revalidated) {
+          revalidated = true
+          refreshQuiet()
+        }
       },
-      onError: () => setLive(false),
+      onConnection: (close) => { nudge = close },
+      onError: (failure) => {
+        // 401/403/404 stop retrying; a bar would spin forever on them.
+        const status = (failure as { status?: number }).status
+        if (status !== undefined && [401, 403, 404].includes(status)) clearStream('user')
+        else noteStream('user', 'reconnecting')
+        setLive(false)
+        wasDown = true
+        client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, staleTime: 0 } })
+      },
       onFrame: (frame) => {
+        if (frame.event === 'evicted') {
+          clearStream('user')
+          setLive(false)
+          client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, staleTime: 0 } })
+          return true
+        }
         if (frame.event === 'resync') {
-          void client.invalidateQueries()
+          refreshAll()
           return
         }
         try {
-          const parsed = JSON.parse(frame.data) as { kind?: unknown; payload?: { taskId?: unknown; groupId?: unknown } }
+          const parsed = JSON.parse(frame.data) as { kind?: unknown; payload?: { taskId?: unknown; groupId?: unknown; code?: unknown } }
           const kind = typeof parsed.kind === 'string' ? parsed.kind : ''
+          if (kind === 'restart') { nudge?.(); return }
           if (kind === 'task' && typeof parsed.payload?.taskId === 'string') mark(`task:${parsed.payload.taskId}`)
           else if (kind === 'dm' && typeof parsed.payload?.taskId === 'string') mark(`dm:${parsed.payload.taskId}`)
           else if (kind === 'group' && typeof parsed.payload?.groupId === 'string') mark(`group:${parsed.payload.groupId}`)
+          else if (kind === 'face' && typeof parsed.payload?.code === 'string') mark(`face:${parsed.payload.code}`)
           else if (kind !== '') mark(kind)
         } catch {
           // Keepalive or malformed frame.
@@ -106,10 +217,16 @@ export function UserEvents({ children }: { children: ReactNode }) {
     })
     return () => {
       controller.abort()
+      nudge = null
+      clearStream('user')
       clearTimeout(timer)
+      client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, staleTime: 0 } })
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', wake)
+      unsubscribe()
       setLive(false)
     }
-  }, [client])
+  }, [client, verified, owner, restored])
 
   return <LiveContext.Provider value={live}>{children}</LiveContext.Provider>
 }

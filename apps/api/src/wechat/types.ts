@@ -7,6 +7,12 @@ export type WechatErrorCategory =
   | 'egress_blocked'
   | 'token_invalid'
   | 'session_expired'
+  | 'context_expired'
+  | 'rate_limited'
+  | 'limited'
+  | 'send_timeout'
+  | 'window_closed'
+  | 'rejected'
   | 'upstream_error'
   | 'invalid_input'
   | 'not_linked'
@@ -14,10 +20,13 @@ export type WechatErrorCategory =
 export class WechatError extends Error {
   readonly category: WechatErrorCategory
   readonly statusCode: number
+  /** iLink ret/errcode, kept so delivery can tell a stale session from real rate limiting. */
+  readonly code: number | undefined
 
-  constructor(category: WechatErrorCategory, message: string, statusCode = 422) {
+  constructor(category: WechatErrorCategory, message: string, statusCode = 422, code?: number) {
     super(message)
     this.category = category
+    this.code = code
     this.statusCode = statusCode
   }
 }

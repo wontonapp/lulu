@@ -114,6 +114,8 @@ describe('round and agent payloads', () => {
     expect(parse('round.started', { taskId: 't1', roundId: 'r1' }).ok).toBe(true)
     expect(parse('round.finished', { taskId: 't1', roundId: 'r1', status: 'done', tools: 2, durationMs: 30, ok: true }).ok).toBe(true)
     expect(parse('message.bubble', { taskId: 't1', roundId: 'r1', messageId: 'm1', type: 'text', text: 'hi' }).ok).toBe(true)
+    expect(parse('message.bubble.removed', { taskId: 't1', roundId: 'r1', messageId: 'm1' }).ok).toBe(true)
+    expect(summarizeEvent(createEvent('message.bubble.removed', { taskId: 't1', roundId: 'r1', messageId: 'm1' }, { seq: 6 }))).toBe('removed bubble m1')
     expect(parse('agent.state', { state: 'working', tool: 'browser', since: new Date().toISOString() }).ok).toBe(true)
     expect(parse('agent.reaction', { reaction: 'happy', since: new Date().toISOString() }).ok).toBe(true)
     expect(parse('pet.clip', { petId: 'p1', clip: 'idle', mode: 'loop', since: new Date().toISOString() }).ok).toBe(true)

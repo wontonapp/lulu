@@ -60,7 +60,6 @@ function parseBlock(block: string): SseFrame | null {
   return frame
 }
 
-/** Incremental parser: feed decoded chunks, receive frames on blank lines. */
 export function createSseParser(onFrame: (frame: SseFrame) => void): SseParser {
   let buffer = ''
   let started = false
@@ -102,17 +101,19 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     const done = (): void => {
       clearTimeout(timer)
       signal.removeEventListener('abort', done)
+      if (typeof window !== 'undefined') window.removeEventListener('online', done)
       resolve()
     }
     const timer = setTimeout(done, ms)
     signal.addEventListener('abort', done, { once: true })
+    // A phone that comes back online should not sit out the backoff.
+    if (typeof window !== 'undefined') window.addEventListener('online', done, { once: true })
   })
 }
 
-
-
 /** A stalled connection must show "连接断了" within this window, before mobile carriers give up. */
 export const SSE_IDLE_MS = 18_000
+
 export interface SseStreamOptions {
   url: string
   signal: AbortSignal
@@ -121,7 +122,6 @@ export interface SseStreamOptions {
   onFrame: (frame: SseFrame) => boolean | void
   onOpen?: () => void
   onError?: (error: unknown, attempt: number) => void
-  /** Hands the caller a way to drop this connection early; no error is reported then. */
   onConnection?: (close: () => void) => void
   fetchImpl?: typeof fetch
   baseDelayMs?: number
@@ -132,9 +132,10 @@ export interface SseStreamOptions {
    * leaves the stream open and silent forever.
    */
   idleMs?: number
+  /** 0-this many ms of random delay after a deliberate local nudge. */
+  nudgeDelayMs?: number
 }
 
-/** Opens an SSE stream, resuming by `Last-Event-ID` and retrying with jittered backoff. */
 export async function streamSse(options: SseStreamOptions): Promise<void> {
   const {
     url,
@@ -146,6 +147,7 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
     baseDelayMs = 500,
     maxDelayMs = 8000,
     idleMs = SSE_IDLE_MS,
+    nudgeDelayMs = 0,
   } = options
 
   let lastEventId = options.lastEventId ?? null
@@ -179,6 +181,9 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
         cache: 'no-store',
         signal: connection.signal,
       })
+      // The task switched while the request was in flight: this answer is
+      // for the old stream and must not touch the new one.
+      if (signal.aborted) break
 
       if (!response.ok || !response.body) {
         const failure = new Error(`SSE responded ${response.status}`) as Error & { status?: number }
@@ -207,6 +212,7 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
         while (!signal.aborted && !terminal) {
           const { value, done } = await reader.read()
           touch()
+          if (signal.aborted) break
           if (done) {
             parser.flush()
             break
@@ -229,8 +235,8 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
       signal.removeEventListener('abort', forward)
     }
 
-    const delay = Math.max(retryFloor, Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt - 1)))
-    const jittered = delay * (0.8 + Math.random() * 0.4)
+    const delay = nudged && nudgeDelayMs > 0 ? Math.random() * nudgeDelayMs : Math.max(retryFloor, Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt - 1)))
+    const jittered = nudged && nudgeDelayMs > 0 ? delay : delay * (0.8 + Math.random() * 0.4)
     await sleep(jittered, signal)
   }
 }

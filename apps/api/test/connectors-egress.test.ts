@@ -54,3 +54,28 @@ describe('connector egress ACLs', () => {
     expect(text).not.toContain('old.example')
   })
 })
+
+it('writes no allow line for an empty list and isolates two connectors of one user', async () => {
+  const { egress, dir } = await setup()
+  await egress.hold('172.30.0.7', 'u1', [], 'c1')
+  expect(await readFile(path.join(dir, 'ip-172.30.0.7.conf'), 'utf8')).not.toContain('http_access allow')
+  await egress.hold('172.30.0.8', 'u1', ['b.example'], 'c2')
+  await egress.update('u1', ['new.example'], 'c2')
+  expect(await readFile(path.join(dir, 'ip-172.30.0.7.conf'), 'utf8')).not.toContain('new.example')
+  expect(await readFile(path.join(dir, 'ip-172.30.0.8.conf'), 'utf8')).toContain('new.example')
+})
+
+it('ties an IP-only connector to its literal instead of allowing everything', async () => {
+  const { egress, dir } = await setup()
+  await egress.hold('172.30.0.9', 'u1', ['1.1.1.1'])
+  const ipv4 = await readFile(path.join(dir, 'ip-172.30.0.9.conf'), 'utf8')
+  expect(ipv4).toContain('acl mcp_dst_172_30_0_9_ip dst 1.1.1.1')
+  expect(ipv4).toContain('http_access allow mcp_port mcp_src_172_30_0_9 mcp_dst_172_30_0_9_ip')
+  expect(ipv4).not.toMatch(/^http_access allow mcp_port mcp_src_172_30_0_9$/m)
+
+  await egress.hold('172.30.0.10', 'u1', ['[2001:4860:4860::8888]'])
+  const ipv6 = await readFile(path.join(dir, 'ip-172.30.0.10.conf'), 'utf8')
+  expect(ipv6).toContain('acl mcp_dst_172_30_0_10_ip dst 2001:4860:4860::8888')
+  expect(ipv6).not.toContain('[')
+  expect(ipv6).not.toMatch(/^http_access allow mcp_port mcp_src_172_30_0_10$/m)
+})

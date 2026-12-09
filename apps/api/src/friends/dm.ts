@@ -1,7 +1,6 @@
 import { generateText } from 'ai'
-import { randomUUID } from 'node:crypto'
 
-import { agentLabel, type DmMessageView, type DmView } from '@cellar/shared'
+import { agentLabel, type DmMessageView, type DmView, type MessageReactionView, type NotificationTarget } from '@cellar/shared'
 
 import { toSessionUser, type SessionUser } from '../auth.js'
 import type { Db, DmRow, MessageRow, UserRow } from '../db.js'
@@ -10,9 +9,10 @@ import type { ModelService } from '../models/service.js'
 import { modelFor } from '../magpie.js'
 import type { UsageLedger } from '../usage.js'
 import { periodLabel, type QuotaCheck, type QuotaService } from '../quota.js'
+import { reactionsByMessage } from '../reactions.js'
 import { HttpError, type TaskManager } from '../tasks.js'
 import { cardOf } from './card.js'
-import { DM_MAX_CHARS, DM_PER_MINUTE, DM_TAKEOVER_MS } from './constants.js'
+import { DM_MAX_CHARS, DM_PER_MINUTE } from './constants.js'
 import type { Friends } from './service.js'
 import type { Analytics } from '../analytics/service.js'
 
@@ -26,7 +26,7 @@ export interface DmDeps {
   models?: ModelService
   config: ApiConfig
   isViewing(taskId: string, userId: string): boolean
-  notify(input: { userId: string; kind: string; title: string; body: string; taskId?: string; dmId?: string; dedupeKey?: string }): void
+  notify(input: { userId: string; kind: string; title: string; body: string; target: NotificationTarget; taskId?: string; dmId?: string; dedupeKey?: string; actorId?: string }): void
 }
 
 /** Friend chats over a task: messages, handover, ask-human and draft replies. */
@@ -45,13 +45,6 @@ export class Dms {
     if (kept.length >= DM_PER_MINUTE) throw new HttpError(429, 'rate_limited', `一分钟最多 ${DM_PER_MINUTE} 条，歇一下`)
     kept.push(now)
     this.#sent.set(key, kept)
-  }
-
-  #member(me: string, dmId: string): DmRow & { peerId: string } {
-    const dm = this.#deps.db.dmById(dmId)
-    const member = dm ? this.#deps.db.dmMember(dm.id, me) : undefined
-    if (!dm || !member) throw new HttpError(404, 'not_found', '私聊不存在')
-    return { ...dm, peerId: member.peer_id }
   }
 
   /** Given the task id (the web route), the DM and its other participant. */
@@ -82,9 +75,8 @@ export class Dms {
       .filter(({ peer }) => db.contact(me, peer.id)?.status === 'accepted')
       .map(({ dm, peer, member }) => {
       const task = db.task(dm.task_id)
-      const last = task ? db.messages(task.id).at(-1) : undefined
-      const readAt = task ? db.taskReadAt(me, task.id) : 0
-      const unread = task ? db.messages(task.id).filter((row) => row.created_at > readAt && row.sender_id !== me).length : 0
+      const last = task ? db.lastRenderableMessage(task.id) : undefined
+      const unread = task ? db.unreadFor(task.id, db.taskReadSeq(me, task.id), me, 'dm').count : 0
       return {
         id: dm.id,
         taskId: dm.task_id,
@@ -99,28 +91,30 @@ export class Dms {
     return { dms: rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) }
   }
 
-  view(me: string, taskId: string, since?: number, peek = false): DmView {
+  view(me: string, taskId: string): DmView {
     const db = this.#deps.db
     const dm = this.byTask(me, taskId)
     const peer = this.#peer(dm, me)
     const member = db.dmMember(dm.id, me)!
     const peerMember = db.dmMember(dm.id, peer.id)
     if (member.takeover_until > 0 && member.takeover_until <= Date.now()) db.setDmTakeover(dm.id, me, 0)
-    // The boundary predates marking, so a refetch cannot swallow messages that
-    // arrived after the page opened.
-    const readAt = since !== undefined && since > 0 ? since : db.taskReadAt(me, taskId)
-    const rows = db.messages(taskId)
-    const unread = rows.filter((row) => row.created_at > readAt && row.sender_id !== me)
-    if (!peek) db.markTaskRead(me, taskId)
+    const readSeq = db.taskReadSeq(me, taskId)
+    const unread = db.unreadFor(taskId, readSeq, me, 'dm')
+    const rows = db.messagesPage(taskId, 200)
+    const recent = rows.slice(-200)
+    const reactions = reactionsByMessage(db, recent.map((row) => row.id))
+    const peerReadSeq = db.othersReadSeq(taskId, me)
     return {
       id: dm.id,
       taskId,
       peer: { userId: peer.id, name: peer.display_name.trim() || peer.username, username: peer.username, image: cardOf(db, peer).image, humanButton: peer.human_button },
       takeoverUntil: Math.max(0, member.takeover_until),
       humanAsked: member.human_asked === 1,
+      peerTakeoverUntil: Math.max(0, peerMember?.takeover_until ?? 0),
       peerTakeover: (peerMember?.takeover_until ?? 0) > Date.now(),
       introSeen: member.intro_seen === 1,
       mayAskHuman: this.#deps.friends.mayAskHuman(peer, me),
+      trusted: db.contact(me, peer.id)?.trusted === 1,
       typing: this.#deps.tasks.busy(taskId),
       typingName: (() => {
         const agent = this.#deps.tasks.typingAgent(taskId)
@@ -128,34 +122,50 @@ export class Dms {
         const who = agent === me ? this.#deps.db.user(me)?.display_name || me : peer.display_name.trim() || peer.username
         return agentLabel(who)
       })(),
-      readAt,
-      unread: unread.length,
-      firstUnreadId: unread[0]?.id ?? null,
-      messages: rows.slice(-200).map((row) => this.#message(me, peer, row)),
+      readSeq,
+      peerReadSeq,
+      unread: unread.count,
+      firstUnreadId: unread.first?.id ?? null,
+      firstUnreadSeq: unread.first?.seq ?? null,
+      messages: recent.map((row) => this.#message(me, peer, row, reactions, peerReadSeq)),
     }
+  }
+
+  async confirm(me: string, taskId: string, seq: number): Promise<{ readSeq: number }> {
+    const dm = this.byTask(me, taskId)
+    const before = this.#deps.db.taskReadSeq(me, dm.task_id)
+    this.#deps.db.markTaskRead(me, dm.task_id, seq)
+    const readSeq = this.#deps.db.taskReadSeq(me, dm.task_id)
+    if (readSeq > before) await this.#deps.tasks.emit(dm.task_id, 'message.read', { taskId: dm.task_id, readerId: me, seq: readSeq })
+    return { readSeq }
   }
 
   /** Older messages for the unread jump, newest page before `seq`. */
   messagesPage(me: string, taskId: string, before?: number, limit = 100): DmMessageView[] {
     const dm = this.byTask(me, taskId)
     const peer = this.#peer(dm, me)
-    return this.#deps.db.messages(taskId)
-      .filter((row) => before === undefined || row.seq < before)
-      .slice(-limit)
-      .map((row) => this.#message(me, peer, row))
+    const rows = this.#deps.db.messagesPage(taskId, limit, before)
+    const readSeq = this.#deps.db.othersReadSeq(taskId, me)
+    return rows.map((row) => this.#message(me, peer, row, reactionsByMessage(this.#deps.db, rows.map((one) => one.id)), readSeq))
   }
 
-  #message(me: string, peer: UserRow, row: MessageRow): DmMessageView {
+  #message(me: string, peer: UserRow, row: MessageRow, reactions: Map<string, MessageReactionView[]>, readSeq: number): DmMessageView {
+    const mine = row.sender_id === me
     return {
       id: row.id,
+      clientId: mine && row.role === 'user' ? row.client_id : null,
       seq: row.seq,
+      read: mine && row.seq <= readSeq,
       role: row.role === 'assistant' ? 'assistant' : 'user',
       text: row.text,
+      notice: row.notice,
+      noticeArg: row.notice_arg,
       attachments: JSON.parse(row.attachments) as string[],
       createdAt: new Date(row.created_at).toISOString(),
-      mine: row.role === 'user' && row.sender_id === me,
-      agent: row.role === 'assistant',
+      mine,
+      agent: row.role === 'assistant' && row.sender_id !== null,
       agentName: row.role !== 'assistant' ? null : agentLabel(row.sender_id === me ? this.#deps.db.user(me)?.display_name || me : peer.display_name.trim() || peer.username),
+      reactions: reactions.get(row.id) ?? [],
     }
   }
 
@@ -164,9 +174,9 @@ export class Dms {
     this.#deps.db.markDmIntroSeen(dm.id, me)
   }
 
-  async send(me: SessionUser, taskId: string, text: string, attachments?: string[], clientId?: string, typing?: boolean): Promise<{ mode: string; duplicate?: boolean }> {
+  async send(me: SessionUser, taskId: string, text: string, attachments?: string[], clientId?: string, typing?: boolean): Promise<{ mode: string; messageId: string; duplicate?: boolean }> {
     const raw = text.trim()
-    if (raw === '') throw new HttpError(400, 'invalid_input', '说点什么')
+    if (raw === '' && (attachments?.length ?? 0) === 0) throw new HttpError(400, 'invalid_input', '说点什么')
     if (raw.length > DM_MAX_CHARS) throw new HttpError(400, 'invalid_input', `一条最多 ${DM_MAX_CHARS} 字`)
     const dm = this.byTask(me.id, taskId)
     const peer = this.#peer(dm, me.id)
@@ -174,10 +184,10 @@ export class Dms {
     const db = this.#deps.db
     // A retry after a lost response must not charge quota or ring twice.
     if (clientId) {
-      const existing = db.messageByClient(taskId, clientId)
-      if (existing) return { mode: 'held', duplicate: true }
+      const existing = db.messageByClient(taskId, me.id, clientId)
+      if (existing) return { mode: 'held', messageId: existing.id, duplicate: true }
     }
-    db.setDmHumanAsked(dm.id, me.id, false)
+    db.setDmHumanAsked(dm.id, peer.id, false)
     const zone = peer.pref_timezone || this.#deps.config.defaultTimezone
     // The answering Agent is the peer's; its cap is charged to the peer, so
     // check with the peer as the account and me as the friend scope.
@@ -185,8 +195,8 @@ export class Dms {
     const gate = this.#deps.quota.checks(peer.id, zone, Math.ceil(raw.length / 2.5 + 800), Date.now(), friend)
     for (const check of gate.reminded) this.#quotaNotice(dm, peer.id, me, taskId, check, 'remind')
     const paused = gate.paused[0]
-    const { mode, roundId, duplicate } = await this.#deps.tasks.dmSay(dm, me, raw, attachments, !paused, clientId, typing)
-    if (duplicate) return { mode, duplicate: true }
+    const { mode, roundId, messageId, duplicate } = await this.#deps.tasks.dmSay(dm, me, raw, attachments, !paused, clientId, typing)
+    if (duplicate) return { mode, messageId, duplicate: true }
     this.#deps.analytics.track(me, 'message.sent', { kind: 'dm', chars: raw.length })
     if (paused) {
       await this.#deps.tasks.dmNotice(taskId, dm.id, this.#quotaReply(paused, zone), roundId, peer.id)
@@ -198,14 +208,16 @@ export class Dms {
       this.#deps.notify({
         userId: peer.id,
         kind: 'dm_message',
+        target: { type: 'dm', taskId },
         title: `${senderName} 发来私聊`,
         body: raw.slice(0, 120),
         taskId,
         dmId: dm.id,
+        actorId: me.id,
         dedupeKey: `dm:${dm.id}`,
       })
     }
-    return { mode }
+    return { mode, messageId }
   }
 
   #quotaReply(check: QuotaCheck, zone: string): string {
@@ -222,6 +234,7 @@ export class Dms {
     this.#deps.notify({
       userId: ownerId,
       kind: kind === 'pause' ? 'dm_quota' : 'dm_quota_remind',
+      target: { type: 'quota' },
       title: kind === 'pause' ? `${agent.name} 的好友额度用完了` : `好友额度到了上限，还在回`,
       body: `和 ${name} 的私聊到了「${check.rule.name}」${check.limit} 点/${periodLabel(check.rule.period)}，${reset} ${kind === 'pause' ? '恢复' : '重置'}。`,
       taskId,
@@ -234,6 +247,7 @@ export class Dms {
     const dm = this.byTask(me.id, taskId)
     this.#peer(dm, me.id)
     this.#deps.db.setDmHumanAsked(dm.id, me.id, false)
+    this.#deps.db.setDmHumanAsked(dm.id, this.#peer(dm, me.id).id, false)
     return { started: this.#deps.tasks.dmHandback(dm, me) }
   }
 
@@ -244,10 +258,12 @@ export class Dms {
     if (!this.#deps.friends.mayAskHuman(owner, me.id)) throw new HttpError(403, 'forbidden', '主人现在不接私聊')
     const stopped = this.#deps.tasks.dmStopAgent(dm, owner.id)
     this.#deps.db.setDmHumanAsked(dm.id, me.id, true)
+    this.#deps.tasks.dmAsked(dm, owner.id)
     const name = me.displayName || me.username
     this.#deps.notify({
       userId: owner.id,
       kind: 'dm_ask_human',
+      target: { type: 'dm', taskId },
       title: `${name} 想找你本人聊`,
       body: stopped ? '你的噜噜已经停下，回一句就接上了。' : '打开私聊回一句吧。',
       taskId,
@@ -295,5 +311,3 @@ export class Dms {
   }
 }
 
-export const DM_TAKEOVER = DM_TAKEOVER_MS
-export const dmId = (): string => randomUUID()

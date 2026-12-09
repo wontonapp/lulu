@@ -6,15 +6,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
 
-const state = { calls: 0, chat: '', pending: [] as string[] }
+const state = { calls: 0, chat: '', pending: [] as string[], parts: [] as string[], system: '', prompt: '' }
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
   classifyError: () => 'tool_failed',
-  runTurn: async ({ taskId, hooks }: { taskId: string; hooks: { signal: AbortSignal; setFinished(summary: string): void; takePending(): Promise<unknown[]> } }) => {
-    // The agent-check timer also runs turns on its own tasks; only the chat counts.
+  runTurn: async ({ taskId, hooks, prelude, prompt }: { taskId: string; prompt?: string; hooks: { signal: AbortSignal; setFinished(summary: string): void; takePending(): Promise<unknown[]> }; prelude?: { content: string | { type: string; text?: string }[] }[] }) => {
+    // The heartbeat timer also runs turns on its own tasks; only the chat counts.
     if (taskId === state.chat) state.calls += 1
-    await hooks.takePending()
+    state.system = (prelude?.map((m) => (typeof m.content === 'string' ? m.content : m.content.map((p) => p.text ?? '').join(''))).join('\n') ?? '') + '\n' + (typeof prompt === 'string' ? prompt : '')
+    state.prompt = typeof prompt === 'string' ? prompt : ''
+    state.parts.push(...(await hooks.takePending()).map((part) => JSON.stringify(part)))
     if (hooks.signal.aborted) throw new Error('aborted')
     hooks.setFinished('done')
     return { status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }
@@ -100,6 +102,9 @@ async function readUntil(base: string, cookie: string, taskId: string, kind: str
 beforeEach(() => {
   state.calls = 0
   state.chat = ''
+  state.parts = []
+  state.system = ''
+  state.prompt = ''
   state.pending = []
 })
 
@@ -144,6 +149,21 @@ describe('chat signals', () => {
     await vi.waitFor(() => expect(state.calls).toBe(1), { timeout: 2_000 })
     const rows = built.db.messages(chat).filter((row) => row.role === 'user')
     expect(rows).toHaveLength(2)
+  })
+
+  it('answers a whole typed burst in one turn when the box empties', async () => {
+    const { built, cookie } = await harness()
+    const chat = await mainChat(built, cookie)
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/messages`, headers: { cookie }, payload: { text: '第一句', typing: true } })
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/messages`, headers: { cookie }, payload: { text: '第二句', typing: true } })
+    await delay(300)
+    expect(state.calls).toBe(0)
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${chat}/typing`, headers: { cookie }, payload: { hasText: false } })
+    await vi.waitFor(() => expect(state.calls).toBe(1), { timeout: 2_000 })
+    expect(state.parts.join('\n')).toContain('第一句')
+    expect(state.prompt).toContain('第二句')
+    await delay(200)
+    expect(state.calls).toBe(1)
   })
 
   it('starts after four seconds even if the box never empties', async () => {

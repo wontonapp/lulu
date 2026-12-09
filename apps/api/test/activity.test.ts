@@ -66,17 +66,27 @@ async function createActivity(
   return (response.json().activity as Record<string, unknown>).id as string
 }
 
-function addTask(built: Awaited<ReturnType<typeof harness>>, userId: string, status: string, withAssistant: boolean, prompt = 'p'): void {
+function addTask(built: Awaited<ReturnType<typeof harness>>, userId: string, kind = 'main', opts: { agentCheck?: boolean; depth?: number } = {}): string {
   const id = randomUUID()
   const now = built.mint.now()
   built.db.raw
-    .prepare('INSERT INTO tasks (id, user_id, title, prompt, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(id, userId, 't', prompt, status, now, now)
-  if (withAssistant) {
-    built.db.raw
-      .prepare('INSERT INTO messages (id, task_id, role, text, attachments, created_at, seq) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(randomUUID(), id, 'assistant', 'done', '[]', now, 1)
-  }
+    .prepare('INSERT INTO tasks (id, user_id, kind, title, prompt, status, agent_check, depth, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(id, userId, kind, 't', 'p', 'done', opts.agentCheck ? 1 : 0, opts.depth ?? 0, now, now)
+  return id
+}
+
+function sendMessage(
+  built: Awaited<ReturnType<typeof harness>>,
+  taskId: string,
+  senderId: string | null,
+  role = 'user',
+  at = built.mint.now(),
+  seq = 1,
+  dynamic = '{}',
+): void {
+  built.db.raw
+    .prepare('INSERT INTO messages (id, task_id, role, text, attachments, sender_id, created_at, seq, dynamic) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(randomUUID(), taskId, role, 'hi', '[]', senderId, at, seq, dynamic)
 }
 
 describe('checkin and daily task', () => {
@@ -117,18 +127,86 @@ describe('checkin and daily task', () => {
     expect(books.total).toBe(0)
   })
 
-  it('needs a task that really ran today', async () => {
-    const { built, alice, aliceId } = await setup()
-    addTask(built, aliceId, 'queued', false)
+  it('counts an own line and resets on the Shanghai midnight', async () => {
+    const { built, moving, alice, aliceId } = await setup()
+    const main = addTask(built, aliceId)
+    sendMessage(built, main, aliceId, 'user', built.mint.now() - 24 * 3_600_000)
     expect(errorCode(await call(built, 'POST', '/api/activities/daily-task/claim', alice))).toBe('not_eligible')
 
-    addTask(built, aliceId, 'running', true)
+    sendMessage(built, main, aliceId)
     const claimed = await call(built, 'POST', '/api/activities/daily-task/claim', alice)
     expect(claimed.statusCode, claimed.body).toBe(200)
     expect(await balance(built, aliceId)).toBe(1)
 
+    // 15:59Z is 23:59 in Shanghai; two minutes on is a new Shanghai day on
+    // the same UTC date, and yesterday's line must not carry over.
+    moving.advance(2 * 60_000)
+    expect(new Date(moving.now()).toISOString().slice(0, 10)).toBe('2026-12-04')
+    const listed = async (): Promise<boolean> =>
+      ((await call(built, 'GET', '/api/activities', alice)).json().activities as { id: string; eligible: boolean }[]).find((row) => row.id === 'daily-task')!.eligible
+    expect(await listed()).toBe(false)
+    expect(errorCode(await call(built, 'POST', '/api/activities/daily-task/claim', alice))).toBe('not_eligible')
+
+    sendMessage(built, main, aliceId)
+    expect(await listed()).toBe(true)
+    expect((await call(built, 'POST', '/api/activities/daily-task/claim', alice)).statusCode).toBe(200)
+
     const guestCookie = await guest(built)
     expect(errorCode(await call(built, 'POST', '/api/activities/daily-task/claim', guestCookie))).toBe('not_eligible')
+  })
+
+  it('counts side, friend and group lines, also in a chat someone else owns', async () => {
+    const { built, moving, bobId, alice, aliceId } = await setup()
+    sendMessage(built, addTask(built, aliceId, 'side'), aliceId)
+    const side = await call(built, 'POST', '/api/activities/daily-task/claim', alice)
+    expect(side.statusCode, side.body).toBe(200)
+    expect(await balance(built, aliceId)).toBe(1)
+
+    // Fresh days; the DM and group tasks sit on Bob's account, Alice speaks.
+    moving.advance(24 * 3_600_000)
+    sendMessage(built, addTask(built, bobId, 'friend'), aliceId)
+    expect((await call(built, 'POST', '/api/activities/daily-task/claim', alice)).statusCode).toBe(200)
+
+    moving.advance(24 * 3_600_000)
+    sendMessage(built, addTask(built, bobId, 'group'), aliceId)
+    const group = await call(built, 'POST', '/api/activities/daily-task/claim', alice)
+    expect(group.statusCode, group.body).toBe(200)
+    expect(await balance(built, aliceId)).toBe(3)
+  })
+
+  it('ignores assistant lines, other users and system-written rows', async () => {
+    const { built, bobId, alice, aliceId } = await setup()
+    sendMessage(built, addTask(built, aliceId, 'side'), null, 'assistant')
+    const guestCookie = await guest(built)
+    const guestId = ((await call(built, 'GET', '/api/auth/me', guestCookie)).json().user as Record<string, unknown>).id as string
+    sendMessage(built, addTask(built, guestId), guestId)
+    expect(errorCode(await call(built, 'POST', '/api/activities/daily-task/claim', alice))).toBe('not_eligible')
+
+    // Every automatic writer leaves a user-role line; none of it is the reader.
+    sendMessage(built, addTask(built, aliceId, 'task', { agentCheck: true }), aliceId)
+    sendMessage(built, addTask(built, aliceId, 'task', { depth: 1 }), aliceId)
+    sendMessage(built, addTask(built, aliceId, 'task'), aliceId, 'user', built.mint.now(), 1, '{"systemWake":1}')
+    const scheduleId = randomUUID()
+    built.db.raw
+      .prepare("INSERT INTO schedules (id, user_id, title, prompt, cron, timezone, created_at, updated_at) VALUES (?, ?, 's', 'p', '0 8 * * *', 'Asia/Shanghai', ?, ?)")
+      .run(scheduleId, aliceId, built.mint.now(), built.mint.now())
+    const scheduled = addTask(built, aliceId, 'task')
+    built.db.raw
+      .prepare("INSERT INTO schedule_runs (id, schedule_id, task_id, scheduled_for, status, trigger, created_at) VALUES (?, ?, ?, ?, 'created', 'schedule', ?)")
+      .run(randomUUID(), scheduleId, scheduled, built.mint.now(), built.mint.now())
+    sendMessage(built, scheduled, aliceId)
+    expect(errorCode(await call(built, 'POST', '/api/activities/daily-task/claim', alice))).toBe('not_eligible')
+
+    // A manual run is the reader's own doing, and a follow-up in a spawned
+    // card is a real line.
+    const manual = addTask(built, aliceId, 'task')
+    built.db.raw
+      .prepare("INSERT INTO schedule_runs (id, schedule_id, task_id, scheduled_for, status, trigger, created_at) VALUES (?, ?, ?, ?, 'created', 'manual', ?)")
+      .run(randomUUID(), scheduleId, manual, built.mint.now(), built.mint.now())
+    sendMessage(built, manual, aliceId)
+    sendMessage(built, addTask(built, aliceId, 'task', { depth: 1 }), aliceId, 'user', built.mint.now(), 2)
+    const claimed = await call(built, 'POST', '/api/activities/daily-task/claim', alice)
+    expect(claimed.statusCode, claimed.body).toBe(200)
   })
 
   it('moves the daily order limit on the Shanghai midnight', async () => {
@@ -146,20 +224,7 @@ describe('checkin and daily task', () => {
     expect(allowed.statusCode, allowed.body).toBe(201)
   })
 
-  it('does not count an empty prompt', async () => {
-    const { built, alice, aliceId } = await setup()
-    addTask(built, aliceId, 'done', true, '')
-    expect(errorCode(await call(built, 'POST', '/api/activities/daily-task/claim', alice))).toBe('not_eligible')
-  })
 
-  it('does not count a cancelled task or another user task', async () => {
-    const { built, alice, aliceId } = await setup()
-    addTask(built, aliceId, 'cancelled', true)
-    const guestCookie = await guest(built)
-    const guestId = ((await call(built, 'GET', '/api/auth/me', guestCookie)).json().user as Record<string, unknown>).id as string
-    addTask(built, guestId, 'done', true)
-    expect(errorCode(await call(built, 'POST', '/api/activities/daily-task/claim', alice))).toBe('not_eligible')
-  })
 })
 
 describe('campaigns and rewards', () => {

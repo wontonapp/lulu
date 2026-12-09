@@ -6,9 +6,9 @@ import { cn } from '@/lib/utils'
 
 import { AgentSidebar } from './agent-sidebar'
 import { Conversation } from './conversation'
-import { MemoryPage, type MemoryGroup } from './memory-page'
+import { LabStatusScene } from './lab-status'
+import { MemoryPage } from './memory-page'
 import type { AgentProfile, PageRef, Round } from './model'
-import { AgentSettingsPage } from './settings-page'
 
 const PORTRAIT = '/icon.svg'
 
@@ -36,7 +36,7 @@ function seed(): Round[] {
     {
       id: 'r1',
       status: 'done',
-      user: { text: '帮我看看周末带孩子去哪儿', attachments: [] },
+      user: { id: 'u1', text: '帮我看看周末带孩子去哪儿', attachments: [], reactions: [] },
       process: {
         steps: [
           { key: 's1', text: '查了 3 个网页', tone: 'done' },
@@ -54,7 +54,7 @@ function seed(): Round[] {
       id: 'r2',
       status: 'failed',
       category: 'upstream',
-      user: { text: '做成一张小卡片', attachments: [] },
+      user: { id: 'u2', text: '做成一张小卡片', attachments: [], reactions: [] },
       process: {
         steps: [{ key: 's3', text: '做了网页', tone: 'done' }],
         tools: [{ category: 'code' }],
@@ -68,26 +68,24 @@ function seed(): Round[] {
   ]
 }
 
-const MEMORIES: MemoryGroup[] = [
-  { key: 'about', title: '关于我', aboutMe: true, items: [{ id: 'm1', text: '周末想带孩子出门，不要太远。', createdAt: new Date().toISOString() }] },
-  { key: 'agent', title: '咪咪', portrait: PORTRAIT, items: [{ id: 'm2', text: '喜欢先看路线再决定。' }] },
-]
-
 export function LabPage() {
   const mobile = useIsMobile()
   const [rounds, setRounds] = useState<Round[]>(seed)
   const [running, setRunning] = useState(false)
   const [live, setLive] = useState<string | null>(null)
-  const [screen, setScreen] = useState<'chat' | 'memory' | 'settings'>('chat')
+  const [screen, setScreen] = useState<'chat' | 'memory' | 'status'>(() => {
+    const value = new URLSearchParams(window.location.search).get('screen')
+    return value === 'status' || value === 'memory' ? value : 'chat'
+  })
   const [openPage, setOpenPage] = useState<PageRef | null>(null)
-  const [sideChats, setSideChats] = useState([{ id: 's1', title: '问天气', at: new Date().toISOString(), status: 'done', unread: false }])
+  const [sideChats, setSideChats] = useState([{ id: 's1', title: '问天气', at: new Date().toISOString(), status: 'done', unread: false, pinned: false }])
   const agent = AGENT
 
   const send = async (text: string): Promise<void> => {
     const id = `r${Date.now()}`
     setRounds((previous) => [
       ...previous,
-      { id, status: 'running', user: { text, attachments: [] }, process: { steps: [], tools: [], durationMs: 0, failed: false, running: true }, bubbles: [], tasks: [] },
+      { id, status: 'running', user: { id: 'u', text, attachments: [], reactions: [] }, process: { steps: [], tools: [], durationMs: 0, failed: false, running: true }, bubbles: [], tasks: [] },
     ])
     setLive(id)
     setRunning(true)
@@ -110,16 +108,10 @@ export function LabPage() {
   }
 
   const content =
-    screen === 'memory' ? (
-      <MemoryPage groups={MEMORIES} onDelete={async () => {}} onClear={async () => {}} />
-    ) : screen === 'settings' ? (
-      <AgentSettingsPage
-        pets={[agent.activePet!]}
-        initial={{ name: agent.name, persona: '' }}
-        activePetId={agent.activePet?.id ?? null}
-        onPickPet={async () => {}}
-        onSave={async () => {}}
-      />
+    screen === 'status' ? (
+      <LabStatusScene />
+    ) : screen === 'memory' ? (
+      <MemoryPage agentName={agent.name} portrait={PORTRAIT} />
     ) : (
       <Conversation
         name={agent.name}
@@ -128,6 +120,7 @@ export function LabPage() {
         state={running ? 'working' : 'idle'}
         clip={null}
         rounds={rounds}
+        firstUnreadSeq={null}
         liveRoundId={live}
         running={running}
         ask={null}
@@ -139,7 +132,7 @@ export function LabPage() {
           setLive(null)
         }}
         onSend={send}
-        onNewSideChat={async () => setSideChats((previous) => [...previous, { id: `s${Date.now()}`, title: '新旁聊', at: new Date().toISOString(), status: 'done', unread: false }])}
+        onNewSideChat={async () => setSideChats((previous) => [...previous, { id: `s${Date.now()}`, title: '新临时会话', at: new Date().toISOString(), status: 'done', unread: false, pinned: false }])}
         empty={<p className="text-center text-sm text-muted-foreground">跟 {agent.name} 说点什么</p>}
       />
     )
@@ -151,14 +144,14 @@ export function LabPage() {
       sideChats={sideChats}
       activeSideId={null}
       tasks={[]}
-      onNewSideChat={async () => setSideChats((previous) => [...previous, { id: `s${Date.now()}`, title: '新旁聊', at: new Date().toISOString(), status: 'done', unread: false }])}
+      onNewSideChat={async () => setSideChats((previous) => [...previous, { id: `s${Date.now()}`, title: '新临时会话', at: new Date().toISOString(), status: 'done', unread: false, pinned: false }])}
       onPick={() => setScreen('chat')}
     />
   )
 
   return (
     <div className="flex h-dvh">
-      {!mobile && <aside className="w-64 shrink-0 border-r">{sidebar}</aside>}
+      {!mobile && screen !== 'status' && <aside className="w-64 shrink-0 border-r">{sidebar}</aside>}
       <main className="min-w-0 flex-1">{content}</main>
       <div className="absolute top-1 right-1 z-30 flex gap-1 rounded bg-background/80 p-1 text-xs shadow">
         <button type="button" className={cn('rounded px-2 py-1', screen === 'chat' && 'bg-muted')} onClick={() => setScreen('chat')}>
@@ -167,8 +160,8 @@ export function LabPage() {
         <button type="button" className={cn('rounded px-2 py-1', screen === 'memory' && 'bg-muted')} onClick={() => setScreen('memory')}>
           记忆
         </button>
-        <button type="button" className={cn('rounded px-2 py-1', screen === 'settings' && 'bg-muted')} onClick={() => setScreen('settings')}>
-          设置
+        <button type="button" className={cn('rounded px-2 py-1', screen === 'status' && 'bg-muted')} onClick={() => setScreen('status')}>
+          状态
         </button>
       </div>
       {openPage && (

@@ -92,7 +92,7 @@ describe('remote OAuth', () => {
         })
       }
       console.log('AS', request.method, request.url, response.statusCode)
-      if (request.url === '/prm') return json(response, { resource: `${mcp}/mcp`, authorization_servers: [base] })
+      if (request.url === '/prm' || request.url?.startsWith('/.well-known/oauth-protected-resource')) return json(response, { resource: `${mcp}/mcp`, authorization_servers: [base] })
       response.writeHead(404).end()
     })
 
@@ -165,14 +165,11 @@ describe('remote OAuth', () => {
     const replay = await built.app.inject({ method: 'GET', url: callbackUrl, headers: { cookie } })
     expect(replay.headers.location).toContain('oauth_error=')
     
-    const again = await built.app.inject({
-      method: 'POST',
-      url: '/api/connectors/market/preview',
-      headers: { cookie },
-      payload: { source: 'mcp-official', ref: 'com.example/oauth', fields: {}, oauthId: previewBody.previewId },
-    })
+    const again = await built.app.inject({ method: 'POST', url: '/api/connectors/oauth/resume', headers: { cookie }, payload: { previewId: previewBody.previewId } })
     expect(again.statusCode, again.body).toBe(200)
     expect((again.json() as { tools: { name: string }[] }).tools.map((tool) => tool.name)).toEqual(['read'])
+    const stranger = await built.app.inject({ method: 'POST', url: '/api/connectors/oauth/resume', headers: { cookie: otherCookie }, payload: { previewId: previewBody.previewId } })
+    expect(stranger.statusCode, stranger.body).toBe(422)
   })
 })
 
@@ -183,7 +180,7 @@ it('refuses discovery whose issuer differs from its address', async () => {
     if (request.url === '/.well-known/oauth-authorization-server') {
       return json(response, { issuer: 'https://evil.example', authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`, response_types_supported: ['code'], grant_types_supported: ['authorization_code'], token_endpoint_auth_methods_supported: ['none'], code_challenge_methods_supported: ['S256'] })
     }
-    if (request.url === '/prm') return json(response, { resource: `${mcp}/mcp`, authorization_servers: [base] })
+    if (request.url === '/prm' || request.url?.startsWith('/.well-known/oauth-protected-resource')) return json(response, { resource: `${mcp}/mcp`, authorization_servers: [base] })
     if (request.url === '/register') return json(response, { client_id: 'test-client', redirect_uris: ['https://127.0.0.1:3000/api/connectors/oauth/callback'], token_endpoint_auth_method: 'none' })
     response.writeHead(404).end()
   })
@@ -196,8 +193,12 @@ it('refuses discovery whose issuer differs from its address', async () => {
     payload: { name: 'com.example/bad-issuer', description: '', version: '1', remotes: [{ type: 'streamable-http', url: `${mcp}/mcp` }] },
   })
   const preview = await built.app.inject({ method: 'POST', url: '/api/connectors/market/preview', headers: { cookie }, payload: { source: 'mcp-official', ref: 'com.example/bad-issuer', fields: {} } })
-  expect(preview.statusCode, preview.body).toBe(422)
-  expect(preview.body).toContain('issuer')
+  expect(preview.statusCode, preview.body).toBe(200)
+  const body = preview.json() as { previewId: string; oauth: boolean }
+  expect(body.oauth).toBe(true)
+  const start = await built.app.inject({ method: 'POST', url: '/api/connectors/oauth/start', headers: { cookie }, payload: { previewId: body.previewId } })
+  expect(start.statusCode, start.body).toBe(422)
+  expect(start.body).toContain('issuer')
 })
 
 it('keeps callback code and state out of the API and edge logs', async () => {

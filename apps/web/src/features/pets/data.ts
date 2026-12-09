@@ -4,6 +4,9 @@ import { useEffect, useState } from 'react'
 import { overviewKey, type WireOverview } from '@/features/agents/data'
 import { useLive } from '@/features/events/live'
 import { api, withQuery } from '@/lib/api'
+import { useCacheVerified } from '@/lib/query-cache'
+import { creditsKey, petsKey, potionsKey } from '@/lib/query-keys'
+import { randomId } from '@/lib/random-id'
 import { streamSse } from '@/lib/sse'
 
 import type {
@@ -28,10 +31,9 @@ import type {
   TaxRate,
 } from './types'
 
-export const creditsKey = ['pets', 'credits'] as const
+export { creditsKey, petsKey, potionsKey } from '@/lib/query-keys'
+
 export const entriesKey = ['pets', 'entries'] as const
-export const petsKey = ['pets', 'pets'] as const
-export const potionsKey = ['pets', 'potions'] as const
 export const designsKey = ['pets', 'designs'] as const
 export const shopKey = (kind: string) => ['pets', 'shop', kind] as const
 export const itemsKey = ['pets', 'item'] as const
@@ -72,7 +74,8 @@ export function useEntries(enabled = true) {
 }
 
 export function usePets(enabled = true) {
-  return useQuery({ queryKey: petsKey, queryFn: async () => (await api<{ pets: Pet[] }>('/api/mint/pets')).pets, enabled })
+  const verified = useCacheVerified()
+  return useQuery({ queryKey: petsKey, queryFn: async () => (await api<{ pets: Pet[] }>('/api/mint/pets')).pets, enabled: enabled && verified })
 }
 
 export function usePotions(enabled = true) {
@@ -153,7 +156,7 @@ export function useOrders() {
 export function useOpenOrder() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (input: { kind: Kind; request: { name: string; description?: string; actions?: { name: string; durationSec: number }[] }; basePetId?: string; photo?: string }) =>
+    mutationFn: (input: { kind: Kind; request: { name: string; description?: string; actions?: { name: string; durationSec: number }[]; signatureNote?: string }; basePetId?: string; photo?: string }) =>
       api<{ order: Order }>('/api/mint/orders', { method: 'POST', body: input }),
     onSuccess: () => refresh(client, ordersKey, creditsKey, entriesKey),
   })
@@ -206,6 +209,8 @@ export function usePickStarter() {
           : old,
       )
       refresh(client, starterKey, petsKey, overviewKey)
+      void client.invalidateQueries({ queryKey: ['round-history'] })
+      void client.invalidateQueries({ queryKey: ['onboarding-guide'] })
     },
   })
 }
@@ -270,8 +275,26 @@ export function useCreateBounty() {
 export function useBountyAction() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, action, deliverableRef }: { id: string; action: 'take' | 'deliver' | 'accept' | 'cancel'; deliverableRef?: string }) =>
+    mutationFn: ({ id, action, deliverableRef }: { id: string; action: 'take' | 'deliver' | 'cancel'; deliverableRef?: string }) =>
       api<{ bounty: Bounty }>(`/api/mint/bounties/${id}/${action}`, { method: 'POST', body: deliverableRef ? { deliverableRef } : {} }),
+    onSettled: () => refresh(client, ['pets', 'bounties'], creditsKey, entriesKey),
+  })
+}
+
+export function useRejectDelivery() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, deliveryId }: { id: string; deliveryId: string }) =>
+      api<{ bounty: Bounty }>(`/api/mint/bounties/${id}/deliveries/${deliveryId}/reject`, { method: 'POST', body: {} }),
+    onSettled: () => refresh(client, ['pets', 'bounties']),
+  })
+}
+
+export function useSettleBounty() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, deliveryId }: { id: string; deliveryId: string }) =>
+      api<{ bounty: Bounty }>(`/api/mint/bounties/${id}/settle`, { method: 'POST', body: { deliveryId } }),
     onSettled: () => refresh(client, ['pets', 'bounties'], creditsKey, entriesKey),
   })
 }
@@ -336,9 +359,10 @@ export function useOrder(id: string | undefined) {
  */
 export function useOrderEvents(id: string | undefined, enabled = true): 'live' | 'down' {
   const client = useQueryClient()
+  const verified = useCacheVerified()
   const [state, setState] = useState<'live' | 'down'>('down')
   useEffect(() => {
-    if (!id || !enabled) {
+    if (!id || !enabled || !verified) {
       setState('down')
       return
     }
@@ -349,6 +373,10 @@ export function useOrderEvents(id: string | undefined, enabled = true): 'live' |
       onOpen: () => setState('live'),
       onError: () => setState('down'),
       onFrame: (frame) => {
+        if (frame.event === 'evicted') {
+          setState('down')
+          return true
+        }
         const parsed = parseJson<{ order?: Order }>(frame.data)
         if (!parsed?.order) return
         client.setQueryData(orderKey(id), parsed.order)
@@ -356,7 +384,7 @@ export function useOrderEvents(id: string | undefined, enabled = true): 'live' |
       },
     })
     return () => controller.abort()
-  }, [client, id, enabled])
+  }, [client, id, enabled, verified])
   return state
 }
 
@@ -460,6 +488,10 @@ export function useQueueLive(): { data: QueueView | undefined; live: 'live' | 'd
       onOpen: () => setLive('live'),
       onError: () => setLive('down'),
       onFrame: (frame) => {
+        if (frame.event === 'evicted') {
+          setLive('down')
+          return true
+        }
         const parsed = parseJson<{ queue?: QueueView }>(frame.data)
         if (parsed?.queue) client.setQueryData(['pets', 'queue'], parsed.queue)
       },
@@ -531,9 +563,9 @@ export function useOpenMachine(id: string) {
   const client = useQueryClient()
   return useMutation({
     mutationFn: () =>
-      api<{ item: { manifest: { name: string }; portrait: string | null }; tier: string; duplicate: boolean; frame: boolean; progress: { owned: number; total: number }; pity: { rareIn: number; hiddenIn: number }; repeat: boolean; pet?: { id: string; name: string } }>(
+      api<{ item: { manifest: { name: string }; portrait: string | null }; tier: string; duplicate: boolean; frame: boolean; progress: { owned: number; total: number }; pity: { rareIn: number | null; hiddenIn: number | null }; repeat: boolean; pet?: { id: string; name: string } }>(
         `/api/mint/machines/${id}/open`,
-        { method: 'POST', body: { idempotencyKey: crypto.randomUUID() } },
+        { method: 'POST', body: { idempotencyKey: randomId() } },
       ),
     onSuccess: () => { refresh(client, ['machines'], ['opens'], creditsKey, petsKey, potionsKey); client.invalidateQueries({ queryKey: ['machine', id] }) },
   })
@@ -560,7 +592,7 @@ export function useCancelResale() {
 export function useGift() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (input: { kind: 'pet' | 'potion'; id: string; to: string; confirmActive?: boolean }) => api<unknown>('/api/mint/gift', { method: 'POST', body: input }),
+    mutationFn: (input: { kind: 'pet' | 'potion'; id: string; to: string }) => api<unknown>('/api/mint/gift', { method: 'POST', body: input }),
     onSettled: () => { refresh(client, ['pets'], ['potions']) },
   })
 }
@@ -582,7 +614,7 @@ export function useBuyResale() {
 }
 
 export interface TradeSide { kind: 'pet' | 'potion'; name: string; portrait: string | null }
-export interface Trade { id: string; incoming: boolean; other: string; otherUsername: string; give: TradeSide; want: TradeSide; status: string; createdAt: string }
+export interface Trade { id: string; incoming: boolean; other: string; otherUsername: string; give: TradeSide; want: TradeSide; status: string; decidedAt: string | null; createdAt: string }
 
 export function useTrades() {
   return useQuery({ queryKey: ['trades'], queryFn: () => api<{ trades: Trade[] }>('/api/mint/trades') })
@@ -612,5 +644,13 @@ export function useDecideTrade() {
   return useMutation({
     mutationFn: (input: { id: string; accept: boolean }) => api<unknown>(`/api/mint/trades/${input.id}`, { method: 'POST', body: { accept: input.accept } }),
     onSettled: () => { refresh(client, ['pets'], ['potions']); client.invalidateQueries({ queryKey: ['trades'] }) },
+  })
+}
+
+export function useCancelTrade() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api<unknown>(`/api/mint/trades/${id}`, { method: 'DELETE' }),
+    onSettled: () => client.invalidateQueries({ queryKey: ['trades'] }),
   })
 }

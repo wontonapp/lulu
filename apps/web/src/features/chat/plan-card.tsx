@@ -1,9 +1,12 @@
 import { Check, ChevronDown, Minus } from '@/components/icons'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 
+import { TOP_MARGIN } from '@/components/page-header'
 import { Spinner } from '@/components/ui/spinner'
 import type { PlanStep } from '@/lib/types'
 import { cn } from '@/lib/utils'
+
+import { useThreadScrollAnchor } from './use-scroll-follow'
 
 export function StepIcon({ status }: { status: PlanStep['status'] }) {
   if (status === 'done')
@@ -35,16 +38,19 @@ export function planProgress(steps: PlanStep[]): { done: number; total: number; 
   }
 }
 
-export function PlanCard({ steps, defaultOpen = true }: { steps: PlanStep[]; defaultOpen?: boolean }) {
+export function PlanCard({ steps, defaultOpen = true, className }: { steps: PlanStep[]; defaultOpen?: boolean; className?: string }) {
   const [open, setOpen] = useState(defaultOpen)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const preserveAnchor = useThreadScrollAnchor()
   const { done, total } = planProgress(steps)
   if (total === 0) return null
   const pct = Math.round((done / total) * 100)
   return (
-    <div data-plan-card className="my-3 scroll-mt-4 overflow-hidden rounded-lg border bg-card">
+    <div data-plan-card className={cn('my-3 overflow-hidden rounded-lg border bg-card', TOP_MARGIN, className)}>
       <button
+        ref={buttonRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => preserveAnchor(buttonRef.current, () => setOpen((v) => !v))}
         className="flex w-full items-center gap-3 px-3.5 py-2.5 text-left text-sm"
         aria-expanded={open}
       >

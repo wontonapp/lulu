@@ -27,7 +27,7 @@ function toolbox(): Record<string, Executable> {
   return buildTools(ctx, async () => undefined, ctx.signal) as unknown as Record<string, Executable>
 }
 
-const tool = () => toolbox()['shell.run']!
+const tool = () => toolbox()['shell_run']!
 
 describe('three consecutive failures stop the same tool', () => {
   it('the third failed streak carries a stop hint, a success resets it', async () => {
@@ -58,8 +58,8 @@ describe('three consecutive failures stop the same tool', () => {
   it('counts per tool, not across tools', async () => {
     const tools = toolbox()
     mode = 'fail'
-    const shell = (id: string) => tools['shell.run']!.execute({ command: 'x' }, { toolCallId: id })
-    const python = (id: string) => tools['python.run']!.execute({ code: 'x' }, { toolCallId: id })
+    const shell = (id: string) => tools['shell_run']!.execute({ command: 'x' }, { toolCallId: id })
+    const python = (id: string) => tools['python_run']!.execute({ code: 'x' }, { toolCallId: id })
     await expect(shell('a')).rejects.toThrow('boom')
     await expect(python('p1')).rejects.toThrow('boom')
     await expect(shell('b')).rejects.toThrow('boom')

@@ -6,6 +6,7 @@ import type { FriendCard } from '@cellar/shared'
 
 import { AgentAvatar } from '@/features/agents/avatar'
 import { Button } from '@/components/ui/button'
+import { copyText } from '@/lib/clipboard'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 
 /** Own card with a link others open to add you. */
@@ -15,9 +16,9 @@ export function MyCardDialog({ card, open, onOpenChange }: { card: FriendCard | 
   const link = `${window.location.origin}/add/${card.userId}`
   const copy = async (): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(link)
+      await copyText(link)
       setCopied(true)
-      toast.success('链接复制好了，发给同事就行')
+      toast.success('链接复制好了，发给别人就行')
     } catch {
       toast.error('复制不了，手动选一下', { description: link })
     }

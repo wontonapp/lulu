@@ -71,11 +71,11 @@ describe('page manifests', () => {
     )
   })
 
-  it('parse rejects invalid JSON, oversize text and unknown keys', () => {
+  it('parse rejects invalid JSON and oversize text, and keeps unknown keys', () => {
     expect(parsePageManifest('not json')).toMatchObject({ ok: false })
     expect(parsePageManifest('x'.repeat(5_000))).toMatchObject({ ok: false, error: expect.stringContaining('超过') })
-    expect(parsePageManifest('{"extra":1}')).toMatchObject({ ok: false })
-    expect(parsePageManifest('{}')).toEqual({ ok: true, manifest: { title: '网页', capabilities: {} } })
+    expect(parsePageManifest('{"extra":1}')).toEqual({ ok: true, manifest: { capabilities: {} } })
+    expect(parsePageManifest('{}')).toEqual({ ok: true, manifest: { capabilities: {} } })
   })
 
   it('caps the origin list', () => {

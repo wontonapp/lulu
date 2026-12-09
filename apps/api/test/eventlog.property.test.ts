@@ -53,9 +53,10 @@ describe('event journal stays ordered and the heap tail bounded', () => {
         const raw = await readFile(path.join(dir, 'events', 't.jsonl'), 'utf8').catch(() => '')
         const lines = raw === '' ? [] : raw.trim().split('\n')
         const onDisk = lines.map(seqOf)
-        expect(onDisk).toEqual(seqs)
+        const persisted = seqs.filter((_, index) => !frames[index])
+        expect(onDisk).toEqual(persisted)
         const replayed = (await log.history('t', 0)).map((event) => event.seq)
-        expect(replayed).toEqual(seqs)
+        expect(replayed).toEqual(persisted)
       }),
       { numRuns: Math.max(5, Math.floor(RUNS / 10)) },
     )
@@ -71,7 +72,7 @@ describe('event journal stays ordered and the heap tail bounded', () => {
         }
         const nonFrames = count - Math.ceil(count / 3)
         expect(log.resident('t')).toBe(Math.min(nonFrames, MAX_TAIL))
-        expect((await log.history('t', 0, undefined, 2_000)).length).toBe(count)
+        expect((await log.history('t', 0, undefined, 2_000)).length).toBe(nonFrames)
       }),
       { numRuns: Math.max(3, Math.floor(RUNS / 20)) },
     )
@@ -85,7 +86,7 @@ describe('event journal stays ordered and the heap tail bounded', () => {
         const before = await log.seq('t')
         log.release('t')
         expect(log.resident('t')).toBe(0)
-        expect((await log.history('t', 0, undefined, 5_000)).length).toBe(first.length)
+        expect((await log.history('t', 0, undefined, 5_000)).length).toBe(first.filter((frame) => !frame).length)
         await appendBatch(log, second)
         expect(await log.seq('t')).toBe(before + second.length)
       }),

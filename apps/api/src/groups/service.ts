@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises'
 
-import { luluLabel, type FaceCodeView, type GroupInvite, type GroupLimitsPayload, type GroupMentionView, type GroupMessageView, type GroupSummary, type GroupView } from '@cellar/shared'
+import { luluLabel, type FaceCodeView, type GroupInvite, type GroupLimitsPayload, type GroupMentionView, type GroupMessageView, type MessageReactionView, type GroupSummary, type GroupView, type NotificationTarget } from '@cellar/shared'
 
 import type { SessionUser } from '../auth.js'
 import type { ApiConfig } from '../config.js'
@@ -22,6 +22,7 @@ import type { Friends } from '../friends/service.js'
 import type { Paths } from '../paths.js'
 import { parseLimits, writeDayRule, type QuotaService } from '../quota.js'
 import { assertNameAllowed } from '../names.js'
+import { reactionsByMessage } from '../reactions.js'
 
 export interface GroupDeps {
   db: Db
@@ -32,7 +33,7 @@ export interface GroupDeps {
   paths: Paths
   config: ApiConfig
   isViewing(taskId: string, userId: string): boolean
-  notify(input: { userId: string; kind: string; title: string; body: string; taskId?: string; groupId?: string; dedupeKey?: string }): void
+  notify(input: { userId: string; kind: string; title: string; body: string; target: NotificationTarget; taskId?: string; groupId?: string; dedupeKey?: string; actorId?: string }): void
 }
 
 interface GroupAccess {
@@ -56,7 +57,7 @@ export class Groups {
 
   #user(id: string): UserRow {
     const row = this.#deps.db.user(id)
-    if (!row || row.disabled === 1) throw new HttpError(404, 'not_found', '没有这个同事')
+    if (!row || row.disabled === 1) throw new HttpError(404, 'not_found', '没有这个人')
     return row
   }
 
@@ -135,24 +136,22 @@ export class Groups {
   #unread(group: GroupRow, me: string): number {
     const task = this.#deps.db.task(group.task_id)
     if (!task) return 0
-    const readAt = this.#deps.db.taskReadAt(me, task.id)
-    return this.#deps.db.messages(task.id).filter((row) => row.created_at > readAt && !this.#mine(row, me)).length
+    return this.#deps.db.unreadFor(task.id, this.#deps.db.taskReadSeq(me, task.id), me, 'group').count
   }
 
-  /** System rows are the room itself; my own messages are already read. */
-  #mine(row: MessageRow, me: string): boolean {
-    return (row.role === 'assistant' && row.sender_id === null) || (row.role === 'user' && row.sender_id === me)
-  }
-
-  #message(me: string, groupId: string, row: MessageRow): GroupMessageView {
+  #message(me: string, groupId: string, row: MessageRow, reactions: Map<string, MessageReactionView[]>, peersReadSeq: number): GroupMessageView {
     const db = this.#deps.db
     const sender = row.sender_id ? db.user(row.sender_id) : undefined
     const name = sender ? sender.display_name.trim() || sender.username : ''
     return {
       id: row.id,
       seq: row.seq,
+      clientId: row.role === 'user' && row.sender_id === me ? row.client_id : null,
+      read: row.role === 'user' && row.sender_id === me && row.seq <= peersReadSeq,
       role: row.role === 'user' ? 'user' as const : sender ? 'assistant' as const : 'system' as const,
       text: row.text,
+      notice: row.notice,
+      noticeArg: row.notice_arg,
       attachments: JSON.parse(row.attachments) as string[],
       createdAt: new Date(row.created_at).toISOString(),
       mine: row.sender_id === me,
@@ -160,6 +159,7 @@ export class Groups {
       sender: sender
         ? { userId: sender.id, name, agentName: row.role === 'assistant' ? this.#luluName(sender.id) : null, image: cardOf(db, sender).image }
         : null,
+      reactions: reactions.get(row.id) ?? [],
       mentions: this.#mentionViews(groupId, row.text),
     }
   }
@@ -182,14 +182,15 @@ export class Groups {
       }
       const task = db.task(group.task_id)
       if (!task) continue
-      const last = db.messages(task.id).filter((row) => row.text.trim() !== '').at(-1)
+      const last = db.lastRenderableMessage(task.id)
       groups.push({
         id: group.id,
         name: group.name,
         memberCount: db.groupMembers(group.id, true).length,
         images: this.#images(group.id),
-        lastMessage: last ? this.#codeText(group.id, last.text.trim()).slice(0, 80) : null,
+        lastMessage: last?.text.trim() ? this.#codeText(group.id, last.text.trim()).slice(0, 80) : null,
         unread: this.#unread(group, me),
+        trusted: member.trusted === 1,
         typing: this.#typingNames(task.id),
         updatedAt: new Date(last?.created_at ?? group.created_at).toISOString(),
       })
@@ -210,7 +211,7 @@ export class Groups {
     if (ids.length + 1 < GROUP_MIN_MEMBERS) throw new HttpError(400, 'invalid_input', '至少再拉一个好友')
     if (ids.length + 1 > GROUP_MAX_MEMBERS) throw new HttpError(400, 'invalid_input', `一个群最多 ${GROUP_MAX_MEMBERS} 人`)
     const members = ids.map((id) => {
-      this.#deps.friends.requireFriends(me.id, id)
+      this.#deps.friends.requireInvitable(me.id, id)
       return this.#user(id)
     })
     const { groupId, taskId } = this.#deps.tasks.createGroup(me, name, members)
@@ -220,10 +221,12 @@ export class Groups {
       this.#deps.notify({
         userId: member.id,
         kind: 'group_invite',
+        target: { type: 'group', groupId },
         title: `${ownerName} 拉你进群「${name}」`,
         body: '点开看看，点「加入」才进群。',
         taskId,
         groupId,
+        actorId: me.id,
         dedupeKey: `group-invite:${groupId}`,
       })
     }
@@ -264,6 +267,7 @@ export class Groups {
       code: window.code,
       expiresAt: window.expires_at,
       groupId: group?.id ?? null,
+      owner: group ? this.#name(group.owner_id) : null,
       full: group !== undefined && this.#deps.db.groupMembers(group.id, true).length >= GROUP_MAX_MEMBERS,
       members: this.#deps.db.faceWaiters(window.code).map((row) => ({
         userId: row.user_id,
@@ -285,12 +289,22 @@ export class Groups {
     return this.#faceView(window, me.id)
   }
 
+  /** `X的群`, `X的群 2`, … so one person's two default groups stay apart. */
+  #freeName(userId: string, base: string): string {
+    const taken = new Set(this.#deps.db.listGroups(userId).map(({ group }) => group.name))
+    for (let suffixNumber = 1; ; suffixNumber += 1) {
+      const suffix = suffixNumber === 1 ? '' : ` ${suffixNumber}`
+      const name = `${base.slice(0, GROUP_NAME_MAX - suffix.length)}${suffix}`
+      if (!taken.has(name)) return name
+    }
+  }
+
   faceEnter(me: SessionUser, raw: unknown): { groupId: string } {
     const window = this.#faceWindow(me.id, raw)
     const group = window.group_id ? this.#deps.db.groupById(window.group_id) : undefined
     if (!group) {
-      const name = `${me.displayName || me.username}的群`.replace(/[;:：\n]/g, '·').slice(0, GROUP_NAME_MAX)
-      const created = this.#deps.tasks.createGroup(me, name, [])
+      const base = `${me.displayName || me.username}的群`.replace(/[;:：\n]/g, '·').slice(0, GROUP_NAME_MAX)
+      const created = this.#deps.tasks.createGroup(me, this.#freeName(me.id, base), [])
       this.#deps.db.setFaceCodeGroup(window.code, created.groupId)
       return { groupId: created.groupId }
     }
@@ -303,6 +317,7 @@ export class Groups {
     this.#deps.notify({
       userId: group.owner_id,
       kind: 'group_join',
+      target: { type: 'group', groupId: group.id },
       title: `${me.displayName || me.username} 加入了「${group.name}」`,
       body: '可以在群里 @ 起来了。',
       taskId: group.task_id,
@@ -353,17 +368,17 @@ export class Groups {
     return out
   }
 
-  view(me: string, groupId: string, since?: number, peek = false): GroupView {
+  view(me: string, groupId: string): GroupView {
     const db = this.#deps.db
     const { group, member } = this.#member(me, groupId)
     const joined = member.joined === 1
     const task = db.task(group.task_id)
-    // Read first, then mark: the boundary must stay where reading started even
-    // when the view is fetched again.
-    const readAt = joined && task ? (since !== undefined && since > 0 ? since : db.taskReadAt(me, task.id)) : 0
-    const rows = joined && task ? db.messages(task.id) : []
-    const unread = rows.filter((row) => row.created_at > readAt && !this.#mine(row, me))
-    if (joined && task && !peek) db.markTaskRead(me, task.id)
+    const readSeq = joined && task ? db.taskReadSeq(me, task.id) : 0
+    const peersReadSeq = joined && task ? db.othersReadSeq(task.id, me) : 0
+    const unread = joined && task ? db.unreadFor(task.id, readSeq, me, 'group') : { count: 0, first: undefined }
+    const rows = joined && task ? db.messagesPage(task.id, 200) : []
+    const recent = rows.slice(-200)
+    const reactions = reactionsByMessage(db, recent.map((row) => row.id))
     const members = db.groupMembers(group.id).map((row) => {
       const person = db.user(row.user_id)
       const name = person ? person.display_name.trim() || person.username : row.user_id
@@ -391,16 +406,31 @@ export class Groups {
       owner: group.owner_id === me,
       joined,
       muted: group.muted === 1,
+      trusted: member.trusted === 1,
       members,
       myLimit: myRule ? { points: myRule.points, action: myRule.action } : null,
       avgPoints,
       tiers: this.#tiers(avgPoints),
       typing: joined && task ? this.#typingNames(task.id) : [],
-      messages: rows.slice(-200).map((row) => this.#message(me, group.id, row)),
-      readAt,
-      unread: unread.length,
-      firstUnreadId: unread[0]?.id ?? null,
+      messages: recent.map((row) => this.#message(me, group.id, row, reactions, peersReadSeq)),
+      readSeq,
+      unread: unread.count,
+      firstUnreadId: unread.first?.id ?? null,
+      firstUnreadSeq: unread.first?.seq ?? null,
+      peersReadSeq,
     }
+  }
+
+  async confirm(me: string, groupId: string, seq: number): Promise<{ readSeq: number }> {
+    const { group, member } = this.#member(me, groupId)
+    if (member.joined !== 1) throw new HttpError(403, 'forbidden', '还没进群')
+    const task = this.#deps.db.task(group.task_id)
+    if (!task) throw new HttpError(404, 'not_found', '群不见了')
+    const before = this.#deps.db.taskReadSeq(me, task.id)
+    this.#deps.db.markTaskRead(me, task.id, seq)
+    const readSeq = this.#deps.db.taskReadSeq(me, task.id)
+    if (readSeq > before) await this.#deps.tasks.emit(task.id, 'message.read', { taskId: task.id, readerId: me, seq: readSeq })
+    return { readSeq }
   }
 
   /** Older messages for the unread jump, newest page before `seq`. */
@@ -409,10 +439,9 @@ export class Groups {
     if (member.joined !== 1) return []
     const task = this.#deps.db.task(group.task_id)
     if (!task) return []
-    return this.#deps.db.messages(task.id)
-      .filter((row) => before === undefined || row.seq < before)
-      .slice(-limit)
-      .map((row) => this.#message(me, group.id, row))
+    const peersReadSeq = this.#deps.db.othersReadSeq(task.id, me)
+    const rows = this.#deps.db.messagesPage(task.id, limit, before)
+    return rows.map((row) => this.#message(me, group.id, row, reactionsByMessage(this.#deps.db, rows.map((one) => one.id)), peersReadSeq))
   }
 
   join(me: SessionUser, groupId: string): { joined: true } {
@@ -424,6 +453,7 @@ export class Groups {
     this.#deps.notify({
       userId: group.owner_id,
       kind: 'group_join',
+      target: { type: 'group', groupId },
       title: `${me.displayName || me.username} 加入了「${group.name}」`,
       body: '可以在群里 @ 起来了。',
       taskId: group.task_id,
@@ -446,6 +476,7 @@ export class Groups {
       this.#deps.notify({
         userId: group.owner_id,
         kind: 'group_leave',
+        target: { type: 'group', groupId: group.id },
         title: `${me.displayName || me.username} 退出了「${group.name}」`,
         body: '群里少了个人。',
         taskId: group.task_id,
@@ -472,6 +503,7 @@ export class Groups {
     this.#deps.notify({
       userId,
       kind: 'group_owner',
+      target: { type: 'group', groupId: group.id },
       title: `你是「${group.name}」的群主了`,
       body: `${name} 把群主交给了你。`,
       taskId: group.task_id,
@@ -487,6 +519,7 @@ export class Groups {
     this.#deps.notify({
       userId,
       kind: 'group_owner',
+      target: { type: 'group', groupId: group.id },
       title: `你是「${group.name}」的群主了`,
       body,
       taskId: group.task_id,
@@ -508,6 +541,7 @@ export class Groups {
       this.#deps.notify({
         userId: row.user_id,
         kind: 'group_rename',
+        target: { type: 'group', groupId: group.id },
         title: `群名改成了「${name}」`,
         body: `${me.displayName || me.username} 改了群名。`,
         taskId: group.task_id,
@@ -520,17 +554,19 @@ export class Groups {
   addMember(me: SessionUser, groupId: string, userId: string): { added: true } {
     const { group } = this.#owner(me.id, groupId)
     if (this.#deps.db.groupMember(group.id, userId)) throw new HttpError(409, 'conflict', '已经在群里了')
-    this.#deps.friends.requireFriends(me.id, userId)
+    this.#deps.friends.requireInvitable(me.id, userId)
     const peer = this.#user(userId)
     if (this.#deps.db.groupMembers(group.id).length >= GROUP_MAX_MEMBERS) throw new HttpError(400, 'invalid_input', `一个群最多 ${GROUP_MAX_MEMBERS} 人`)
     this.#deps.db.addGroupMember(group.id, peer.id, 'member', false)
     this.#deps.notify({
       userId: peer.id,
       kind: 'group_invite',
+      target: { type: 'group', groupId: group.id },
       title: `${me.displayName || me.username} 拉你进群「${group.name}」`,
       body: '点开看看，点「加入」才进群。',
       taskId: group.task_id,
       groupId,
+      actorId: me.id,
       dedupeKey: `group-invite:${group.id}`,
     })
     return { added: true }
@@ -545,12 +581,19 @@ export class Groups {
     this.#deps.notify({
       userId,
       kind: 'group_removed',
+      target: { type: 'messages' },
       title: `你不在「${group.name}」里了`,
       body: `${me.displayName || me.username} 把你移出了群。`,
       taskId: group.task_id,
       groupId,
     })
     return { removed: true }
+  }
+
+  setTrusted(me: string, groupId: string, trusted: boolean): { trusted: boolean } {
+    const { group } = this.#joined(me, groupId)
+    this.#deps.db.setGroupMemberTrusted(group.id, me, trusted)
+    return { trusted }
   }
 
   setMuted(me: SessionUser, groupId: string, muted: boolean): { muted: boolean; stopped: boolean } {
@@ -560,6 +603,7 @@ export class Groups {
     this.#deps.notify({
       userId: group.owner_id,
       kind: 'group_mute',
+      target: { type: 'group', groupId: group.id },
       title: `「${group.name}」${muted ? '静音了' : '取消了静音'}`,
       body: `${me.displayName || me.username} ${muted ? '把群里所有 AI 关了' : '重新叫得起噜噜了'}。`,
       taskId: group.task_id,
@@ -569,17 +613,17 @@ export class Groups {
     return { muted, stopped }
   }
 
-  async send(me: SessionUser, groupId: string, text: string, attachments?: string[], clientId?: string, typing?: boolean): Promise<{ mentions: number; muted: boolean; duplicate?: boolean }> {
+  async send(me: SessionUser, groupId: string, text: string, attachments?: string[], clientId?: string, typing?: boolean): Promise<{ mentions: number; muted: boolean; messageId: string; duplicate?: boolean }> {
     const { group } = this.#joined(me.id, groupId)
     const raw = text.trim()
-    if (raw === '') throw new HttpError(400, 'invalid_input', '说点什么')
+    if (raw === '' && (attachments?.length ?? 0) === 0) throw new HttpError(400, 'invalid_input', '说点什么')
     if (raw.length > GROUP_MAX_CHARS) throw new HttpError(400, 'invalid_input', `一条最多 ${GROUP_MAX_CHARS} 字`)
     this.#rate(me.id, group.id)
     const mentions = this.mentions(group.id, raw)
     const result = await this.#deps.tasks.groupSay(group, me, raw, mentions.map((row) => row.userId), attachments, clientId, typing)
-    if (result.duplicate) return { mentions: result.mentions.length, muted: false, duplicate: true }
+    if (result.duplicate) return { mentions: result.mentions.length, muted: false, messageId: result.messageId, duplicate: true }
     this.#deps.analytics.track(me, 'message.sent', { kind: 'group', chars: raw.length })
-    return { mentions: result.mentions.length, muted: result.muted }
+    return { mentions: result.mentions.length, muted: result.muted, messageId: result.messageId }
   }
 
   /**

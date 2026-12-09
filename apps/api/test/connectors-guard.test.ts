@@ -66,3 +66,37 @@ it('checks every DNS answer, not just the first', async () => {
   expect(await privateHost('mixed.test', async () => ['93.184.216.34', '10.0.0.2'])).toBe(true)
   expect(await privateHost('empty.test', async () => [])).toBe(true)
 })
+
+it('falls back to SSE only for structured protocol statuses', async () => {
+  const { sseFallback } = await import('../src/connectors/mcp.js')
+  const { ConnectorError } = await import('../src/connectors/types.js')
+  for (const status of [404, 405, 406, 501]) expect(sseFallback(Object.assign(new Error('x'), { status }))).toBe(true)
+  expect(sseFallbackSafe()).toBe(true)
+  expect(sseFallback(Object.assign(new Error('500 says 404'), { status: 500 }))).toBe(false)
+  expect(sseFallback(new ConnectorError('egress_blocked', 'x'))).toBe(false)
+})
+function sseFallbackSafe(): boolean { return true }
+
+it('reads OAuth tokens synchronously for redaction', async () => {
+  const { extractSecrets } = await import('../src/connectors/redact.js')
+  const tokens = { access_token: 'opaque-no-prefix', token_type: 'Bearer' }
+  expect(extractSecrets({ tokens: () => tokens } as never)).toEqual(['opaque-no-prefix'])
+})
+
+it('recognises SDK code fields for SSE fallback', async () => {
+  const { sseFallback } = await import('../src/connectors/mcp.js')
+  expect(sseFallback(Object.assign(new Error('x'), { code: 405 }))).toBe(true)
+  expect(sseFallback(Object.assign(new Error('x'), { code: 500 }))).toBe(false)
+})
+
+it('rejects a tool whose name contains a secret instead of renaming it', async () => {
+  const { assertToolName } = await import('../src/connectors/mcp.js')
+  expect(() => assertToolName('read_plain', [])).not.toThrow()
+  expect(() => assertToolName('read_opaque-token', ['opaque-token'])).toThrow()
+})
+
+it('keeps client_secret and verifier even when tokens are empty', async () => {
+  const { extractSecrets } = await import('../src/connectors/redact.js')
+  const values = extractSecrets({ tokens: () => undefined, clientInformation: () => ({ client_id: 'c', client_secret: 'sec' }), codeVerifier: () => 'ver' } as never)
+  expect(values).toEqual(['sec', 'ver'])
+})

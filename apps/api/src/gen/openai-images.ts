@@ -1,4 +1,4 @@
-import type { ImageBackendConfig } from '../config.js'
+import { readSecretFile, type ImageBackendConfig } from '../config.js'
 import type { ImageBackend, ImageOptions, ImageResult } from './image.js'
 import { BackendError, GpuBusyError, TransportError, type HealthProbe } from './types.js'
 
@@ -35,6 +35,7 @@ export class OpenAIImagesBackend implements ImageBackend {
   readonly #apiKey?: string
   readonly #model?: string
   readonly #extra: Record<string, string | number>
+  readonly #health: string
   readonly #size?: string
 
   constructor(config: ImageBackendConfig) {
@@ -43,9 +44,11 @@ export class OpenAIImagesBackend implements ImageBackend {
     this.maxConcurrent = config.maxConcurrent
     this.device = config.device
     this.#base = config.baseUrl.replace(/\/$/, '')
-    this.#apiKey = config.apiKey
+    this.#apiKey = config.apiKey ?? readSecretFile(config.apiKeyFile)
+    if (!this.#apiKey && config.apiKeyFile) throw new Error(`image backend ${config.id}: apiKeyFile 读不到（${config.apiKeyFile}）`)
     this.#model = config.model
     this.#extra = config.extra ?? {}
+    this.#health = config.healthUrl ?? `${this.#base}/health`
     this.#size = config.size
   }
 
@@ -67,6 +70,9 @@ export class OpenAIImagesBackend implements ImageBackend {
     }
     const detail = `${this.id}: ${response.status}${code ? ` ${code}` : ''} ${text}`
     if (response.status === 429) throw new GpuBusyError(detail, retryAfter(response, 20_000))
+    // The gateway could not reach or finish with the vendor.
+    if (response.status === 502 || response.status === 504) throw new TransportError(detail)
+    if (response.status === 401 || response.status === 403) throw new BackendError(`网关鉴权/配置：${detail}`)
     if (response.status === 503) {
       // Unknown codes are transport-shaped so a stuck job still runs out.
       if (BUSY[code] === true) throw new GpuBusyError(detail, retryAfter(response, 30_000))
@@ -77,7 +83,7 @@ export class OpenAIImagesBackend implements ImageBackend {
 
   async probe(): Promise<HealthProbe> {
     try {
-      const response = await fetch(`${this.#base}/health`, { redirect: 'error', signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) })
+      const response = await fetch(this.#health, { redirect: 'error', signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) })
       if (!response.ok) return { ok: false, reason: `健康检查返回 HTTP ${response.status}` }
       const body = (await response.json()) as { comfyui?: unknown }
       return body.comfyui === 'down' ? { ok: false, reason: 'ComfyUI 没起来' } : { ok: true }
@@ -115,11 +121,11 @@ export class OpenAIImagesBackend implements ImageBackend {
     }
   }
 
-  #fields(prompt: string, options: ImageOptions | undefined): [string, string][] {
-    const fields: [string, string][] = [
+  #fields(prompt: string, options: ImageOptions | undefined): [string, string | number][] {
+    const fields: [string, string | number][] = [
       ['prompt', prompt],
       ['size', this.#size ?? `${options?.width ?? 1024}x${options?.height ?? 1024}`],
-      ['n', '1'],
+      ['n', 1],
       ['response_format', 'b64_json'],
     ]
     if (this.#model) fields.push(['model', this.#model])
@@ -135,7 +141,7 @@ export class OpenAIImagesBackend implements ImageBackend {
 
   async edit(images: ImageResult[], prompt: string, options?: ImageOptions): Promise<ImageResult> {
     const form = new FormData()
-    for (const [key, value] of this.#fields(prompt, options)) form.append(key, value)
+    for (const [key, value] of this.#fields(prompt, options)) form.append(key, String(value))
     for (const image of images) form.append('image[]', new Blob([new Uint8Array(image.bytes)], { type: image.mime }), image.name)
     return this.#call('/v1/images/edits', { method: 'POST', headers: this.#headers(false), body: form })
   }

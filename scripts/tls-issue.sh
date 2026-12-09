@@ -10,6 +10,14 @@ cd "$(dirname "$0")/.."
 ROOT=$PWD
 . "$ROOT/scripts/local-env.sh"
 need_env ATELIER_APP_HOST ATELIER_APP_SHORT_HOST ATELIER_PREVIEW_HOST
+if [ -n "${ATELIER_PUBLIC_CERT:-}" ] || [ -n "${ATELIER_PUBLIC_CERT_KEY:-}" ]; then
+  if [ -z "${ATELIER_PUBLIC_CERT:-}" ] || [ -z "${ATELIER_PUBLIC_CERT_KEY:-}" ]; then
+    echo "公网静态证书要同时配 ATELIER_PUBLIC_CERT 和 ATELIER_PUBLIC_CERT_KEY" >&2
+    exit 1
+  fi
+  echo "用静态公网证书 $ATELIER_PUBLIC_CERT；不跑 DNS-01 续期"
+  exit 0
+fi
 
 ENV_FILE=${TENCENTCLOUD_DNS_ENV:-$ATELIER_DNS_ENV}
 IMAGE=goacme/lego@sha256:35bc1a435059c2404229a97485668e74c1152dd0233fbe896bfc18c3961e6392

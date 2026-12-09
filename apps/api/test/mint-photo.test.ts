@@ -60,7 +60,7 @@ async function openCharacter(w: World, request: Record<string, unknown>): Promis
 
 async function draftOf(w: World, orderId: string) {
   const detail = (await call(w.built, 'GET', `/api/mint/orders/${orderId}`, w.alice)).json().order as {
-    drafts?: { id: string; similarTo?: string[] }[]
+    drafts?: { id: string; similarTo?: string[]; check?: { ok: boolean } | null }[]
   }
   return detail.drafts?.[0]
 }
@@ -92,16 +92,16 @@ describe('photo reference', () => {
     expect(w.images[0]!.edits.find((edit) => edit.prompt.includes('turnaround sheet'))!.references).toBe(1)
   })
 
-  it('strips words that grow extra parts from the photo slots', async () => {
+  it('keeps body words in photo slots now that user designs may have a body', async () => {
     const w = await world({ agent: fakeAgent({ photo: { colors: ['white fur', 'black paws'], features: ['one ear folded'] } }) })
     const photo = await photoOf(w)
     const { response, order } = await openCharacter(w, { description: '照这张照片做', photo })
     expect(response.statusCode, response.body).toBe(201)
     const appearance = (order.request as { appearance: { colors: string[] } }).appearance
-    expect(appearance.colors).toEqual(['white fur', 'black', 'one ear folded'])
+    expect(appearance.colors).toEqual(['white fur', 'black paws', 'one ear folded'])
     const prompt = characterPrompt({ animal: 'cat', colors: appearance.colors, accessories: [] }, false, true)
-    expect(prompt).toContain("the photo's body, legs, paws, tail, face, eyes and fur texture stay out")
-    expect(prompt.slice(prompt.indexOf('one round fur ball:'))).not.toMatch(/\b(no|not|never|without|body|legs?|mouth|nose|paws?)\b/i)
+    expect(prompt).toContain("the photo's face, eyes and fur texture stay out")
+    expect(prompt.slice(prompt.indexOf('The new character is'))).not.toMatch(/\b(no|not|never|without)\b/i)
   })
 
   it('refuses a photo that is not a cat or a dog without charging or opening an order', async () => {
@@ -138,31 +138,24 @@ describe('photo reference', () => {
 })
 
 describe('cat and dog designs may repeat', () => {
-  it('skips the text duplicate gate for a cat', async () => {
+  it('allows a cat with an identical earlier item', async () => {
     const w = await world({ agent: fakeAgent({ animal: 'cat' }) })
-    w.agent.similarText = true
-    const { response } = await openCharacter(w, { description: '一只橘猫' })
+    await mintItem(w.built, w.alice, 'character', { name: '灰猫' })
+    const { response } = await openCharacter(w, { description: '同款灰猫' })
     expect(response.statusCode, response.body).toBe(201)
   })
 
-  it('skips the portrait duplicate gate for a dog', async () => {
+  it('allows a dog with an identical earlier item', async () => {
     const w = await world({ agent: fakeAgent({ animal: 'dog' }) })
-    w.agent.similarPortrait = true
-    const { response, order } = await openCharacter(w, { description: '一只柴犬' })
+    await mintItem(w.built, w.alice, 'character', { name: '灰狗' })
+    const { response } = await openCharacter(w, { description: '同款灰狗' })
     expect(response.statusCode, response.body).toBe(201)
-    await call(w.built, 'POST', `/api/mint/orders/${order.id}/drafts`, w.alice)
-    await until(async () => {
-      await w.built.genScheduler.tick()
-      return (await draftOf(w, order.id)) !== undefined
-    })
-    expect((await draftOf(w, order.id))!.similarTo).toHaveLength(0)
   })
 
-  it('still runs the duplicate gates for a rabbit', async () => {
+  it('still blocks an identical rabbit', async () => {
     const w = await world({ agent: fakeAgent({ animal: 'rabbit' }) })
     await mintItem(w.built, w.alice, 'character', { name: '灰兔子' })
-    w.agent.similarText = true
-    const { response } = await openCharacter(w, { description: '一只白兔子' })
+    const { response } = await openCharacter(w, { description: '同款灰兔' })
     expect(response.statusCode, response.body).toBe(409)
     expect(errorCode(response)).toBe('similar_exists')
   })
@@ -180,9 +173,10 @@ async function draftFor(w: World, orderId: string): Promise<{ id: string }> {
   expect((await call(w.built, 'POST', `/api/mint/orders/${orderId}/drafts`, w.alice)).statusCode).toBe(202)
   await until(async () => {
     await w.built.genScheduler.tick()
-    return (await draftOf(w, orderId)) !== undefined
+    return (await draftOf(w, orderId))?.check != null
   })
-  return (await draftOf(w, orderId))!
+  expect(await w.built.genScheduler.drain(15_000)).toBe(true)
+  return (await draftOf(w, orderId)) as { id: string }
 }
 
 describe('photo upload', () => {

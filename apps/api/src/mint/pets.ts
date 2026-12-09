@@ -3,15 +3,24 @@ import { randomUUID } from 'node:crypto'
 import type { Db } from '../db.js'
 import { HttpError } from '../tasks.js'
 import type { MintContext } from './context.js'
-import { itemById, parseManifest } from './items.js'
-import { mediaUrl, PORTRAIT, viewClips } from './media.js'
+import { hasItemFile, itemById, parseManifest, PORTRAIT_ALPHA_SMALL } from './items.js'
+import { alphaNames, alphaPortrait, mediaUrl, PORTRAIT, viewClips } from './media.js'
 import type { ClipReuseRow, ItemRow, MintFile, PetRow, PotionRow } from './types.js'
 
-/** The item's own portrait when it has one, else the conventional name. */
-function portraitUrls(item: ItemRow): { url: string; small?: string } {
+
+/** The item's own portrait, preferring the transparent rendition when declared. */
+function portraitUrls(item: ItemRow, db?: Db): { url: string | null; small?: string; fallback?: string; portraitAlpha?: { png: string; webp: string }; transparentPortrait?: boolean } {
   const portrait = (JSON.parse(item.clips) as { portrait?: { url?: string; fileId?: string; smallUrl?: string } }[])[0]?.portrait
   const url = (portrait?.fileId ? portrait.url : undefined) ?? mediaUrl('items', item.id, PORTRAIT)
-  return { url, ...(portrait?.smallUrl ? { small: portrait.smallUrl } : {}) }
+  const alpha = item.kind === 'character' ? alphaPortrait(parseManifest(item) as unknown as Record<string, unknown>) : undefined
+  if (!alpha) return { url, ...(portrait?.smallUrl ? { small: portrait.smallUrl } : {}) }
+  return {
+    url: mediaUrl('items', item.id, alpha.webp),
+    ...(db && hasItemFile(db, item.id, PORTRAIT_ALPHA_SMALL) ? { small: mediaUrl('items', item.id, PORTRAIT_ALPHA_SMALL) } : {}),
+    fallback: url,
+    portraitAlpha: { png: mediaUrl('items', item.id, alpha.png), webp: mediaUrl('items', item.id, alpha.webp) },
+    transparentPortrait: true,
+  }
 }
 
 export function petsOf(db: Db, userId: string): PetRow[] {
@@ -71,9 +80,11 @@ export function viewPotion(db: Db, potion: PotionRow): Record<string, unknown> {
           transform: {
             id: transform.id,
             name: parseManifest(transform).name,
-            portrait: portraitUrls(transform).url,
-            ...(portraitUrls(transform).small ? { portraitSmall: portraitUrls(transform).small! } : {}),
-            clips: viewClips('items', transform.id, JSON.parse(transform.clips)),
+            ...(() => {
+              const own = portraitUrls(transform, db)
+              return { portrait: own.url, ...(own.small ? { portraitSmall: own.small } : {}), ...(own.fallback ? { portraitFallback: own.fallback } : {}), ...(own.portraitAlpha ? { portraitAlpha: own.portraitAlpha } : {}), ...(own.transparentPortrait ? { transparentPortrait: true } : {}) }
+            })(),
+            clips: viewClips('items', transform.id, JSON.parse(transform.clips), alphaNames(parseManifest(transform) as unknown as Record<string, unknown>)),
           },
         }
       : {}),
@@ -82,15 +93,29 @@ export function viewPotion(db: Db, potion: PotionRow): Record<string, unknown> {
 
 export function viewPet(db: Db, pet: PetRow): Record<string, unknown> {
   const character = itemById(db, pet.character_id)
-  const rows = db.raw.prepare('SELECT * FROM pet_transforms WHERE pet_id = ? ORDER BY created_at').all(pet.id) as unknown as {
+  const rows = db.raw.prepare('SELECT t.*, r.character_id AS reuse_character FROM pet_transforms t LEFT JOIN clip_reuse r ON r.id = t.reuse_id WHERE t.pet_id = ? ORDER BY t.created_at').all(pet.id) as unknown as {
     id: string
     transform_id: string
     clips: string
+    reuse_character: string | null
   }[]
   const unlocked = rows.flatMap((row) => {
     const transform = itemById(db, row.transform_id)
     if (!transform) return []
-    return [{ id: row.id, transformId: row.transform_id, name: parseManifest(transform).name, clips: viewClips('pets', pet.id, JSON.parse(row.clips)) }]
+    const own = portraitUrls(transform, db)
+    // A shared official clip has no pet-scoped cover; its item picture stands in.
+    return [{
+      id: row.id,
+      transformId: row.transform_id,
+      name: parseManifest(transform).name,
+      portrait: own.url,
+      ...(own.small ? { portraitSmall: own.small } : {}),
+      ...(own.fallback ? { portraitFallback: own.fallback } : {}),
+      ...(own.portraitAlpha ? { portraitAlpha: own.portraitAlpha } : {}),
+      ...(own.transparentPortrait ? { transparentPortrait: true } : {}),
+      clips: viewClips('pets', pet.id, JSON.parse(row.clips))
+        .map(({ posterFallback, ...clip }) => posterFallback || (row.reuse_character !== null && row.reuse_character !== pet.character_id) ? { ...clip, poster: own.url ?? '' } : clip),
+    }]
   })
   return {
     id: pet.id,
@@ -109,10 +134,10 @@ export function viewPet(db: Db, pet: PetRow): Record<string, unknown> {
         }
       : null,
     ...(() => {
-      const own: { url: string | null; small?: string } = character ? portraitUrls(character) : { url: null }
-      return { portrait: own.url, ...(own.small ? { portraitSmall: own.small } : {}) }
+      const own = character ? portraitUrls(character, db) : { url: null }
+      return { portrait: own.url, ...(own.small ? { portraitSmall: own.small } : {}), ...(own.fallback ? { portraitFallback: own.fallback } : {}), ...(own.portraitAlpha ? { portraitAlpha: own.portraitAlpha } : {}), ...(own.transparentPortrait ? { transparentPortrait: true } : {}) }
     })(),
-    clips: character ? viewClips('items', character.id, JSON.parse(character.clips)) : [],
+    clips: character ? viewClips('items', character.id, JSON.parse(character.clips), alphaNames(parseManifest(character) as unknown as Record<string, unknown>)) : [],
     unlocked,
   }
 }
@@ -171,7 +196,7 @@ export function attachReuse(ctx: MintContext, pet: PetRow, potion: PotionRow, tr
       )
     if (ready) {
       ctx.ledger.append(ctx.now(), { definitionId: transform.id, petId: pet.id, potionId: potion.id, type: 'drink', to: pet.owner_id })
-      ctx.db.addNotification({ id: randomUUID(), userId: pet.owner_id, kind: 'potion_done', title: '变身喝好了', body: '这只噜噜多了一段新片子，点开就能看。' })
+      ctx.db.addNotification({ id: randomUUID(), userId: pet.owner_id, kind: 'potion_done', target: { type: 'pet', petId: pet.id }, title: '变身喝好了', body: '这只噜噜多了一段新片子，点开就能看。' })
     }
   })
 }
@@ -206,7 +231,7 @@ export function settleReuse(ctx: MintContext, reuseId: string, clips: MintFile[]
       if (drunk.changes === 0) continue
       const pet = petById(ctx.db, waiter.pet_id)
       ctx.ledger.append(at, { definitionId: row.transform_id, petId: waiter.pet_id, potionId: waiter.potion_id, type: 'drink', to: pet.owner_id })
-      ctx.db.addNotification({ id: randomUUID(), userId: pet.owner_id, kind: 'potion_done', title: '变身喝好了', body: '这只噜噜多了一段新片子，点开就能看。' })
+      ctx.db.addNotification({ id: randomUUID(), userId: pet.owner_id, kind: 'potion_done', target: { type: 'pet', petId: pet.id }, title: '变身喝好了', body: '这只噜噜多了一段新片子，点开就能看。' })
     }
   })
 }
@@ -224,7 +249,7 @@ export function dropReuse(db: Db, reuseId: string): number {
     const back = db.raw.prepare("UPDATE potions SET status = 'unused', used_on_pet = NULL, used_at = NULL WHERE id = ? AND status IN ('generating', 'used')").run(waiter.potion_id)
     if (back.changes === 0) continue
     const pet = db.raw.prepare('SELECT * FROM pets WHERE id = ?').get(waiter.pet_id) as unknown as PetRow | undefined
-    if (pet) db.addNotification({ id: randomUUID(), userId: pet.owner_id, kind: 'potion_failed', title: '变身没喝成', body: '药水还在背包里，可以稍后再试。' })
+    if (pet) db.addNotification({ id: randomUUID(), userId: pet.owner_id, kind: 'potion_failed', target: { type: 'potions' }, title: '变身没喝成', body: '药水还在背包里，可以稍后再试。' })
   }
   db.raw.prepare('DELETE FROM pet_transforms WHERE reuse_id = ?').run(reuseId)
   db.raw.prepare("UPDATE clip_reuse SET status = 'revoked' WHERE id = ?").run(reuseId)

@@ -1,4 +1,5 @@
 import type { IndexItem, InstallField, InstallSpec } from '../types.js'
+import { args, field, headerFields, template } from './fields.js'
 import { hostOfUrl, item, type PullResult, type SourceAdapter, type SyncState } from './types.js'
 
 const BASE = 'https://registry.modelcontextprotocol.io/v0.1/servers'
@@ -59,48 +60,6 @@ function fields(list: Input[] | undefined, variables: Record<string, Input> | un
 interface Reply {
   servers?: { server?: Server; _meta?: { 'io.modelcontextprotocol.registry/official'?: { status?: string } } }[]
   metadata?: { nextCursor?: string }
-}
-
-function field(input: Input): InstallField | null {
-  const key = input.name?.trim()
-  if (!key) return null
-  return {
-    key,
-    label: key,
-    description: input.description,
-    secret: input.isSecret === true,
-    required: input.isRequired === true,
-    ...(input.default !== undefined ? { def: input.default } : {}),
-    ...(input.choices?.length ? { choices: input.choices } : {}),
-  }
-}
-
-
-/** server.json templates use `{name}`; the installer uses `${name}`. */
-function template(value: string): string {
-  return value.replace(/\{(\w+)\}/g, (_, name: string) => `\${${name}}`)
-}
-
-function args(list: Arg[] | undefined): string[] {
-  const out: string[] = []
-  for (const entry of list ?? []) {
-    const value = entry.value !== undefined ? template(entry.value) : ''
-    if (entry.type === 'named' && entry.name) out.push(`${entry.name}=${value}`)
-    else if (value) out.push(value)
-  }
-  return out
-}
-
-/** A header value like `Bearer {token}` asks for `token`, not the header name. */
-function headerFields(list: Input[] | undefined): InstallField[] {
-  return (list ?? []).flatMap((header) => {
-    const names = [...(header.value ?? '').matchAll(/\{(\w+)\}/g)].map((match) => match[1] as string)
-    if (names.length) {
-      return names.map((name) => field({ name, description: header.description, isSecret: header.isSecret, isRequired: header.isRequired }))
-    }
-    const entry = field(header)
-    return entry ? [entry] : []
-  }).filter((entry): entry is InstallField => entry !== null)
 }
 
 export function resolveOfficial(payload: Server): InstallSpec {

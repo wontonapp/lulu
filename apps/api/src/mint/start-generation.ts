@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import { HttpError } from '../tasks.js'
 import { FREE_ATTEMPTS, MINT_EXTRA_CREDITS } from './constants.js'
 import type { MintContext } from './context.js'
-import type { MintPipeline } from './pipeline.js'
 import { itemById, parseManifest } from './items.js'
 import { contentHash, expireStale, offlineMessage, ownedOrder, viewOrder } from './orders.js'
 import { attachReuse, checkPotionUse, failReuse, findReuse, openReuse, petById, potionById, settleReuse, viewPet, viewPotion } from './pets.js'
@@ -12,7 +11,6 @@ import type { MintFile } from './types.js'
 
 export interface StartDraftView {
   order: Record<string, unknown>
-  /** Only doubles without a scheduler finish a draft inside the request. */
   draftId?: string
 }
 
@@ -36,14 +34,14 @@ export async function startDraft(ctx: MintContext, userId: string, id: string): 
   const at = ctx.now()
   let attempt = 0
   let counted = 0
+  let split = { bound: 0, tradable: 0 }
   // Attempts count even when the generator throws; paid extras do not come back.
   ctx.tx(() => {
     const changed = ctx.db.raw.prepare("UPDATE mint_orders SET attempts = attempts + 1, status = 'drafting' WHERE id = ? AND status = 'review'").run(id)
     if (changed.changes === 0) throw new HttpError(409, 'conflict', '这一版还在生成，等它出片或失败')
     const live = ctx.db.raw.prepare("SELECT 1 FROM mint_attempts WHERE order_id = ? AND state IN ('running', 'assembling')").get(id)
     if (live) throw new HttpError(409, 'conflict', '这一版还在生成，等它出片或失败')
-    // An upstream-refunded version lowers attempts; the ordinal still has to
-    // move past every earlier attempt to stay unique.
+    // An upstream-refunded version lowers attempts; the ordinal still has to move past every earlier attempt to stay unique.
     counted = (ctx.db.raw.prepare('SELECT attempts FROM mint_orders WHERE id = ?').get(id) as { attempts: number }).attempts
     const last = (ctx.db.raw.prepare('SELECT COALESCE(MAX(ordinal), 0) AS n FROM mint_attempts WHERE order_id = ?').get(id) as { n: number }).n
     attempt = Math.max(last + 1, counted)
@@ -52,28 +50,43 @@ export async function startDraft(ctx: MintContext, userId: string, id: string): 
       if (ctx.credits.totalBalance(userId) < MINT_EXTRA_CREDITS) {
         throw new HttpError(409, 'insufficient_credits', `第 ${counted} 次生成要另扣 ${MINT_EXTRA_CREDITS} 点`)
       }
-      ctx.credits.burnExtra(randomUUID(), userId, MINT_EXTRA_CREDITS, id, at)
+      split = ctx.credits.burnExtra(randomUUID(), userId, MINT_EXTRA_CREDITS, id, at)
+      ctx.db.raw.prepare('UPDATE mint_orders SET extra_bound = ?, extra_tradable = ? WHERE id = ?').run(split.bound, split.tradable, id)
     }
   })
 
   let started: StartResult
   try {
-    started = await ctx.pipeline.startDraft({ orderId: id, userId, kind: order.kind, request: JSON.parse(order.request) as Record<string, unknown>, attempt })
-    // Only the attempts that actually moved an extra point may refund it.
+    started = await ctx.pipeline.startDraft({ orderId: id, userId, kind: order.kind, request: JSON.parse(order.request) as Record<string, unknown>, attempt, charged: split })
     if (counted > FREE_ATTEMPTS) ctx.db.raw.prepare('UPDATE mint_attempts SET charged = 1 WHERE order_id = ? AND ordinal = ?').run(id, attempt)
+    ctx.db.raw.prepare('UPDATE mint_orders SET extra_bound = 0, extra_tradable = 0 WHERE id = ?').run(id)
   } catch (error) {
     ctx.db.raw.prepare("UPDATE mint_orders SET status = 'review' WHERE id = ? AND status = 'drafting'").run(id)
-    if (error instanceof HttpError) throw error
+    if (error instanceof HttpError) {
+      if (split.bound + split.tradable > 0) {
+        ctx.tx(() => {
+          ctx.credits.refundExtra(randomUUID(), userId, split.bound, split.tradable, id, at)
+          ctx.db.raw.prepare('UPDATE mint_orders SET extra_bound = 0, extra_tradable = 0 WHERE id = ?').run(id)
+        })
+      }
+      throw error
+    }
     throw new HttpError(502, 'generator_failed', error instanceof Error ? error.message : '生成失败')
   }
   if (!started.files) return { order: viewOrder(ctx.db, ownedOrder(ctx.db, userId, id)) }
 
-  // Doubles have no scheduler, so moderation and the draft row happen here.
   const files = started.files
   const checked = started.check ?? (await ctx.pipeline.checkOutput(files, { userId }))
   if (checked.upstream !== undefined) {
     ctx.db.raw.prepare('UPDATE mint_orders SET attempts = MAX(attempts - 1, 0) WHERE id = ?').run(id)
-    if (counted > FREE_ATTEMPTS) ctx.credits.grantTo(userId, MINT_EXTRA_CREDITS, 'tradable', 'refund', id, at)
+    if (counted > FREE_ATTEMPTS) {
+      ctx.tx(() => {
+        const bound = split.bound
+        const tradable = split.tradable || (bound === 0 ? MINT_EXTRA_CREDITS : 0)
+        ctx.credits.refundExtra(randomUUID(), userId, bound, tradable, id, at)
+        ctx.db.raw.prepare('UPDATE mint_attempts SET charged = 0, charged_bound = 0, charged_tradable = 0 WHERE order_id = ? AND ordinal = ?').run(id, attempt)
+      })
+    }
   }
   const similar = await ctx.pipeline.findSimilar({ kind: order.kind, contentHash: contentHash(files), embedding: null })
   const draftId = randomUUID()
@@ -100,8 +113,7 @@ export async function startDrink(ctx: MintContext, userId: string, potionId: str
   const { potion, pet, transform } = checkPotionUse(ctx.db, userId, potionId, petId)
   const view = (): DrinkView => ({ potion: viewPotion(ctx.db, potionById(ctx.db, potionId)), pet: viewPet(ctx.db, petById(ctx.db, petId)) })
   const character = itemById(ctx.db, pet.character_id)
-  // Official potions are rendered for every official/starter head, so the two
-  // platform sides share one pre-made clip. A user character still gets its own.
+  // Official potions are rendered for every official/starter head, so the two platform sides share one pre-made clip. A user character still gets its own.
   const reuse = findReuse(ctx.db, pet.character_id, transform.id, transform.creator_id === 'platform' && character?.creator_id === 'platform')
   if (reuse) {
     attachReuse(ctx, pet, potion, transform, reuse)
@@ -124,7 +136,6 @@ export async function startDrink(ctx: MintContext, userId: string, potionId: str
   }
   if (!started.files) return view()
 
-  // Doubles: one automatic retry on a failed check, then the potion stays.
   let files: MintFile[] = started.files
   let check: CheckResult = started.check ?? (await ctx.pipeline.checkOutput(files, { userId }))
   if (!check.ok && check.upstream === undefined) {

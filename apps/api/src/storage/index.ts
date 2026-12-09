@@ -1,16 +1,22 @@
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { chmod, lstat, mkdir, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import type { Readable } from 'node:stream'
-import { promisify } from 'node:util'
 import path from 'node:path'
 import { openBeneath, openRoot, relativeInside } from '@atelier/storage'
 
 import { convertOfficeFile, withOffice } from '../office-client.js'
+import { renderDocumentPage } from '../office-pages.js'
+import { contentDisposition, prepareContent } from '../content-headers.js'
+import { storageFailure } from './failure.js'
+import { addDailyUpload, assertDailyUpload, utcDay } from '../upload/daily.js'
+import { TRANSFORMS, UploadError, type Transform } from '../upload/finish.js'
 import { DueTimer } from '../due-timer.js'
 
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
+
+import type { Db, UploadHashRow } from '../db.js'
+import { registerTus } from '../upload/tus.js'
 
 import {
   HIDDEN_DIRS,
@@ -43,6 +49,7 @@ import {
 
 export interface StoragePluginOptions {
   storage: Storage
+  db?: Db
   shareSecret: string
   /** Signed-in user id, or null. A1 replaces the default with real accounts. */
   resolveUserId?: (request: FastifyRequest) => Promise<string | null> | string | null
@@ -62,6 +69,10 @@ export interface StoragePluginOptions {
   isShared?: (taskId: string) => boolean
   /** Task id behind a still-valid share token, if any. */
   shareTask?: (token: string) => string | null
+  /** Per-caller daily upload bytes across every route. */
+  uploadDailyBytes?: number
+  /** Rearms the app's leftover sweep after a tus create/finish. */
+  wakeSweep?: () => void
   /** Per-user quota; defaults to the configured flat limit. */
   quotaFor?: (userId: string) => Promise<number>
   listUsers?: () => Promise<{ id: string }[]>
@@ -69,35 +80,30 @@ export interface StoragePluginOptions {
   publishFileChanged?: (change: { taskId: string; path: string; action: 'created' | 'written' | 'deleted' | 'renamed'; from?: string }) => void
   /** Decodes formats browsers cannot show (HEIC) to JPEG. */
   convertImage?: (file: string) => Promise<Buffer | undefined>
-  /** sandboxd loopback URL/key for the isolated office converter. */
-  execUrl?: string
-  execKey?: string
+  /** Gotenberg loopback URL for Office previews. */
+  officeUrl?: string
   /** Where the office preview cache lives. */
   cacheDir?: string
 }
 
 type Params = { taskId: string }
 type Listing = { path?: string; cursor?: string; limit?: string; sort?: string; direction?: string; hidden?: string; token?: string }
-type ContentQuery = { path?: string; download?: string; token?: string }
+type ContentQuery = { path?: string; download?: string; token?: string; v?: string; thumb?: string }
 
 const MAX_UPLOAD_BYTES = Number(process.env.STORAGE_MAX_UPLOAD_BYTES ?? 512 * 1024 * 1024)
 const SORT_KEYS = ['name', 'mtime', 'size'] as const
 
-function fail(reply: FastifyReply, error: unknown): FastifyReply {
-  if (error instanceof StorageError) {
-    const code = error.code === 'escape' ? 'invalid_input' : error.code
-    return reply.code(error.status).send({ error: { code, message: error.message } })
+/** Appends " (n)" until the name is free in `dir`. */
+async function uniqueFile(dir: string, name: string): Promise<string> {
+  let target = path.join(dir, name)
+  for (let n = 2; await stat(target).then(() => true, () => false); n += 1) {
+    target = path.join(dir, name.replace(/(\.[^.]+)?$/, ` (${n})$1`))
   }
-  const failure = error as NodeJS.ErrnoException
-  if (failure.code === 'ENOENT') return reply.code(404).send({ error: { code: 'not_found', message: 'not found' } })
-  if (failure.code === 'ELOOP' || failure.code === 'ENOTDIR' || failure.code === 'ESAFEPATH') return reply.code(400).send({ error: { code: 'invalid_input', message: 'path crosses a symlink or is not a directory' } })
-  if (failure.code === 'EEXIST') return reply.code(409).send({ error: { code: 'conflict', message: 'already exists' } })
-  throw error
+  return target
 }
 
-function contentDisposition(kind: 'inline' | 'attachment', name: string): string {
-  const ascii = name.replace(/[^\w.-]+/g, '_')
-  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`
+function fail(reply: FastifyReply, error: unknown): FastifyReply {
+  return storageFailure(reply, error, { upload: true, symlink: true })
 }
 
 function headerKey(request: FastifyRequest): string | undefined {
@@ -111,19 +117,15 @@ function headerKey(request: FastifyRequest): string | undefined {
   return /(?:^|;\s*)(?:atelier|cellar)_key=([^;]+)/.exec(cookies)?.[1]
 }
 
-const capture = promisify(execFile)
 
-type OfficeTarget = { url: string; key: string }
+type OfficeTarget = { url: string }
 
 
 export const storageRoutes: FastifyPluginAsync<StoragePluginOptions> = async (app, options) => {
   const storage = options.storage
   const settings = storage.settings
   const cacheDir = options.cacheDir ?? path.join(storage.root, '.cache', 'office')
-  const office: OfficeTarget = {
-    url: (options.execUrl ?? 'http://127.0.0.1:3022').replace(/\/+$/, ''),
-    key: options.execKey ?? '',
-  }
+  const office: OfficeTarget = { url: (options.officeUrl ?? 'http://10.203.0.2:3000').replace(/\/+$/, '') }
 
   const userIdOf = async (request: FastifyRequest): Promise<string | null> => {
     if (options.resolveUserId) return options.resolveUserId(request)
@@ -174,6 +176,8 @@ export const storageRoutes: FastifyPluginAsync<StoragePluginOptions> = async (ap
   }
 
   const changed = (taskId: string, rel: string, action: 'created' | 'written' | 'deleted' | 'renamed', from?: string): void => {
+    if (action === 'renamed' && from !== undefined) options.db?.renameUploadHashes(taskId, from, rel)
+    else if (action !== 'created') options.db?.dropUploadHashes(taskId, rel)
     options.publishFileChanged?.({ taskId, path: rel, action, ...(from === undefined ? {} : { from }) })
   }
 
@@ -191,40 +195,16 @@ export const storageRoutes: FastifyPluginAsync<StoragePluginOptions> = async (ap
   }
 
   /** Text inline, images/PDF/Office streamed, everything else a descriptor. */
-/** Page image for the in-browser reader; phone browsers cannot show PDFs inline. */
-async function renderPreviewPage(source: string, cacheDir: string, kind: 'office' | 'pdf', page: number, office: OfficeTarget): Promise<{ file: string; page: number; pages: number }> {
-  const info = await stat(source)
-  const key = createHash('sha1').update(source).digest('base64url').slice(0, 16)
-  const base = path.join(cacheDir, `page-${key}-${info.size}-${Math.round(info.mtimeMs)}`)
-  const pdf = kind === 'office' ? await withOffice(async () => {
-    const bytes = await convertOfficeFile(office.url, office.key, source, 'pdf')
-    const target = path.join(cacheDir, `page-${key}-${info.size}-${Math.round(info.mtimeMs)}.pdf`)
-    await mkdir(cacheDir, { recursive: true })
-    await writeFile(target, bytes)
-    return target
-  }) : source
-  const { stdout } = await capture('pdfinfo', [pdf], { timeout: 30_000 }).catch((error: { stderr?: string }) => {
-    if (/password|encrypted/i.test(error.stderr ?? '')) {
-      throw new StorageError('invalid_input', '这个 PDF 加了密码，打不开；请重新导出一份不带密码的 PDF，或直接拍照。', 422)
-    }
-    throw error
-  })
-  const pages = Number(/^Pages:\s+(\d+)$/m.exec(stdout)?.[1] ?? 0)
-  if (!pages) throw new StorageError('invalid_input', 'preview could not be rendered', 422)
-  const n = Math.min(Math.max(1, Math.trunc(page) || 1), pages)
-  const stem = `${base}-${n}`
-  const file = `${stem}.png`
-  if (!(await stat(file).then(() => true, () => false))) {
-    await mkdir(cacheDir, { recursive: true })
-    await capture('pdftoppm', ['-f', String(n), '-l', String(n), '-r', '110', '-png', '-singlefile', pdf, stem], { timeout: 60_000 })
-    await chmod(file, 0o644)
-  }
-  return { file, page: n, pages }
-}
-
-  /** Text inline, images/PDF/Office streamed, everything else a descriptor. */
-  const serveContent = async (reply: FastifyReply, target: string, rel: string, download: boolean, downloadUrl: string) => {
-    const root = await openRoot(storage.root)
+  const serveContent = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    target: string,
+    rel: string,
+    download: boolean,
+    downloadUrl: string,
+    cache: { sha256?: string; immutable?: boolean; thumb?: string; row?: UploadHashRow } = {},
+  ) => {
+    let root = await openRoot(storage.root)
     let handle: Awaited<ReturnType<typeof openBeneath>>
     try {
       const inner = relativeInside(root.real, target)
@@ -235,64 +215,96 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     }
     let streamed = false
     try {
-      const info = await handle.stat()
-      const name = path.basename(target)
+      let info = await handle.stat()
+      let name = path.basename(target)
       if (!info.isFile()) return reply.code(409).send({ error: { code: 'conflict', message: 'use archive for directories' } })
-      const stream = () => {
-        streamed = true
-        return handle.createReadStream()
+      let sha256 = cache.sha256
+      let immutable = cache.immutable === true
+      let thumb = cache.thumb
+      if (cache.row && (info.size !== cache.row.stored_size || Math.round(info.mtimeMs) !== Math.round(cache.row.source_mtime_ms))) {
+        options.db?.dropUploadHashes(cache.row.source_task_id, cache.row.source_path)
+        sha256 = undefined
+        immutable = false
+        thumb = undefined
+      }
+      const metaMtime = info.mtime
+      // The row was checked against the original; only then may the thumbnail
+      // replace it. A stale thumb after an on-disk edit never gets served.
+      let usingThumb = false
+      if (thumb && !download) {
+        const thumbInfo = await stat(thumb).catch(() => undefined)
+        if (thumbInfo?.isFile()) {
+          await handle.close()
+          root = await openRoot(storage.root)
+          try {
+            const inner = relativeInside(root.real, thumb)
+            if (inner === null) throw new StorageError('escape', 'thumbnail escapes storage')
+            handle = await openBeneath(root.dir, inner, constants.O_RDONLY | constants.O_NONBLOCK)
+          } finally {
+            await root.dir.close().catch(() => undefined)
+          }
+          target = thumb
+          name = path.basename(thumb)
+          info = thumbInfo
+          usingThumb = true
+        }
       }
       const kind = previewKind(name)
       if (!download && kind === 'text' && info.size <= 2 * 1024 * 1024) {
         const length = Math.min(info.size, 2 * 1024 * 1024)
         const buffer = Buffer.alloc(length)
         const read = await handle.read(buffer, 0, length, 0)
+        reply
+          .header('cache-control', immutable ? 'private, max-age=31536000, immutable' : 'private, no-cache')
+          .header('last-modified', metaMtime.toUTCString())
+          .header('etag', sha256 === undefined ? `W/"${info.size}-${Math.round(info.mtimeMs)}"` : `"${sha256}"`)
         return { kind, path: rel, name, mime: mimeOf(name), size: info.size, truncated: info.size > length, text: buffer.subarray(0, read.bytesRead).toString('utf8') }
       }
-      if (!download && kind === 'office') {
-        await handle.close()
-        const pdf = await withOffice(() => convertOfficeFile(office.url, office.key, target, 'pdf'))
-        return reply
-          .header('content-type', 'application/pdf')
-          .header('content-length', String(pdf.byteLength))
-          .header('content-disposition', contentDisposition('inline', `${name}.pdf`))
-          .send(pdf)
-      }
-      if (!download && kind === 'image') {
-        if ((/\.(heic|heif)$/i.test(name) || /\.(heic|heif)$/i.test(target)) && options.convertImage) {
-          await handle.close()
-          const jpeg = await options.convertImage(target)
-          if (jpeg) {
-            return reply
-              .header('content-type', 'image/jpeg')
-              .header('content-length', String(jpeg.byteLength))
-              .header('content-disposition', contentDisposition('inline', `${name}.jpg`))
-              .send(jpeg)
-          }
-          throw new StorageError('invalid_input', '这张 HEIC 照片转不出来；请在手机相册里选“兼容格式”再发，或截图。', 422)
-
-        }
-        return reply
-          .header('content-type', mimeOf(name))
-          .header('content-length', String(info.size))
-          .header('content-disposition', contentDisposition('inline', name))
-          .send(stream())
-      }
-      if (!download && kind === 'pdf') {
-        return reply
-          .header('content-type', mimeOf(name))
-          .header('content-length', String(info.size))
-          .header('content-disposition', contentDisposition('inline', name))
-          .send(stream())
-      }
-      if (!download) {
+      if (!download && kind === 'binary') {
+        reply.header('cache-control', 'private, no-cache')
         return { kind: 'binary', path: rel, name, mime: mimeOf(name), size: info.size, downloadUrl }
       }
-      return reply
-        .header('content-type', mimeOf(name))
-        .header('content-length', String(info.size))
-        .header('content-disposition', contentDisposition('attachment', name))
-        .send(stream())
+      // Conversion branches produce their own bytes; the range applies to them.
+      let body: Buffer | undefined
+      let type = mimeOf(name)
+      let served = name
+      if (!download && !usingThumb && kind === 'office') {
+        await handle.close()
+        body = await withOffice(() => convertOfficeFile(office.url, target, 'pdf'))
+        type = 'application/pdf'
+        served = `${name}.pdf`
+      } else if (!download && !usingThumb && kind === 'image' && (/\.(heic|heif)$/i.test(name) || /\.(heic|heif)$/i.test(target)) && options.convertImage) {
+        await handle.close()
+        const jpeg = await options.convertImage(target)
+        if (jpeg) {
+          body = jpeg
+          type = 'image/jpeg'
+          served = `${name}.jpg`
+        } else {
+          throw new StorageError('invalid_input', '这张 HEIC 照片转不出来；请在手机相册里选“兼容格式”再发，或截图。', 422)
+        }
+      }
+      const prepared = prepareContent(request, reply, {
+        size: body?.byteLength ?? info.size,
+        mtimeMs: metaMtime.getTime(),
+        ...(sha256 === undefined ? {} : { sha256 }),
+        cache: immutable ? 'private, max-age=31536000, immutable' : 'private, no-cache',
+        type,
+        name: served,
+        inline: !download,
+      })
+      if (prepared.status === 304 || prepared.status === 416) return reply.send()
+      if (body) {
+        return reply.send(prepared.status === 206 ? body.subarray(prepared.start, prepared.end + 1) : body)
+      }
+      if (prepared.status === 206) {
+        const read = handle.createReadStream({ start: prepared.start, end: prepared.end })
+        streamed = true
+        return reply.send(read)
+      }
+      const read = handle.createReadStream()
+      streamed = true
+      return reply.send(read)
     } finally {
       if (!streamed) await handle.close().catch(() => undefined)
     }
@@ -303,10 +315,10 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
   }
 
   /** One listing body for task files and shared spaces. */
-  const listIn = async (base: string, query: Listing, sorted: boolean) => {
+  const listIn = async (base: string, query: Listing, sorted: boolean, singleFile = true) => {
     const dir = await storage.resolve(base, query.path)
     const info = await stat(dir)
-    if (!info.isDirectory()) {
+    if (singleFile && !info.isDirectory()) {
       const rel = cleanRel(query.path)
       return {
         path: rel,
@@ -326,10 +338,31 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     return { path: query.path ?? '', ...result }
   }
 
-  const contentIn = async (reply: FastifyReply, base: string, query: ContentQuery, downloadUrl: string) => {
+  const contentIn = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    base: string,
+    query: ContentQuery,
+    downloadUrl: string,
+    cache: { sha256?: string; immutable?: boolean; thumb?: string; row?: UploadHashRow } = {},
+  ) => {
     const target = await storage.resolve(base, query.path)
     const rel = cleanRel(query.path)
-    return serveContent(reply, target, rel, query.download === '1', downloadUrl)
+    return serveContent(request, reply, target, rel, query.download === '1', downloadUrl, cache)
+  }
+
+  /** Content-addressed immutable only when the caller owns the task and the
+   * query hash matches the index row for this exact path. */
+  const hashCache = (taskId: string, ownerId: string, callerId: string | null, rel: string, v?: string, thumb?: boolean) => {
+    const row = options.db?.uploadHashByPath(taskId, rel)
+    if (!row) return {}
+    const file = thumb === true ? path.join(storage.root, '.cache', 'thumbs', `${row.sha256}.webp`) : undefined
+    return {
+      row,
+      sha256: row.sha256,
+      ...(file ? { thumb: file } : {}),
+      ...(v === row.sha256 && callerId === ownerId ? { immutable: true } : {}),
+    }
   }
 
   /** Streams uploads into `dirRel`; tasks reserve quota and publish file events. */
@@ -338,12 +371,15 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     reply: FastifyReply,
     base: string,
     dirRel: string,
-    hooks: { userId?: string; taskId?: string } = {},
+    hooks: { userId?: string; callerId?: string; taskId?: string } = {},
   ) => {
     const dir = await storage.resolve(base, dirRel, { allowMissing: true })
     await mkdir(dir, { recursive: true })
     await chmod(dir, settings.dirMode).catch(() => undefined)
     const stored: { path: string; name: string; size: number }[] = []
+    const dailyLimit = options.uploadDailyBytes ?? Number.POSITIVE_INFINITY
+    const dailyCaller = hooks.callerId ?? hooks.userId
+    let dailyUsed = dailyCaller && options.db ? options.db.dailyUploadBytes(dailyCaller, utcDay()) : 0
     for await (const part of request.parts()) {
       if (part.type !== 'file') continue
       const safeName = safeFilename(part.filename)
@@ -355,6 +391,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
       const { bytes } = await writeFileAtomic(base, target, part.file, settings, hooks.userId === undefined ? undefined : (delta) => {
         written += delta
         if (written > MAX_UPLOAD_BYTES) part.file.destroy(new StorageError('invalid_input', `文件超过 ${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)} MB，压小一点再传`, 413))
+        if (dailyUsed + written > dailyLimit) part.file.destroy(new UploadError(429, 'daily_upload_limit', `今天的上传到上限了（${Math.floor(dailyLimit / 1024 / 1024)} MB）`))
       })
       if (hooks.userId !== undefined) {
         try {
@@ -364,6 +401,8 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
           throw error
         }
         quota.settle(hooks.userId, bytes)
+        if (options.db && dailyCaller) addDailyUpload(options.db, dailyCaller, bytes)
+        dailyUsed += bytes
       }
       const rel = path.relative(base, target).split(path.sep).join('/')
       if (hooks.taskId !== undefined) changed(hooks.taskId, rel, 'created')
@@ -372,13 +411,13 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     return reply.code(201).send({ files: stored })
   }
 
-  const mkdirIn = async (reply: FastifyReply, base: string, raw: string | undefined) => {
+  const mkdirIn = async (base: string, raw: string | undefined): Promise<{ path: string }> => {
     const rel = cleanRel(raw)
-    if (!rel) return reply.code(400).send({ error: { code: 'invalid_input', message: 'path is required' } })
+    if (!rel) throw new StorageError('invalid_input', 'path is required', 400)
     const target = await storage.resolve(base, rel, { allowMissing: true })
     await mkdir(target, { recursive: true })
     await chmod(target, settings.dirMode).catch(() => undefined)
-    return reply.code(201).send({ path: rel })
+    return { path: rel }
   }
 
   const renameIn = async (
@@ -430,7 +469,8 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     try {
       const task = await taskFor(request, request.params.taskId)
       const rel = cleanRel(request.query.path)
-      return await contentIn(reply, task.dir, request.query, `/api/tasks/${request.params.taskId}/files/download?path=${encodeURIComponent(rel)}`)
+      const cache = hashCache(request.params.taskId, task.userId, await userIdOf(request), rel, request.query.v, request.query.thumb === '1')
+      return await contentIn(request, reply, task.dir, request.query, `/api/tasks/${request.params.taskId}/files/download?path=${encodeURIComponent(rel)}`, cache)
     } catch (error) {
       return fail(reply, error)
     }
@@ -442,22 +482,15 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
       const target = await storage.resolve(task.dir, request.query.path)
       const kind = previewKind(path.basename(target))
       if (kind === 'image') {
-        if ((/\.(heic|heif)$/i.test(target) || /\.(heic|heif)$/i.test(request.query.path ?? '')) && options.convertImage) {
-          const jpeg = await options.convertImage(target)
-          if (jpeg) return reply.header('content-type', 'image/jpeg').send(jpeg)
-          return reply.code(422).send({ error: { code: 'invalid_input', message: '这张 HEIC 照片转不出来；请选“兼容格式”再发，或截图。' } })
-        }
-        const info = await stat(target)
-        return reply
-          .header('content-type', mimeOf(target))
-          .header('content-length', String(info.size))
-          .send(await safeStream(task.dir, target))
+        const rel = cleanRel(request.query.path)
+        return serveContent(request, reply, target, rel, false, `/api/tasks/${request.params.taskId}/files/download?path=${encodeURIComponent(rel)}`, hashCache(request.params.taskId, task.userId, await userIdOf(request), rel, request.query.v, request.query.thumb === '1'))
       }
       if (kind !== 'office' && kind !== 'pdf') {
         return reply.code(409).send({ error: { code: 'conflict', message: 'this file has no page preview' } })
       }
       const page = Number(request.query.page ?? '1')
-      const rendered = await renderPreviewPage(target, cacheDir, kind, Number.isFinite(page) ? page : 1, office)
+      if (!Number.isInteger(page) || page < 1) throw new StorageError('invalid_input', '页码要从 1 开始', 400)
+      const rendered = await renderDocumentPage(target, cacheDir, kind, office.url, page)
       return reply
         .header('content-type', 'image/png')
         .header('x-page-count', String(rendered.pages))
@@ -504,20 +537,21 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     try {
       const task = await taskFor(request, request.params.taskId)
       const target = await storage.resolve(task.dir, request.query.path)
-      return serveContent(reply, target, cleanRel(request.query.path), true, `/api/tasks/${request.params.taskId}/files/download?path=${encodeURIComponent(cleanRel(request.query.path))}`)
+      const rel = cleanRel(request.query.path)
+      return serveContent(request, reply, target, rel, true, `/api/tasks/${request.params.taskId}/files/download?path=${encodeURIComponent(rel)}`, hashCache(request.params.taskId, task.userId, await userIdOf(request), rel, request.query.v, request.query.thumb === '1'))
     } catch (error) {
       return fail(reply, error)
     }
   })
 
-  app.get<{ Params: Params; Querystring: Listing }>('/tasks/:taskId/files/archive', async (request, reply) => {
+  app.get<{ Params: Params; Querystring: Listing & { all?: string } }>('/tasks/:taskId/files/archive', async (request, reply) => {
     try {
       const task = await taskFor(request, request.params.taskId)
       const target = await storage.resolve(task.dir, request.query.path ?? '')
       return reply
         .header('content-type', 'application/zip')
         .header('content-disposition', contentDisposition('attachment', `${path.basename(target) || 'task'}.zip`))
-        .send(await zipStream(task.dir, target))
+        .send(await zipStream(task.dir, target, request.query.all === '1' ? [] : ['.work']))
     } catch (error) {
       return fail(reply, error)
     }
@@ -526,10 +560,9 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
   app.post<{ Params: Params; Body: { path?: string } }>('/tasks/:taskId/files/mkdir', async (request, reply) => {
     try {
       const task = await taskFor(request, request.params.taskId, 'write')
-      const response = await mkdirIn(reply, task.dir, request.body?.path)
-      const rel = cleanRel(request.body?.path)
-      if (rel) changed(request.params.taskId, rel, 'created')
-      return response
+      const made = await mkdirIn(task.dir, request.body?.path)
+      changed(request.params.taskId, made.path, 'created')
+      return reply.code(201).send(made)
     } catch (error) {
       return fail(reply, error)
     }
@@ -596,7 +629,58 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
   app.post<{ Params: Params; Querystring: Listing }>('/tasks/:taskId/files/upload', async (request, reply) => {
     try {
       const task = await taskFor(request, request.params.taskId, 'write')
-      return await uploadIn(request, reply, task.dir, cleanRel(request.query.path ?? 'uploads'), { userId: task.userId, taskId: request.params.taskId })
+      return await uploadIn(request, reply, task.dir, cleanRel(request.query.path ?? 'uploads'), { userId: task.userId, callerId: (await userIdOf(request)) ?? undefined, taskId: request.params.taskId })
+    } catch (error) {
+      return fail(reply, error)
+    }
+  })
+
+  /** Content-hash lookup scoped to the caller; a hit clones instead of bytes. */
+  app.post<{ Params: Params; Body: { sha256?: string; size?: number; name?: string; transform?: string } }>('/tasks/:taskId/files/precheck', async (request, reply) => {
+    try {
+      if (!options.db) throw new StorageError('internal', 'upload index is not wired', 500)
+      const task = await taskFor(request, request.params.taskId, 'write')
+      const caller = (await userIdOf(request))!
+      const sha = request.body?.sha256 ?? ''
+      const size = Number(request.body?.size ?? 0)
+      const transform = request.body?.transform as Transform | undefined
+      if (!/^[0-9a-f]{64}$/.test(sha) || size <= 0 || !transform || !TRANSFORMS.includes(transform)) {
+        throw new StorageError('invalid_input', 'sha256, size and transform are required', 400)
+      }
+      for (const row of options.db?.uploadHashes(caller, sha, transform) ?? []) {
+        const sourceOwner = await owner(row.source_task_id)
+        const readable = options.canReadTask ? await options.canReadTask(row.source_task_id, caller) : sourceOwner === caller
+        if (!sourceOwner || !readable) continue
+        const source = await storage.resolve(storage.task(sourceOwner, row.source_task_id), row.source_path).catch(() => undefined)
+        const info = source ? await stat(source).catch(() => undefined) : undefined
+        if (!info?.isFile() || info.size !== row.stored_size || Math.round(info.mtimeMs) !== Math.round(row.source_mtime_ms)) {
+          options.db?.dropUploadHashes(row.source_task_id, row.source_path)
+          continue
+        }
+        const ext = transform === 'webp-v1' || transform === 'heic-webp-v1' ? '.webp' : transform === 'jpeg-v1' ? '.jpg' : path.extname(row.source_path)
+        const base = safeFilename((request.body?.name ?? row.source_path.split('/').pop() ?? 'file').replace(/\.[^.]*$/, ''))
+        const dir = path.join(task.dir, 'uploads')
+        await mkdir(dir, { recursive: true, mode: 0o777 })
+        const target = await uniqueFile(dir, `${base}${ext}`)
+        assertDailyUpload(options.db!, caller, row.stored_size, options.uploadDailyBytes ?? Infinity)
+        await quota.reserve(task.userId, row.stored_size)
+        try {
+          await copyFile(source!, target, constants.COPYFILE_FICLONE)
+          await chmod(target, settings.fileMode)
+        } catch (error) {
+          await rm(target, { force: true })
+          quota.settle(task.userId, row.stored_size)
+          throw error
+        }
+        quota.settle(task.userId, row.stored_size)
+        const fresh = await stat(target)
+        const rel = path.join('uploads', path.basename(target)).split(path.sep).join('/')
+        options.db!.recordUploadHash({ ...row, caller_id: caller, source_task_id: request.params.taskId, source_path: rel, source_mtime_ms: fresh.mtimeMs, created_at: Date.now() })
+        addDailyUpload(options.db!, caller, row.stored_size)
+        changed(request.params.taskId, rel, 'created')
+        return { path: rel, size: row.stored_size, sha256: sha }
+      }
+      return { exists: false }
     } catch (error) {
       return fail(reply, error)
     }
@@ -644,7 +728,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
       const base = await versionBase(task.versionsRoot, request.params.n)
       const target = await storage.resolve(base, request.query.path)
       const rel = cleanRel(request.query.path)
-      return serveContent(reply, target, rel, request.query.download === '1', `/api/tasks/${request.params.taskId}/versions/${request.params.n}/files/content?path=${encodeURIComponent(rel)}&download=1`)
+      return serveContent(request, reply, target, rel, request.query.download === '1', `/api/tasks/${request.params.taskId}/versions/${request.params.n}/files/content?path=${encodeURIComponent(rel)}&download=1`, { immutable: true })
     } catch (error) {
       return fail(reply, error)
     }
@@ -688,7 +772,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
   app.get<{ Params: { name: string }; Querystring: Listing }>('/storage/spaces/:name/files', async (request, reply) => {
     try {
       const space = await spaceFor(request, request.params.name)
-      return { mode: space.mode, ...(await listIn(space.base, request.query, false)) }
+      return { mode: space.mode, ...(await listIn(space.base, request.query, false, false)) }
     } catch (error) {
       return fail(reply, error)
     }
@@ -698,7 +782,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     try {
       const space = await spaceFor(request, request.params.name)
       const rel = cleanRel(request.query.path)
-      return await contentIn(reply, space.base, request.query, `/api/storage/spaces/${request.params.name}/files/content?path=${encodeURIComponent(rel)}&download=1`)
+      return await contentIn(request, reply, space.base, request.query, `/api/storage/spaces/${request.params.name}/files/content?path=${encodeURIComponent(rel)}&download=1`)
     } catch (error) {
       return fail(reply, error)
     }
@@ -718,7 +802,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     try {
       const space = await spaceFor(request, request.params.name)
       requireWriter(space)
-      return await mkdirIn(reply, space.base, request.body?.path)
+      return reply.code(201).send(await mkdirIn(space.base, request.body?.path))
     } catch (error) {
       return fail(reply, error)
     }
@@ -792,7 +876,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
           .header('content-disposition', contentDisposition('attachment', `${path.basename(target)}.zip`))
           .send(await zipStream(dir, target))
       }
-      return serveContent(reply, target, share.path, request.query.download === '1', `${request.url.split('?')[0]}?download=1`)
+      return serveContent(request, reply, target, share.path, request.query.download === '1', `${request.url.split('?')[0]}?download=1`)
     } catch (error) {
       return fail(reply, error)
     }
@@ -844,7 +928,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
         if (!userId || (deliverableOwner !== userId && !shared && !member)) {
           throw new StorageError('not_found', 'deliverable not found')
         }
-        return serveContent(reply, byId.file, byId.name, true, `/api/deliverables/${request.params.taskId}/download`)
+        return serveContent(request, reply, byId.file, byId.name, true, `/api/deliverables/${request.params.taskId}/download`)
       }
       const ownerId = await owner(request.params.taskId)
       const member = !!userId && (await options.canReadTask?.(request.params.taskId, userId)) === true
@@ -858,7 +942,7 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
           .send(await zipStream(base, base))
       }
       const target = await storage.resolve(base, rel)
-      return serveContent(reply, target, rel, true, `/api/deliverables/${request.params.taskId}/download?path=${encodeURIComponent(rel)}`)
+      return serveContent(request, reply, target, rel, true, `/api/deliverables/${request.params.taskId}/download?path=${encodeURIComponent(rel)}`)
     } catch (error) {
       return fail(reply, error)
     }
@@ -946,8 +1030,28 @@ async function renderPreviewPage(source: string, cacheDir: string, kind: 'office
     if (await hasTrash()) purgeWake.in(24 * 60 * 60 * 1000)
     else purgeWake.cancel()
   }
+  // Uploads, deletes and abandoned drafts must wake the cleaner again.
+  app.addHook('onResponse', async (request, reply) => {
+    if (request.method !== 'GET' && reply.statusCode < 400) void armPurge()
+  })
   void armPurge()
   app.addHook('onClose', async () => purgeWake.cancel())
+
+  if (options.db) {
+    await registerTus(app, {
+      storage,
+      db: options.db,
+      thumbsDir: path.join(storage.root, '.cache', 'thumbs'),
+      dailyBytes: options.uploadDailyBytes ?? Infinity,
+      userIdOf,
+      taskFor: (request, taskId) => taskFor(request, taskId, 'write'),
+      canWriteTask: async (taskId, userId) => (options.canWriteTask ? options.canWriteTask(taskId, userId) : (await owner(taskId)) === userId),
+      reserve: (userId, bytes) => quota.reserve(userId, bytes),
+      settle: (userId, bytes) => quota.settle(userId, bytes),
+      publish: (taskId, rel) => changed(taskId, rel, 'created'),
+      wake: () => options.wakeSweep?.(),
+    })
+  }
 }
 
 async function purgeAllTrash(storage: Storage): Promise<void> {

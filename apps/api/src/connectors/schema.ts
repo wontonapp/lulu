@@ -1,5 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 
+import { SkillCatalog, type SkillToolLike } from '../skills/catalog.js'
+
 /**
  * Connector tables. Kept out of db.ts for locality; only ensureConnectorsSchema
  * is called there. Tokens live encrypted in connector_secrets, never in the
@@ -25,6 +27,8 @@ CREATE TABLE IF NOT EXISTS connectors (
   declared_domains TEXT NOT NULL DEFAULT '[]',
   env_json TEXT NOT NULL DEFAULT '{}',
   headers_json TEXT NOT NULL DEFAULT '{}',
+  args_json TEXT NOT NULL DEFAULT '[]',
+  secret_keys_json TEXT NOT NULL DEFAULT '[]',
   tools_json TEXT NOT NULL DEFAULT '[]',
   tools_hash TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'update_available', 'error', 'disconnected')),
@@ -45,6 +49,24 @@ CREATE TABLE IF NOT EXISTS connector_secrets (
   hint TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL
 );
+`
+
+/** Prompt catalog for installed skills; rows outlive the connector (soft delete). */
+const CATALOG_DDL = `
+CREATE TABLE IF NOT EXISTS skill_catalog (
+  user_id TEXT NOT NULL,
+  skill_id TEXT NOT NULL,
+  connector_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  keywords TEXT NOT NULL DEFAULT '[]',
+  line TEXT NOT NULL,
+  original TEXT NOT NULL,
+  translated_at INTEGER,
+  created_at INTEGER NOT NULL,
+  deleted_at INTEGER,
+  PRIMARY KEY (user_id, skill_id)
+);
+CREATE INDEX IF NOT EXISTS skill_catalog_connector ON skill_catalog(connector_id);
 `
 
 /** Shared market index. Payload is the upstream record, already trimmed. */
@@ -93,6 +115,26 @@ CREATE INDEX IF NOT EXISTS connector_oauth_state ON connector_oauth(state);
 CREATE INDEX IF NOT EXISTS connector_oauth_user ON connector_oauth(user_id);
 `
 
+/**
+ * One recommendation card. The server writes it; a front-end click approves
+ * exactly one (source, ref), and install consumes that approval once.
+ */
+const PROPOSAL_DDL = `
+CREATE TABLE IF NOT EXISTS connector_proposals (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  items TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  approved_source TEXT,
+  approved_ref TEXT,
+  approved_at INTEGER,
+  used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS connector_proposals_task ON connector_proposals(task_id, expires_at);
+`
+
 export function ensureConnectorsSchema(raw: DatabaseSync): void {
   // The ops API key is a synthetic user with no row, so `user_id` cannot be a
   // foreign key. Early tables had one; rebuild them once (no users yet).
@@ -106,8 +148,17 @@ export function ensureConnectorsSchema(raw: DatabaseSync): void {
   }
   raw.exec(DDL)
   raw.exec(INDEX_DDL)
+  raw.exec(PROPOSAL_DDL)
+  raw.exec(CATALOG_DDL)
   // Builtin skills can be switched off, and one early build had the DDL without
   // `error_message`; add either column in place on existing installs.
+  for (const [table, column, ddl] of [
+    ['connectors', 'args_json', "ALTER TABLE connectors ADD COLUMN args_json TEXT NOT NULL DEFAULT '[]'"],
+    ['connectors', 'secret_keys_json', "ALTER TABLE connectors ADD COLUMN secret_keys_json TEXT NOT NULL DEFAULT '[]'"],
+  ] as const) {
+    const cols = raw.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]
+    if (cols.length > 0 && !cols.some((entry) => entry.name === column)) raw.exec(ddl)
+  }
   const oauthColumns = raw.prepare('PRAGMA table_info(connector_oauth)').all() as unknown as { name: string }[]
   if (oauthColumns.length > 0 && !oauthColumns.some((column) => column.name === 'session_id')) {
     raw.exec('ALTER TABLE connector_oauth ADD COLUMN session_id TEXT')
@@ -121,5 +172,31 @@ export function ensureConnectorsSchema(raw: DatabaseSync): void {
   }
   if (!columns.some((column) => column.name === 'bundle_id')) {
     raw.exec('ALTER TABLE connectors ADD COLUMN bundle_id TEXT')
+  }
+  backfillSkillCatalog(raw)
+}
+
+/**
+ * One-time (idempotent) catalog for skills installed before the table existed.
+ * Duplicate tool names inside a user get numeric suffixes, same as a fresh install.
+ */
+export function backfillSkillCatalog(raw: DatabaseSync): void {
+  const rows = raw
+    .prepare("SELECT id, user_id, tools_json FROM connectors WHERE kind = 'skill' AND source != 'builtin' ORDER BY created_at, id")
+    .all() as unknown as { id: string; user_id: string; tools_json: string }[]
+  const catalog = new SkillCatalog(raw)
+  for (const row of rows) {
+    let tools: SkillToolLike[]
+    try {
+      tools = JSON.parse(row.tools_json) as SkillToolLike[]
+    } catch {
+      continue
+    }
+    for (const tool of tools) {
+      if (typeof tool?.name !== 'string' || typeof tool.description !== 'string') continue
+      const exists = raw.prepare('SELECT 1 FROM skill_catalog WHERE connector_id = ? AND tool_name = ?').get(row.id, tool.name)
+      if (exists) continue
+      catalog.install(row.id, row.user_id, [tool])
+    }
   }
 }

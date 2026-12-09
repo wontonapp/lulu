@@ -10,42 +10,29 @@ import { planProgress, StepIcon } from './plan-card'
  * the assistant-ui message tree, so find it by attribute instead of threading
  * a ref through the runtime.
  */
-function usePlanCardOnScreen(): boolean {
+function usePlanCardOnScreen(planLength: number): boolean {
   const [onScreen, setOnScreen] = useState(true)
   useEffect(() => {
     let observed: Element | null = null
-    let frame = 0
     const io = new IntersectionObserver((entries) => {
       const last = entries[entries.length - 1]
       if (last) setOnScreen(last.isIntersecting)
     })
-    const attach = (): void => {
-      frame = 0
-      const cards = document.querySelectorAll('[data-plan-card]')
-      const card = cards[cards.length - 1] ?? null
-      if (card === observed) return
-      if (observed) io.unobserve(observed)
-      observed = card
-      if (card) io.observe(card)
-      else setOnScreen(false)
-    }
-    attach()
-    const mo = new MutationObserver(() => {
-      if (!frame) frame = requestAnimationFrame(attach)
-    })
-    mo.observe(document.body, { childList: true, subtree: true })
-    return () => {
-      mo.disconnect()
-      io.disconnect()
-      if (frame) cancelAnimationFrame(frame)
-    }
-  }, [])
+    const cards = document.querySelectorAll('[data-plan-card]')
+    const card = cards[cards.length - 1] ?? null
+    if (card === observed) return
+    if (observed) io.unobserve(observed)
+    observed = card
+    if (card) io.observe(card)
+    else setOnScreen(false)
+    return () => io.disconnect()
+  }, [planLength])
   return onScreen
 }
 
 /** Compact progress above the composer once the plan card has scrolled away. */
 export function PinnedPlan({ steps }: { steps: PlanStep[] }) {
-  const onScreen = usePlanCardOnScreen()
+  const onScreen = usePlanCardOnScreen(steps.length)
   const { done, total, current } = planProgress(steps)
   if (onScreen || total === 0 || !current) return null
   const index = steps.indexOf(current)

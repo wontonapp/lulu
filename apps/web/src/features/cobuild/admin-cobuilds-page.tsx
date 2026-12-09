@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router'
+import { useNavigate } from 'react-router'
 import { toast } from 'sonner'
 
+import { StickyHeader } from '@/components/page-header'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -48,12 +49,9 @@ export function AdminCobuildsPage() {
   }
 
   return (
-    <div className="mx-auto max-w-xl space-y-4 px-4 py-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-base font-medium">开共建</h1>
-        <Link to="/admin" className="text-xs text-muted-foreground">回后台</Link>
-      </div>
-      <div className="space-y-2">
+    <div className="min-h-dvh">
+      <StickyHeader title="开共建" width="max-w-xl" />
+      <div className="mx-auto max-w-xl space-y-2 px-4 py-6">
         <Label htmlFor="title">题目</Label>
         <Input id="title" value={title} onChange={(event) => setTitle(event.target.value)} />
         <Label htmlFor="brief">说明</Label>

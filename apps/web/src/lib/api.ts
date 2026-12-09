@@ -33,6 +33,7 @@ export interface RequestOptions {
   /** 0 disables the timeout. */
   timeoutMs?: number
   query?: Record<string, string | number | boolean | undefined | null>
+  headers?: Record<string, string>
 }
 
 let unauthorizedHandler: (() => void) | null = null
@@ -40,6 +41,10 @@ let unauthorizedHandler: (() => void) | null = null
 /** Called once by the app shell; fires on any 401 outside the login call. */
 export function onUnauthorized(handler: () => void): void {
   unauthorizedHandler = handler
+}
+
+export function notifyUnauthorized(): void {
+  unauthorizedHandler?.()
 }
 
 export function withQuery(path: string, query?: RequestOptions['query']): string {
@@ -86,7 +91,7 @@ function toError(response: Response, body: unknown): ApiError {
 }
 
 export async function apiFetch(path: string, options: RequestOptions = {}): Promise<Response> {
-  const headers: Record<string, string> = { accept: 'application/json' }
+  const headers: Record<string, string> = { accept: 'application/json', ...options.headers }
   let body: BodyInit | undefined
   if (options.form) body = options.form
   else if (options.body !== undefined) {
@@ -132,4 +137,24 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
 
 export function isApiError(error: unknown, code?: string): error is ApiError {
   return error instanceof ApiError && (code === undefined || error.code === code)
+}
+
+export type ErrorClass = 'transport' | 'server' | 'auth' | 'business'
+
+const TRANSPORT_CODES = new Set(['network', 'timeout'])
+const AUTH_CODES = new Set(['unauthorized', 'bad_ticket', 'bad_scope', 'cookie_conflict'])
+const SERVER_CODES = new Set(['api_down', 'internal', 'bad_response'])
+
+/**
+ * One place decides how an error is handled: transport and 5xx retry and show
+ * in the top status, auth handles sign-in, business codes speak in place.
+ */
+export function classifyError(error: unknown): ErrorClass {
+  if (!(error instanceof ApiError)) return 'business'
+  if (error.status === 401 || AUTH_CODES.has(error.code)) return 'auth'
+  // A 4xx stays the request's fault even when the body was not our shape.
+  if (error.status >= 400 && error.status < 500) return 'business'
+  if (TRANSPORT_CODES.has(error.code)) return 'transport'
+  if (SERVER_CODES.has(error.code) || error.status >= 500) return 'server'
+  return 'business'
 }

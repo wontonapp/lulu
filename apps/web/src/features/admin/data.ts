@@ -45,7 +45,7 @@ export interface Overview {
   }
   disk?: { totalBytes?: number; freeBytes?: number; usedBytes?: number }
   egress?: { ip: string | null; at: string | null; reason: string }
-  public?: { enabled: boolean; cert: string; days: number | null; notAfter: string | null }
+  public?: { enabled: boolean; cert: string; days: number | null; notAfter: string | null; static: boolean }
   direct?: {
     ready: boolean
     certOk: boolean
@@ -107,6 +107,22 @@ export function useStorageUsage() {
     queryFn: async () => listOf<{ userId: string; bytes: number; quotaBytes: number }>(await api<unknown>('/api/admin/usage'), 'users'),
     retry: false,
     staleTime: 30_000,
+  })
+}
+
+export interface CacheHit {
+  input: number
+  cached: number
+  hit: number
+}
+
+export function useCacheHit() {
+  const live = useLive()
+  return useQuery({
+    queryKey: ['admin', 'cache'],
+    queryFn: () => api<{ first: CacheHit; follow: CacheHit; turn: CacheHit }>('/api/admin/cache'),
+    refetchInterval: live ? false : 60_000,
+    retry: false,
   })
 }
 

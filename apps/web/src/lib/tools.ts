@@ -1,4 +1,5 @@
-import { AppWindow, Camera, Cpu, Pencil, FileSearch, FileText, FolderOpen, Globe, Keyboard, LayoutTemplate, ListChecks, MessageCircleQuestion, MousePointerClick, Package, Rocket, Search, Smartphone, SquareTerminal, Wrench, type IconComponent } from '@/components/icons'
+import { toolText } from '@cellar/shared'
+import { AppWindow, Camera, Cpu, Pencil, FileSearch, FileText, FolderOpen, Globe, Keyboard, LayoutTemplate, ListChecks, MessageCircleQuestion, MousePointerClick, Package, Rocket, Search, Smartphone, SquareTerminal, Wrench, type IconComponent } from '@/components/icons-core'
 
 import type { ToolView } from './task-view'
 
@@ -38,59 +39,64 @@ interface ToolCopy {
 
 export function describeTool(name: string, args: Record<string, unknown>): ToolCopy {
   switch (name) {
-    case 'web.search':
-      return { icon: Search, running: '正在搜索', done: '搜索了', target: s(args.query) }
-    case 'web.fetch':
-      return { icon: Globe, running: '正在读取网页', done: '读取了网页', target: host(args.url), surface: 'browser' }
-    case 'shell.run':
-      return { icon: SquareTerminal, running: '正在处理文件', done: '处理了文件', target: s(args.command), surface: 'terminal' }
-    case 'python.run':
-      return { icon: SquareTerminal, running: '正在计算', done: '计算了', target: firstLine(args.code), surface: 'terminal' }
-    case 'file.list':
-      return { icon: FolderOpen, running: '正在查看目录', done: '查看了目录', target: s(args.path) || '/', surface: 'files' }
-    case 'file.read':
-      return { icon: FileText, running: '正在读取', done: '读取了', target: s(args.path), surface: 'files' }
-    case 'file.write':
-      return { icon: Pencil, running: '正在写入', done: '写入了', target: s(args.path), surface: 'files' }
-    case 'file.edit':
-      return { icon: Pencil, running: '正在修改', done: '修改了', target: s(args.path), surface: 'files' }
-    case 'browser.open':
-      return { icon: AppWindow, running: '正在打开', done: '打开了', target: host(args.url), surface: 'browser' }
-    case 'browser.text':
-      return { icon: FileSearch, running: '正在读取页面', done: '读取了页面', target: s(args.selector), surface: 'browser' }
-    case 'browser.query':
-      return { icon: LayoutTemplate, running: '正在读取页面结构', done: '读取了页面结构', target: s(args.selector), surface: 'browser' }
-    case 'browser.viewport':
+    case 'web_search':
+      return { icon: Search, ...toolText(name), target: s(args.query) }
+    case 'web_fetch':
+      return { icon: Globe, ...toolText(name), target: host(args.url), surface: 'browser' }
+    case 'shell_run':
+      return { icon: SquareTerminal, ...toolText(name), target: s(args.command), surface: 'terminal' }
+    case 'python_run':
+      return { icon: SquareTerminal, ...toolText(name), target: firstLine(args.code), surface: 'terminal' }
+    case 'file_list':
+      return { icon: FolderOpen, ...toolText(name), target: s(args.path) || '/', surface: 'files' }
+    case 'file_read':
+      return { icon: FileText, ...toolText(name), target: s(args.path), surface: 'files' }
+    case 'file_write':
+      return { icon: Pencil, ...toolText(name), target: s(args.path), surface: 'files' }
+    case 'file_edit':
+      return { icon: Pencil, ...toolText(name), target: s(args.path), surface: 'files' }
+    case 'browser_open':
+      return { icon: AppWindow, ...toolText(name), target: host(args.url), surface: 'browser' }
+    case 'browser_text':
+      return { icon: FileSearch, ...toolText(name), target: s(args.selector), surface: 'browser' }
+    case 'browser_query':
+      return { icon: LayoutTemplate, ...toolText(name), target: s(args.selector), surface: 'browser' }
+    case 'browser_viewport':
       return {
         icon: Smartphone,
-        running: '正在调整窗口尺寸',
-        done: '调整了窗口尺寸',
+        ...toolText(name),
         target: [args.width, args.height].filter(Boolean).join('×'),
         surface: 'browser',
       }
-    case 'browser.click':
-      return { icon: MousePointerClick, running: '正在点击', done: '点击了', target: s(args.selector), surface: 'browser' }
-    case 'browser.type':
-      return { icon: Keyboard, running: '正在输入', done: '输入了', target: s(args.text, 40), surface: 'browser' }
-    case 'browser.screenshot':
-      return { icon: Camera, running: '正在截图', done: '截了图', surface: 'browser' }
-    case 'preview.publish':
-      return { icon: Rocket, running: '正在发布网页预览', done: '发布了网页预览', target: s(args.file), surface: 'preview' }
+    case 'browser_click':
+      return { icon: MousePointerClick, ...toolText(name), target: s(args.selector), surface: 'browser' }
+    case 'browser_type':
+      return { icon: Keyboard, ...toolText(name), target: s(args.text, 40), surface: 'browser' }
+    case 'browser_screenshot':
+      return { icon: Camera, ...toolText(name), surface: 'browser' }
+    case 'preview_new':
+    case 'preview_update':
+      return { icon: Rocket, ...toolText(name), target: s(args.file), surface: 'preview' }
     case 'deliver':
-      return { icon: Package, running: '正在整理交付物', done: '交付了', target: s(args.name) || s(args.path), surface: 'files' }
-    case 'env.request_resources':
+      return { icon: Package, ...toolText(name), target: s(args.name) || s(args.path), surface: 'files' }
+    case 'env_request_resources':
       return {
         icon: Cpu,
-        running: '正在申请更多资源',
-        done: '申请了资源',
+        ...toolText(name),
         target: [args.cpu ? `${String(args.cpu)} 核` : '', args.memoryMb ? `${String(args.memoryMb)} MB` : ''].filter(Boolean).join(' · '),
       }
-    case 'plan.update':
-      return { icon: ListChecks, running: '正在更新计划', done: '更新了计划' }
-    case 'ask.user':
-      return { icon: MessageCircleQuestion, running: '在问你', done: '问了你', target: s(args.question) }
+    case 'plan_update':
+      return { icon: ListChecks, ...toolText(name) }
+    case 'ask_user':
+      return { icon: MessageCircleQuestion, ...toolText(name), target: s(args.question) }
+    case 'onboarding_ask':
+      return { icon: MessageCircleQuestion, ...toolText(name) }
+    case 'onboarding_save':
+      return { icon: ListChecks, ...toolText(name) }
+    case 'onboarding_skip':
+      return { icon: ListChecks, ...toolText(name) }
     default:
-      return { icon: Wrench, running: `正在调用 ${name}`, done: `调用了 ${name}` }
+      return { icon: Wrench, ...toolText(name) }
   }
 }
 
@@ -102,41 +108,48 @@ function extension(value: unknown): string {
 /** Short, non-technical noun for a collapsed group's "（…）" list. */
 export function toolCategory(name: string): string {
   switch (name) {
-    case 'web.search':
-    case 'web.fetch':
-    case 'browser.open':
-    case 'browser.text':
-    case 'browser.query':
-    case 'browser.viewport':
-    case 'browser.click':
-    case 'browser.type':
+    case 'web_search':
+    case 'web_fetch':
+    case 'browser_open':
+    case 'browser_text':
+    case 'browser_query':
+    case 'browser_viewport':
+    case 'browser_click':
+    case 'browser_type':
       return '查资料'
-    case 'browser.screenshot':
+    case 'browser_screenshot':
       return '截图'
-    case 'file.list':
+    case 'file_list':
       return '找文件'
-    case 'file.read':
+    case 'file_read':
       return '看文件'
-    case 'file.write':
-    case 'file.edit':
+    case 'file_write':
+    case 'file_edit':
       return '写文档'
-    case 'shell.run':
+    case 'shell_run':
       return '处理文件'
-    case 'python.run':
+    case 'python_run':
       return '计算'
     case 'deliver':
       return '交文件'
-    case 'preview.publish':
+    case 'preview_new':
+    case 'preview_update':
       return '做网页'
-    case 'env.request_resources':
+    case 'env_request_resources':
       return '申请资源'
-    case 'plan.update':
+    case 'plan_update':
       return '列计划'
-    case 'ask.user':
+    case 'ask_user':
       return '问你'
     case 'remember':
       return '记下来'
-    case 'task.finish':
+    case 'onboarding_ask':
+      return '问你'
+    case 'onboarding_save':
+      return '记下来'
+    case 'onboarding_skip':
+      return '跳过'
+    case 'task_finish':
       return '收尾'
     default:
       return '处理'
@@ -145,7 +158,7 @@ export function toolCategory(name: string): string {
 
 /** One sentence for the step that is running now; never the raw command. */
 export function runningSummary(name: string, args: Record<string, unknown>): string {
-  if (name === 'file.write' || name === 'file.edit') {
+  if (name === 'file_write' || name === 'file_edit') {
     const ext = extension(args.path)
     if (ext === 'docx' || ext === 'doc') return '正在写 Word 文件'
     if (ext === 'xlsx' || ext === 'xls' || ext === 'csv' || ext === 'ods') return '正在做表格'
@@ -154,7 +167,6 @@ export function runningSummary(name: string, args: Record<string, unknown>): str
     if (ext === 'html' || ext === 'htm') return '正在写网页'
     return '正在写文件'
   }
-  if (name === 'deliver') return '正在整理交付物'
   return describeTool(name, args).running
 }
 
@@ -165,20 +177,9 @@ export function groupSummary(names: readonly string[]): string {
   return `做了 ${names.length} 步（${shown}${categories.length > 2 ? '等' : ''}）`
 }
 
-function span(ms: number): string {
-  const seconds = Math.max(1, Math.round(ms / 1000))
-  if (seconds < 60) return `${seconds} 秒`
-  const minutes = Math.round(seconds / 60)
-  if (minutes < 60) return `${minutes} 分钟`
-  const hours = Math.floor(minutes / 60)
-  const rest = minutes % 60
-  return rest > 0 ? `${hours} 小时 ${rest} 分钟` : `${hours} 小时`
-}
-
-/** "过程（12 步，用时 3 分钟）" for a finished turn's collected work. */
-export function processLabel(steps: number, durationMs: number): string {
-  const count = steps > 0 ? `${steps} 步，` : ''
-  return `过程（${count}用时 ${span(durationMs)}）`
+/** "过程（12 步）" for a turn's collected work. No clock: a running tally reads as pressure. */
+export function processLabel(steps: number): string {
+  return steps > 0 ? `过程（${steps} 步）` : '过程'
 }
 
 export function toolLabel(tool: Pick<ToolView, 'name' | 'args' | 'done'>): { icon: IconComponent; verb: string; target: string } {

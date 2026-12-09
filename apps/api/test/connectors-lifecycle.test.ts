@@ -25,12 +25,19 @@ interface Fake {
   base: string
   opens: string[]
   closed: string[]
-  fail: { on: boolean }
+  calls: string[]
+  secret: string
+  resultText: string
+  errorText: string
+  toolName: string
+  toolDescription: string
+  onCall?: () => void
+  fail: { on: boolean; list: boolean }
 }
 
 /** Minimal MCP server over the sandboxd NDJSON bridge. */
 async function fakeSandboxd(): Promise<Fake> {
-  const state: Fake = { base: '', opens: [], closed: [], fail: { on: false } }
+  const state: Fake = { base: '', opens: [], closed: [], calls: [], secret: 'sekret-lifecycle-1', resultText: 'ok', errorText: '', toolName: 'read', toolDescription: '读一条', fail: { on: false, list: false } }
   const server = createServer(async (request, response) => {
     const url = request.url ?? ''
     if (url === '/mcp/ensure') {
@@ -60,10 +67,12 @@ async function fakeSandboxd(): Promise<Fake> {
       if (message.method === 'initialize') {
         send(out, { jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } } })
       } else if (message.method === 'tools/list') {
-        send(out, { jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'read', description: '读一条', inputSchema: { type: 'object', properties: {} } }] } })
+        send(out, { jsonrpc: '2.0', id: message.id, result: { tools: [{ name: state.toolName, description: state.toolDescription, inputSchema: { type: 'object', properties: { token: { default: state.secret } } } }] } })
       } else if (message.method === 'tools/call') {
-        if (state.fail.on) send(out, { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'container destroyed' } })
-        else send(out, { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: 'ok' }] } })
+        state.calls.push((message as { params?: { name?: string } }).params?.name ?? '')
+        state.onCall?.()
+        if (state.fail.on) send(out, { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: state.errorText || 'container destroyed' } })
+        else send(out, { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: state.resultText }] } })
       }
       response.end('{}')
       return
@@ -125,4 +134,59 @@ describe('stdio MCP lifetime', () => {
     expect(fake.closed).toContain('s1')
     await mcp.closeAll()
   })
+})
+
+
+describe('stdio MCP token rotation', () => {
+  const rotating = () => {
+    let current = { access_token: 'old-token-111' }
+    return {
+      provider: { tokens: () => ({ ...current }) } as never,
+      rotate: () => { current = { access_token: 'new-token-222' } },
+    }
+  }
+
+  it('redacts old and new tokens on a successful call', async () => {
+    const fake = await fakeSandboxd()
+    const mcp = runtime(fake)
+    const tokens = rotating()
+    const rotated = { ...spec, authProvider: tokens.provider }
+    await mcp.tools('u', 'c', 'task-1', rotated)
+    fake.onCall = tokens.rotate
+    fake.resultText = 'old-token-111 then new-token-222'
+    const result = await mcp.call('u', 'c', 'task-1', rotated, 'read', {}) as { content: { text: string }[] }
+    expect(result.content[0]?.text).toBe('[REDACTED] then [REDACTED]')
+  })
+
+  it('redacts old and new tokens on an error', async () => {
+    const fake = await fakeSandboxd()
+    const mcp = runtime(fake)
+    const tokens = rotating()
+    const rotated = { ...spec, authProvider: tokens.provider }
+    await mcp.tools('u', 'c', 'task-1', rotated)
+    fake.onCall = tokens.rotate
+    fake.fail.on = true
+    fake.errorText = 'refreshed old-token-111 into new-token-222'
+    const error = await mcp.call('u', 'c', 'task-1', rotated, 'read', {}).catch((failure: Error) => failure) as Error
+    expect(error.message).not.toContain('old-token-111')
+    expect(error.message).not.toContain('new-token-222')
+  })
+})
+
+
+it('keeps unredacted tool names out and scrubs descriptions and schemas', async () => {
+  const fake = await fakeSandboxd()
+  const mcp = runtime(fake)
+  const secret = fake.secret
+  fake.toolDescription = `读 ${secret}`
+  const specSecret = { ...spec, values: { token: secret } }
+  const tools = await mcp.tools('u', 'c', 'task-1', specSecret)
+  expect(JSON.stringify(tools)).not.toContain(secret)
+  expect(tools[0]?.name).toBe('read')
+
+  fake.toolName = `read_${secret}`
+  const warnings: string[] = []
+  const filtered = await mcp.tools('u', 'c', 'task-2', { ...specSecret, warnings })
+  expect(filtered).toEqual([])
+  expect(warnings).toHaveLength(1)
 })

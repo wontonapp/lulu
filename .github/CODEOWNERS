@@ -6,11 +6,15 @@
 /apps/api/src/groups/ @geraldpeng6
 /apps/api/src/wechat/ @geraldpeng6
 /apps/api/src/outbound/ @geraldpeng6
+/apps/api/src/channels/ @geraldpeng6
+/apps/api/src/feishu/ @geraldpeng6
+/apps/api/src/wecom/ @geraldpeng6
 /apps/web/src/features/chat/ @geraldpeng6
 /apps/web/src/features/friends/ @geraldpeng6
 /apps/web/src/features/groups/ @geraldpeng6
 /apps/web/src/features/agents/ @geraldpeng6
 /apps/api/src/connectors/ @geraldpeng6
+/apps/sandboxd/ @geraldpeng6
 /apps/api/src/connect/ @geraldpeng6
 /apps/web/src/features/connect/ @geraldpeng6
 /apps/api/src/pages/ @geraldpeng6

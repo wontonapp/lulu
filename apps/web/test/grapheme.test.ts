@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { firstGrapheme } from '../src/features/groups/group-avatar'
+import { firstGrapheme } from '../src/lib/initials'
 
 describe('firstGrapheme', () => {
   it('keeps an emoji and a surrogate pair whole', () => {

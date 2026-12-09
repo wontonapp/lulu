@@ -2,10 +2,10 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#f5f6f8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#ffffff" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="description" content="噜噜 · 内网 Agent 工作台" />
+    <meta name="description" content="噜噜 · 自己的 AI 伙伴" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="噜噜" />
@@ -21,12 +21,14 @@
     </script>
     <style>
       /* First paint only: the module graph may take seconds on a cold cache. */
-      html { background: #f5f6f8; color: #4b5563; }
-      html.dark { background: #15161a; color: #9ca3af; }
+      html { background: #ffffff; color: #4b5563; }
+      html.dark { background: #0d0e11; color: #9ca3af; }
       #boot { position: fixed; inset: 0; display: grid; place-items: center; }
       #boot > span { display: flex; align-items: center; gap: 12px; animation: boot-blink 1.6s steps(1, end) infinite; }
       #boot svg { display: block; }
       @keyframes boot-blink { 50% { opacity: 0.45; } }
+      .boot-fail { position: absolute; top: calc(50% + 28px); display: flex; align-items: center; gap: 10px; font: 14px/1.5 system-ui; }
+      .boot-fail button { border: 1px solid currentColor; border-radius: 999px; padding: 3px 12px; background: none; color: inherit; font: inherit; }
       @media (prefers-reduced-motion: reduce) { #boot > span { animation: none; } }
     </style>
   </head>
@@ -42,5 +44,74 @@
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      // Packet loss can lose an entry chunk before the app boots. Retry twice on
+      // the entry script's own error, then leave a static way out. Without
+      // sessionStorage there is no loop guard, so show the way out directly.
+      ;(function () {
+        var key = 'atelier.boot-retry'
+        var entry = document.querySelector('script[type="module"][src]')
+        var done = false
+        var failed = false
+        function ready() {
+          return document.documentElement.dataset.appReady === '1'
+        }
+        function fail() {
+          if (ready() || done) return
+          var box = document.getElementById('boot') || document.getElementById('root')
+          if (!box || box.querySelector('.boot-fail')) return
+          box.insertAdjacentHTML(
+            'beforeend',
+            '<p class="boot-fail">' +
+              (navigator.onLine ? '页面没加载出来' : '网络断开了，联网后自动重试') +
+              ' <button onclick="location.reload()">重试</button></p>',
+          )
+        }
+        function retry() {
+          if (ready()) {
+            done = true
+            try {
+              sessionStorage.removeItem(key)
+            } catch (error) {
+              // ignore
+            }
+            return
+          }
+          if (document.visibilityState !== 'visible') {
+            failed = true
+            return
+          }
+          failed = false
+          if (!navigator.onLine) {
+            fail()
+            return
+          }
+          var tries
+          try {
+            tries = Number(sessionStorage.getItem(key) || 0)
+          } catch (error) {
+            fail()
+            return
+          }
+          if (tries >= 2) {
+            fail()
+            return
+          }
+          try {
+            sessionStorage.setItem(key, String(tries + 1))
+          } catch (error) {
+            fail()
+            return
+          }
+          location.reload()
+        }
+        if (entry) entry.addEventListener('error', function () { window.setTimeout(retry, 150) })
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible' && failed && !ready()) retry()
+        })
+        window.addEventListener('online', function () { if (!ready()) location.reload() })
+        window.setTimeout(retry, 16_000)
+      })()
+    </script>
   </body>
 </html>

@@ -1,5 +1,6 @@
-import { useQueryClient } from '@tanstack/react-query'
-import { BookmarkPlus, CalendarClock, Eye, Folders, Gift, Hand, Menu, MoreHorizontal, PanelLeftOpen, PanelRightClose, PanelRightOpen, Play, Trash } from '@/components/icons'
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { BookmarkPlus, Brain, BrainRow, CalendarClock, Eye, Folders, Gift, Hand, Menu, MoreHorizontal, PanelLeftOpen, PanelRightClose, PanelRightOpen, Play, Trash } from '@/components/icons'
+import { Switch } from '@/components/ui/switch'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import type { PanelImperativeHandle } from 'react-resizable-panels'
@@ -8,8 +9,9 @@ import { toast } from 'sonner'
 import { Mark } from '@/components/brand'
 import { DesktopLayout } from '@/components/desktop-layout'
 import { ErrorState } from '@/components/error-state'
-import { Retryable } from '@/components/lazy-route'
+import { Retryable } from '@/lib/retryable'
 import { StatusLabel } from '@/components/status'
+import { BackButton, BAR_BUTTON, BAR_PILL, BAR_SUBTITLE, BAR_TITLE, FloatingBar } from '@/components/page-header'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -22,39 +24,47 @@ import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useMe } from '@/features/auth/session'
 import { AskDock } from '@/features/chat/ask-dock'
+import { chatHint, chatPhase } from '@/features/chat/composer-actions'
 import { PinnedPlan } from '@/features/chat/pinned-plan'
 import { Thread } from '@/features/chat/thread'
+import { rememberRead, scheduleRead, takeRead } from '@/features/chat/deferred-read'
 import { ProjectIcon } from '@/features/projects/project-icon'
 import { TaskContext, type Surface, type TaskContextValue } from '@/features/chat/task-context'
 import { followedSurface, type Followed } from '@/features/computer/follow'
-import { timeAt, timelineModel, workedUntil } from '@/features/computer/timeline-model'
 import { ShareDialog } from '@/features/share/share-dialog'
 import { useBackgroundTaskToasts } from '@/features/tasks/finish-toasts'
 import { AgentRail } from '@/features/agents/agent-rail'
 import { clearSideChat, startSideChat } from '@/features/agents/open-side'
 import { useAgent, useAgentActivity, useAgentChats, overviewKey } from '@/features/agents/data'
-import { activityTarget, activityText, agentStateFrom, sideChatName, type AgentState, type ToolCategory } from '@/features/agents/model'
+import { agentStateFrom, sideChatName, type AgentState } from '@/features/agents/model'
 import { AgentStage } from '@/features/agents/avatar'
+import { usePetPlayback } from '@/features/agents/pet-playback'
 import { usePets } from '@/features/pets/data'
 import { usePetTap } from '@/features/pets/sound'
 import { SaveTemplateDialog } from '@/features/templates/save-template-dialog'
 import { TemplateCards } from '@/features/templates/template-cards'
 import { useUseTemplate } from '@/features/templates/data'
 import { ScheduleDialog } from '@/features/scheduled/schedule-dialog'
+import { useProfile } from '@/features/settings/data'
+import { followUpProvider } from '@/features/suggest/composer/followup-provider'
+import { historyProvider } from '@/features/suggest/composer/history-provider'
+import { rememberHistory } from '@/features/suggest/composer/history-store'
+import { FollowUpChips } from '@/features/suggest/followup/followup-chips'
+import { useFollowUps } from '@/features/suggest/followup/store'
+import { trackSuggestion } from '@/features/suggest/telemetry'
+import type { SuggestContext } from '@/features/suggest/types'
 import { WorkspaceDeleteDialog } from './workspace-delete-dialog'
 import { WorkspaceMobile } from './workspace-mobile'
-import { useBrowserNotifications, useNotifications } from '@/features/notifications/data'
 import {
   tasksKey,
   uploadToTask,
   useDeleteTask,
   useProjects,
   useTaskAction,
-  useTaskDetail,
+  useConfirmRead,
   useTasks,
+  useUnreadAnchor,
   useWarmTask,
-  useUnreadBoundary,
-  type UnreadBoundary,
 } from '@/features/tasks/queries'
 import { useIsMobile } from '@/hooks/use-media'
 import { useTyping } from '@/hooks/use-typing'
@@ -64,15 +74,17 @@ import { startDirect } from '@/lib/direct'
 import { api, isApiError } from '@/lib/api'
 import { setComputerOpen, useComputerOpen } from '@/lib/computer-pref'
 import { useShowToolDetails } from '@/lib/display-prefs'
+import { useCacheVerified, useRestoringGate, persister } from '@/lib/query-cache'
 import { describeError } from '@/lib/errors'
-import { newClientId } from '@/lib/pending-send'
+import { newClientId, type SendResult } from '@/lib/pending-send'
+import { chatBody } from '@/lib/send-message'
 import { formatDuration } from '@/lib/format'
 import { MAX_PICKS, pickLabel, picksBlock, type PreviewPick } from '@/lib/pick'
 import { stoppedSteps } from '@/lib/stopped'
 import { foldEvents } from '@/lib/task-view'
-import { toThreadMessages } from '@/lib/thread-messages'
+import { toStoredMessages, toThreadMessages } from '@/lib/thread-messages'
 import { uploadMissing } from '@/lib/upload'
-import { taskTitle, type TaskStatus, type Template } from '@/lib/types'
+import { taskTitle, type TaskDetail, type TaskStatus, type Template } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 import { StatusBanner } from './status-banner'
@@ -81,7 +93,7 @@ const loadComputerPanel = () => import('@/features/computer/computer-panel').the
 
 type MobileTab = 'tasks' | 'chat' | 'computer' | 'pets'
 
-const SURFACE_HINT: Record<Surface, string> = { terminal: '终端', browser: '浏览器', files: '文件', preview: '预览' }
+const SURFACE_HINT: Record<Surface, string> = { terminal: '运行记录', browser: '浏览器', files: '文件', preview: '预览' }
 /** Nothing new for this long while running means the stream lost events. */
 const LIVE_STALE_MS = 30_000
 export function WorkspacePage() {
@@ -98,25 +110,42 @@ export function WorkspacePage() {
   const tasks = useTasks()
   const me = useMe()
   const projects = useProjects()
+  const restoring = useRestoringGate()
+  const verified = useCacheVerified()
+  const blocked = restoring || !verified
+  // One paged source for the row and the messages; a side chat waits for its
+  // read mark so peeking does not move it.
+  const detail = useInfiniteQuery({
+    queryKey: ['task-messages', liveId],
+    enabled: !!liveId && !blocked,
+    initialPageParam: 0,
+    getNextPageParam: (last: TaskDetail) => (last.messages && last.messages.length >= 100 ? last.messages[0]?.seq : undefined),
+    queryFn: ({ pageParam }) =>
+      api<TaskDetail>(`/api/tasks/${encodeURIComponent(liveId!)}`, {
+        query: pageParam === 0 ? {} : { before: String(pageParam), limit: '100' },
+      }),
+  })
+  const page = detail.data?.pages[0]
+  useWarmTask(liveId, !blocked)
   // Status queries are the truth after a reconnect, a wake-up, or a watchdog;
   // the stream only fills in the detail.
   const syncStatus = useCallback(() => {
     if (!liveId) return
     void client.invalidateQueries({ queryKey: ['task', liveId] })
+    void client.invalidateQueries({ queryKey: ['task-messages', liveId] })
     void client.invalidateQueries({ queryKey: tasksKey })
     void client.invalidateQueries({ queryKey: overviewKey })
   }, [client, liveId])
-  const stream = useTaskStream(liveId, { onSync: syncStatus })
+  const stream = useTaskStream(liveId, { onSync: syncStatus, from: page?.liveFrom ?? null })
   useEffect(() => {
     if (liveId) clearSideChat(liveId)
   }, [liveId])
   const action = useTaskAction()
   const deleteTask = useDeleteTask()
   const useTemplate = useUseTemplate()
-  const notifications = useNotifications()
-  const agent = useAgent()
-  const chats = useAgentChats()
-  const pets = usePets()
+  const agent = useAgent(verified)
+  const chats = useAgentChats(verified)
+  const pets = usePets(verified)
 
   const [search] = useSearchParams()
   const [newTaskProjectId, setNewTaskProjectId] = useState<string | null>(search.get('project'))
@@ -135,17 +164,15 @@ export function WorkspacePage() {
   const [slot, setSlot] = useState<{ title: string; files: File[] } | null>(null)
   const [sendProgress, setSendProgress] = useState<{ done: number; total: number; name: string } | null>(null)
   const sentUploads = useRef(new Map<File, string>())
-  const sendingRef = useRef(false)
   const [saveTemplateOpen, setSaveTemplateOpen] = useState(false)
   const [scheduleOpen, setScheduleOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const leftRef = useRef<PanelImperativeHandle | null>(null)
   const rightRef = useRef<PanelImperativeHandle | null>(null)
 
-  useBrowserNotifications(notifications.data?.notifications, liveId, (id) => navigate(`/t/${id}`))
   useEffect(() => {
-    void startDirect()
-  }, [])
+    if (verified) void startDirect()
+  }, [verified])
   // Phones start on the chat tab; the terminal/files bundle only loads when the
   // computer tab is first opened.
   useEffect(() => {
@@ -192,25 +219,108 @@ export function WorkspacePage() {
   const turnCount = view.turns.filter((turn) => turn.user).length
   const attachmentCount = view.turns.reduce((count, turn) => count + (turn.user?.attachments.length ?? 0), 0)
   const task = tasks.data?.find((t) => t.id === liveId) ?? null
-  const boundary = useUnreadBoundary<UnreadBoundary>(liveId ?? '', async () => api<UnreadBoundary>(`/api/tasks/${encodeURIComponent(liveId ?? '')}?peek=1`), sideRoute && !!liveId)
-  const detail = useTaskDetail(liveId, sideRoute ? (boundary?.readAt ?? null) : null, sideRoute ? boundary !== null : true)
-  useWarmTask(liveId)
-  const serverTask = detail.data?.task ?? task
+  const toggleMemory = (off: boolean): void => {
+    if (taskId === null || creating) return
+    void api(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'PATCH', body: { memoryOff: off } })
+      .then(async () => {
+        await Promise.all([
+          client.invalidateQueries({ queryKey: ['task-messages', taskId] }),
+          client.invalidateQueries({ queryKey: ['task', taskId] }),
+          client.invalidateQueries({ queryKey: ['tasks'] }),
+        ])
+      })
+      .catch((failure: unknown) => toast.error(describeError(failure).title, { description: describeError(failure).hint }))
+  }
+  const anchor = useUnreadAnchor(`${sideRoute ? 'side' : 'task'}:${liveId}`, page, detail.dataUpdatedAt)
+  const confirm = useConfirmRead(liveId, [['task-messages', liveId], tasksKey, overviewKey], verified)
+  // On a wide screen the open rail shows the row beside the chat; leave its
+  // badge alone until the rail is collapsed or the reader leaves the chat.
+  const folded = isMobile || leftCollapsed
+  const sendRead = useCallback((id: string, seq: number) => {
+    if (!persister.verified()) {
+      rememberRead(id, seq)
+      scheduleRead(id, 500, (value) => sendRef.current(id, value))
+      return
+    }
+    void api(`/api/tasks/${encodeURIComponent(id)}/read`, { method: 'POST', body: { seq } })
+      .then(() => {
+        void client.invalidateQueries({ queryKey: tasksKey })
+        void client.invalidateQueries({ queryKey: overviewKey })
+      })
+      .catch(() => undefined)
+  }, [client])
+  const sendRef = useRef(sendRead)
+  sendRef.current = sendRead
+  const confirmSeen = useCallback((seq: number) => {
+    if (!liveId) return
+    if (folded && persister.verified()) confirm(seq)
+    else rememberRead(liveId, seq)
+  }, [confirm, folded, liveId])
+  // The rail stays open beside the chat, so leaving a row would otherwise clear
+  // its unread badge in the very list the reader is looking at. Hold the newest
+  // line seen and let a quick return cancel the send.
+  useEffect(() => {
+    const id = liveId
+    if (!id) return
+    const kept = takeRead(id)
+    if (kept !== undefined) rememberRead(id, kept)
+    return () => {
+      const seq = takeRead(id)
+      if (seq === undefined) return
+      rememberRead(id, seq)
+      scheduleRead(id, 1_000, (value) => sendRef.current(id, value))
+    }
+  }, [liveId])
+  useEffect(() => {
+    if (!liveId) return
+    const seq = takeRead(liveId)
+    if (seq === undefined) return
+    if (folded && verified) confirm(seq)
+    else rememberRead(liveId, seq)
+  }, [confirm, folded, liveId, verified])
+  // The unread jump pages back until the first unread message is loaded; the
+  // page data in the closure is stale after every fetch, so track the result.
+  const loadUnread = useCallback(async () => {
+    const wanted = anchor.firstUnreadId
+    if (!wanted) return
+    const found = (pages: TaskDetail[]): boolean => pages.some((entry) => (entry.messages ?? []).some((message) => message.id === wanted))
+    let pages = detail.data?.pages ?? []
+    let more = detail.hasNextPage
+    for (let attempt = 0; attempt < 200 && !found(pages) && more; attempt += 1) {
+      const next = await detail.fetchNextPage()
+      if (next.isError) throw next.error
+      pages = next.data?.pages ?? pages
+      more = next.hasNextPage
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    }
+    if (!found(pages)) throw new Error('未读消息没加载出来')
+  }, [anchor.firstUnreadId, detail])
+  const serverTask = page?.task ?? task
   // A fresh side chat starts as a finished task row with no events; claiming
   // "已完成" before anything ran reads wrong.
-  const hasRun = view.lastSeq > 0
+  const hasRun = view.lastSeq > 0 || serverTask?.status !== 'done' || (page?.liveFrom ?? 0) > 0 || (page?.messages?.length ?? 0) > 0
   // The row is the truth; events only win while they are newer than it. A
   // round that ended while the stream was away leaves the fold on "running"
   // with no terminal event of its own.
   const serverAt = serverTask?.updatedAt ? Date.parse(serverTask.updatedAt) : 0
   const eventAt = view.lastTs ? Date.parse(view.lastTs) : 0
-  const status: TaskStatus | null = hasRun
-    ? view.status && eventAt > serverAt
-      ? view.status
-      : ((serverTask?.status ?? null) as TaskStatus | null) ?? view.status
-    : null
+  // A side chat is created as a finished row before anything ran; only the row
+  // finishing for real, a message or an event makes the label true.
+  const fresh = serverTask?.status === 'done' && !serverTask.finishedAt && view.lastSeq === 0 && (page?.liveFrom ?? 0) === 0 && (page?.messages?.length ?? 0) === 0
+  const status: TaskStatus | null = fresh ? null : view.status && eventAt > serverAt ? view.status : ((serverTask?.status ?? null) as TaskStatus | null)
+  const errorCategory = view.failure?.category ?? (typeof serverTask?.error === 'object' ? serverTask.error?.category ?? null : null)
+  const shownView = useMemo(() => {
+    if (view.failure || status !== 'failed' || typeof serverTask?.error !== 'object' || !serverTask.error?.message) return view
+    const failure = {
+      message: serverTask.error.message,
+      category: serverTask.error.category,
+      ...(serverTask.error.message.match(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/)?.[0] ? { resetsAt: serverTask.error.message.match(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/)![0] } : {}),
+    }
+    return { ...view, failure, turns: [...view.turns, { id: 'stored-failure', ts: new Date().toISOString(), user: null, parts: [{ kind: 'error' as const, ...failure }] }] }
+  }, [view, status, serverTask])
   const liveTask = status === 'running' || status === 'queued' || status === 'waiting_user'
-  const working = status === 'running' || status === 'queued' || status === 'waiting_user'
+  // Waiting for an answer is not work: no stop, and the box asks for the answer instead.
+  const working = status === 'running' || status === 'queued'
   // A queued task has not started thinking; the queue banner says what is happening.
   const running = !replaying && (status === 'running' || status === 'queued')
   const thinking = running && status !== 'queued'
@@ -234,41 +344,29 @@ export function WorkspacePage() {
       ? 'working'
       : ((activityData?.state as AgentState | undefined) ?? agentStateFrom(status, agent.data?.state as AgentState | undefined))
   const showDetails = useShowToolDetails()
-  // Process headers report worked time, the same slices the replay clock uses.
-  const turnDurations = useMemo(() => {
-    if (stream.events.length === 0) return []
-    const windows = timelineModel(stream.events, [], Date.now()).windows
-    const endOf = (index: number): number => view.turns[index + 1]?.user?.seq ?? stream.view.lastSeq
-    return view.turns.map((turn, index) => {
-      const seqs = turn.parts.map((part) => (part.kind === 'tool' ? view.tools[part.callId]?.seq : part.kind === 'text' ? part.seq : undefined)).filter((seq): seq is number => typeof seq === 'number')
-      const start = Math.min(turn.user?.seq ?? Number.POSITIVE_INFINITY, ...seqs)
-      if (!Number.isFinite(start)) return 0
-      return Math.max(0, workedUntil(windows, timeAt(stream.events, endOf(index))) - workedUntil(windows, timeAt(stream.events, start)))
-    })
-    // view.tools is stable per event batch.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, stream.events, stream.view.lastSeq])
-  const messages = useMemo(() => toThreadMessages(view, thinking, showDetails, turnDurations), [view, thinking, showDetails, turnDurations])
-  // The stream hydrates its own history; wait for it instead of paging again.
-  const viewRef = useRef(view)
-  viewRef.current = view
-  const streamStateRef = useRef(stream.state)
-  streamStateRef.current = stream.state
-  const loadUnread = useCallback(async () => {
-    const at = boundary?.firstUnreadAt ? Date.parse(boundary.firstUnreadAt) : Number.NaN
-    if (!Number.isFinite(at)) return
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      if (viewRef.current.turns.some((turn) => turn.parts.length > 0 && Date.parse(turn.ts) >= at)) return
-      if (streamStateRef.current !== 'loading') stream.resync()
-      await new Promise((resolve) => setTimeout(resolve, 120))
-    }
-    throw new Error('未读消息没加载出来')
-  }, [boundary?.firstUnreadAt, stream])
+  // Rounds before `liveFrom` are not replayed; their messages come from the
+  // table, newest page first and older pages as the reader scrolls up.
+  const stored = useMemo(() => {
+    const seen = new Set<string>()
+    const rows = [...(detail.data?.pages ?? [])].reverse().flatMap((entry) => [
+      ...(entry.messages ?? []).map((message) => ({ ...message, attachments: message.attachments ?? [], reactions: message.reactions ?? [] })),
+      ...(entry.bubbles ?? []).map((bubble) => ({ id: bubble.id, role: 'assistant' as const, text: bubble.text ?? '', attachments: [], reactions: [], createdAt: bubble.createdAt, seq: 0, roundId: bubble.roundId, channel: bubble.channel, ...(bubble.delivery ? { delivery: bubble.delivery } : {}), ...(bubble.deliverable ? { deliverable: bubble.deliverable } : {}) })),
+    ]).filter((row) => { if (seen.has(row.id)) return false; seen.add(row.id); return true }).sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    return rows
+  }, [detail.data])
+  const storedSeqs = useMemo(() => new Map(stored.map((row) => [row.id, row.seq])), [stored])
+  const messages = useMemo(
+    () => [...toStoredMessages(stored, view), ...toThreadMessages(shownView, thinking, showDetails, storedSeqs)],
+    [stored, storedSeqs, shownView, thinking, showDetails],
+  )
+  const loadOlder = (): void => {
+    if (detail.hasNextPage && !detail.isFetchingNextPage) void detail.fetchNextPage()
+  }
   const now = useNow(status === 'running', 1000)
   // The header uses the same name the sidebar shows, number included.
   const sideChat = (chats.data ?? []).find((chat) => chat.id === taskId)
   const title = creating
-    ? '新旁聊'
+    ? '新临时会话'
     : sideRoute
     ? (task?.title || sideChatName(sideChat, chats.data ?? []))
     : task
@@ -277,14 +375,17 @@ export function WorkspacePage() {
         ? taskTitle({ prompt: view.prompt, title: null })
         : ''
   const lastStep = activityData?.steps.at(-1)
-  const liveStep = lastStep ? activityText(lastStep.kind as ToolCategory, activityTarget(lastStep.target)) : null
+  const liveStep = lastStep?.title ?? null
   const activePet = pets.data?.find((one) => one.id === agent.data?.activePetId) ?? null
   const petTap = usePetTap(activePet?.clips ?? [])
+  const playback = usePetPlayback(view.clip, activePet?.clips ?? [], activePet?.unlocked ?? [])
   // The pets list is a second query; the overview row still names the pet
   // when that list is slow or broken, and either portrait beats an empty ring.
   const petPortrait = activePet?.portraitSmall ?? activePet?.portrait ?? agent.data?.pet?.portraitSmall ?? agent.data?.pet?.portrait ?? null
+  const petFallback = activePet?.portraitFallback ?? agent.data?.pet?.portraitFallback ?? null
+  const petTransparent = activePet?.transparentPortrait ?? agent.data?.pet?.transparentPortrait
   const petName = activePet?.name ?? agent.data?.pet?.name ?? '噜噜'
-  const pet = agent.data?.pet ? { name: agent.data.pet.name, portrait: agent.data.pet.portraitSmall ?? agent.data.pet.portrait ?? null } : null
+  const pet = agent.data?.pet ? { name: agent.data.pet.name, portrait: agent.data.pet.portraitSmall ?? agent.data.pet.portrait ?? null, portraitFallback: petFallback, transparentPortrait: petTransparent } : null
   const started = task?.createdAt ? Date.parse(task.createdAt) : view.firstTs ? Date.parse(view.firstTs) : null
   const ended = task?.finishedAt ? Date.parse(task.finishedAt) : status === 'running' ? now : view.lastTs ? Date.parse(view.lastTs) : null
   const elapsed = started && ended ? ended - started : null
@@ -361,7 +462,7 @@ export function WorkspacePage() {
     (pick: PreviewPick) => {
       setPicks((previous) => {
         if (previous.length >= MAX_PICKS) {
-          toast(`最多一次带 ${MAX_PICKS} 个元素`, { description: '先删掉一个再选' })
+          toast(`最多一次选 ${MAX_PICKS} 处`, { description: '先删掉一个再选' })
           return previous
         }
         return [...previous, pick]
@@ -373,11 +474,9 @@ export function WorkspacePage() {
   )
 
   const send = useCallback(
-    async (text: string, files: File[], clientId = newClientId()) => {
-      if (sendingRef.current) return
-      sendingRef.current = true
+    async (text: string, files: File[], clientId = newClientId(), typingNow?: boolean) => {
       let sent = false
-      const withPicks = picks.length > 0 ? `${text || '改一下选中的元素'}\n\n${picksBlock(picks)}` : text
+      const withPicks = picks.length > 0 ? `${text || '改一下选中的地方'}\n\n${picksBlock(picks)}` : text
       try {
         // A fresh side chat has no id yet; the page was already swapped.
         const targetId = liveId ?? (await startSideChat(navigate))
@@ -388,13 +487,12 @@ export function WorkspacePage() {
           async (file) => (await uploadToTask(targetId, [file]))[0],
           (done, total, name) => setSendProgress({ done, total, name }),
         )
-        await action.mutateAsync({ taskId: targetId, action: 'messages', body: { text: withPicks, typing: typing.recent(), ...(attachments.length ? { attachments } : {}) } })
-        typing(false)
+        const result = (await action.mutateAsync({ taskId: targetId, action: 'messages', body: chatBody(withPicks, clientId, typingNow ?? typing.recent(), attachments) })) as SendResult
         sent = true
+        return result
       } catch (failure) {
         throw failure
       } finally {
-        sendingRef.current = false
         setSendProgress(null)
         if (sent) {
           sentUploads.current.clear()
@@ -452,7 +550,7 @@ export function WorkspacePage() {
   const projectRole = task?.projectId ? projects.data?.find((project) => project.id === task.projectId)?.role ?? null : null
   const canSaveToProject = !!liveId && !!projectRole && projectRole !== 'read'
 
-  const canShare = !!liveId && (detail.data?.canEdit ?? (!projects.isPending && (task?.owner === me.data?.username || projectRole !== 'read')))
+  const canShare = !!liveId && (page?.canEdit ?? (!projects.isPending && (task?.owner === me.data?.username || projectRole !== 'read')))
   const ownerName = typeof task?.owner === 'string' ? task.owner : task?.owner?.username
   const canToMain = sideRoute && task?.kind !== 'task' && (ownerName === undefined || ownerName === me.data?.username)
   const context: TaskContextValue = useMemo(
@@ -474,10 +572,28 @@ export function WorkspacePage() {
         }
       },
       canToMain,
+      retryDelivery: async (roundId: string) => {
+        if (!liveId) return
+        try {
+          await api(`/api/tasks/${encodeURIComponent(liveId)}/rounds/${encodeURIComponent(roundId)}/retry`, { method: 'POST', body: {} })
+          await detail.refetch()
+        } catch (failure) {
+          const copy = describeError(failure)
+          toast.error(copy.title, { description: copy.hint })
+        }
+      },
       openSurface,
       answer: async (text: string) => {
         if (!liveId) return
         await action.mutateAsync({ taskId: liveId, action: 'messages', body: { text } })
+      },
+      install: async (item: { source: string; ref: string }, proposalId: string): Promise<string> => {
+        if (!liveId) throw new Error('还没有对话')
+        const result = await api<{ text: string }>(`/api/connectors/catalog/proposals/${encodeURIComponent(proposalId)}/confirm`, {
+          method: 'POST',
+          body: { source: item.source, ref: item.ref, taskId: liveId },
+        })
+        return result.text
       },
       saveToProject: async (deliverableId: string) => {
         if (!liveId) return
@@ -494,9 +610,10 @@ export function WorkspacePage() {
       },
       pet,
       mintPreview: async () => {
-        if (!liveId) return false
+        const pageId = view.preview?.pageId
+        if (!pageId) return false
         try {
-          const minted = await api<{ url: string }>(`/api/tasks/${encodeURIComponent(liveId)}/preview`, { method: 'POST', body: {} })
+          const minted = await api<{ url: string }>(`/api/pages/${encodeURIComponent(pageId)}/preview`, { method: 'POST', body: { file: view.preview?.path } })
           window.open(minted.url, '_blank', 'noopener')
           return true
         } catch (failure) {
@@ -511,15 +628,31 @@ export function WorkspacePage() {
 
   // A new side chat has no id yet; both states ask for something else.
   const sideIdle = sideRoute && !hasRun
-  const placeholder = sideIdle
-    ? `让${pet?.name ?? '它'}另外做件事`
-    : !liveId
-      ? isMobile ? '说点什么' : '说点什么，或者让我帮你做'
-    : status === 'waiting_user'
-      ? '回答噜噜的问题'
-      : working
-        ? isMobile ? '插话或追问' : '插话或追问，噜噜下一步就会看到'
-        : isMobile ? '继续追问' : '继续追问，会在同一个工作区接着做'
+  const placeholder = chatHint(chatPhase({ working, asking: status === 'waiting_user', fresh: sideIdle }), `让${pet?.name ?? '它'}另外做件事`)
+
+  const profile = useProfile()
+  const followUps = useFollowUps(stream.events, page?.followUps)
+  const lastUserText = view.turns.at(-1)?.user?.text
+  useEffect(() => {
+    if (!followUps || profile.data?.profile?.suggestFollowups !== true) return
+    trackSuggestion('followup', 'shown', isMobile ? 'mobile' : 'desktop')
+  }, [followUps?.roundId, profile.data?.profile?.suggestFollowups, isMobile])
+  const suggestContext = useMemo(
+    (): Omit<SuggestContext, 'text' | 'cursor' | 'isMobile'> => ({
+      chatId: liveId,
+      chatKind: sideRoute ? 'side' : task?.kind === 'task' ? 'task' : 'main',
+      projectId: task?.projectId ?? null,
+      ...(lastUserText ? { lastUserMessage: lastUserText } : {}),
+    }),
+    [liveId, sideRoute, task?.kind, task?.projectId, lastUserText],
+  )
+  const suggestHistory = profile.data?.profile?.suggestHistory !== false
+  const suggestionProviders = useMemo(() => {
+    const list = []
+    if (profile.data?.profile?.suggestFollowups === true && followUps) list.push(followUpProvider(() => followUps.items))
+    if (suggestHistory && me.data?.id) list.push(historyProvider(me.data.id))
+    return list
+  }, [followUps, me.data?.id, profile.data?.profile?.suggestFollowups, suggestHistory])
 
   const asking = !replaying && status === 'waiting_user' && view.ask && !view.ask.answered ? view.ask : null
   const banner = (
@@ -544,8 +677,10 @@ export function WorkspacePage() {
           questionId={asking.questionId}
           question={asking.question}
           options={asking.options}
+          recommend={asking.recommend}
           mobile={isMobile}
           onAnswer={context.answer}
+          onInstall={context.install}
         />
       )}
     </>
@@ -555,48 +690,60 @@ export function WorkspacePage() {
     liveId && stream.state === 'failed' && stream.error && ['not_found', 'forbidden'].includes(stream.error.code) ? stream.error : null
 
   const chat = (
-    <div className="flex h-full min-h-0 flex-col bg-background">
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b px-3">
+    <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <FloatingBar>
+        <BackButton />
         {!isMobile && leftCollapsed && (
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon" className="size-7 text-muted-foreground" onClick={() => leftRef.current?.expand()} aria-label="展开任务栏">
+              <button type="button" className={BAR_BUTTON} onClick={() => leftRef.current?.expand()} aria-label="展开侧栏">
                 <PanelLeftOpen />
-              </Button>
+              </button>
             </TooltipTrigger>
-            <TooltipContent>展开任务栏</TooltipContent>
+            <TooltipContent>展开侧栏</TooltipContent>
           </Tooltip>
         )}
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {(activePet || agent.data?.pet) && (
             <AgentStage
-              clip={petTap.clip}
-              mode={petTap.clip ? 'once' : 'loop'}
+              clip={petTap.clip ?? playback.clip}
+              mode={petTap.clip ? 'once' : playback.mode}
+              motion={playback.motion}
               portrait={petPortrait}
+              fallback={petFallback}
+              transparent={petTransparent}
               name={petName}
               compact
               onTap={petTap.tap}
-              token={petTap.token}
-              onClipEnd={petTap.end}
-              className="size-8 rounded-full"
+              token={petTap.clip ? petTap.token : playback.token}
+              now={petTap.clip !== null}
+              onClipEnd={() => { if (petTap.clip) petTap.end(); else playback.ended() }}
+              className="size-9 rounded-full"
             />
           )}
           <span className="flex min-w-0 flex-1 flex-col">
-            <h1 className="truncate text-sm font-medium">{taskId ? title || '…' : '新任务'}</h1>
-            {liveStep && <span className="truncate text-[11px] text-muted-foreground">{liveStep}</span>}
+            <span className="flex min-w-0 items-center gap-1">
+              <h1 className={BAR_TITLE}>{taskId ? title || '…' : '新对话'}</h1>
+              {taskId && serverTask?.memoryOff === true && (
+                <Button variant="ghost" size="icon" className="tap relative size-6 shrink-0" onClick={() => toggleMemory(false)} aria-label="记忆已关，点一下恢复记忆">
+                  <Brain className="size-4" />
+                </Button>
+              )}
+            </span>
+            {liveStep && <span className={BAR_SUBTITLE}>{liveStep}</span>}
           </span>
-          {taskId && <StatusLabel status={status} className="hidden shrink-0 sm:inline-flex" />}
+          {taskId && <StatusLabel status={status} errorCategory={errorCategory} className="hidden shrink-0 sm:inline-flex" />}
           {taskId && view.takeover.active && (
             <span className="flex shrink-0 items-center gap-1 text-[11px] text-info">
               <Hand className="size-3" /> 你在操作浏览器
             </span>
           )}
-          {taskId && hasRun && elapsed !== null && elapsed > 0 && (
+          {taskId && !sideRoute && hasRun && elapsed !== null && elapsed > 0 && (
             <span className="hidden shrink-0 font-mono text-[11px] text-muted-foreground sm:inline">{formatDuration(elapsed)}</span>
           )}
-          {taskId && (stream.state === 'reconnecting' || stream.state === 'updating') && (
+          {taskId && stream.state === 'updating' && (
             <span className="flex shrink-0 items-center gap-1 text-[11px] text-info">
-              <Spinner className="size-3" /> {stream.state === 'updating' ? '更新中' : '重连中'}
+              <Spinner className="size-3" /> 更新中
             </span>
           )}
         </div>
@@ -604,7 +751,7 @@ export function WorkspacePage() {
           <Button
             variant="outline"
             size="sm"
-            className="h-7 max-w-44 shrink-0 gap-1.5 rounded-full px-2.5 text-[11px] font-normal"
+            className={cn(BAR_PILL, 'max-w-44 shrink-0 gap-1.5 text-xs font-normal')}
             onClick={() => openSurface(hint.surface, hint.path ?? undefined)}
           >
             <Eye className="size-3.5" />
@@ -612,18 +759,17 @@ export function WorkspacePage() {
           </Button>
         )}
         {isMobile && (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-9 shrink-0 text-muted-foreground"
+          <button
+            type="button"
+            className={BAR_BUTTON}
             onClick={() => {
               setComputerMounted(true)
               setMobileTab('computer')
             }}
             aria-label="电脑"
           >
-            <Folders className="size-4" />
-          </Button>
+            <Folders />
+          </button>
         )}
         {canShare && liveId && (
           <div className="hidden sm:block">
@@ -633,14 +779,25 @@ export function WorkspacePage() {
         {taskId && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon" className="size-8" aria-label="更多">
+              <button type="button" className={BAR_BUTTON} aria-label="更多">
                 <MoreHorizontal />
-              </Button>
+              </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {(status === 'failed' || status === 'interrupted' || status === 'cancelled') && (
                 <DropdownMenuItem onSelect={() => void resume()}>
-                  <Play /> 继续任务
+                  <Play /> 继续
+                </DropdownMenuItem>
+              )}
+              {serverTask?.mine === true && serverTask.projectId == null && serverTask.kind !== 'cobuild' && (
+                <DropdownMenuItem
+                  onSelect={(event) => {
+                    event.preventDefault()
+                    toggleMemory(serverTask.memoryOff !== true)
+                  }}
+                >
+                  <BrainRow /> 不用记忆
+                  <Switch className="pointer-events-none ml-auto" size="sm" checked={serverTask.memoryOff === true} aria-hidden tabIndex={-1} />
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem onSelect={() => setScheduleOpen(true)}>
@@ -650,7 +807,7 @@ export function WorkspacePage() {
                 <BookmarkPlus /> 存为模板
               </DropdownMenuItem>
               <DropdownMenuItem className="text-destructive focus:text-destructive" onSelect={() => setDeleteOpen(true)}>
-                <Trash /> 删除任务
+                <Trash /> {sideRoute ? '删除临时会话' : '删除这段对话'}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -658,10 +815,9 @@ export function WorkspacePage() {
         {!isMobile && (
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-7 text-muted-foreground"
+              <button
+                type="button"
+                className={BAR_BUTTON}
                 onClick={() => {
                   const next = !computerOpen
                   setComputerOpen(next)
@@ -670,12 +826,12 @@ export function WorkspacePage() {
                 aria-label={computerOpen ? '收起电脑面板' : '展开电脑面板'}
               >
                 {computerOpen ? <PanelRightClose /> : <PanelRightOpen />}
-              </Button>
+              </button>
             </TooltipTrigger>
             <TooltipContent>{computerOpen ? '收起噜噜的电脑' : '展开噜噜的电脑'}</TooltipContent>
           </Tooltip>
         )}
-      </header>
+      </FloatingBar>
       <WorkspaceDeleteDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
@@ -688,7 +844,7 @@ export function WorkspacePage() {
           deleteTask.mutate(liveId, {
             onSuccess: () => {
               toast.success('已删除')
-              navigate('/')
+              navigate('/', { replace: true })
             },
             onError: (error) => toast.error(describeError(error).title, { description: describeError(error).hint }),
           })
@@ -696,15 +852,20 @@ export function WorkspacePage() {
       />
       <div className="min-h-0 flex-1">
         {streamError ? (
-          <ErrorState error={streamError} onRetry={() => navigate('/')} />
-        ) : liveId && stream.state === 'loading' && messages.length === 0 ? (
+          <ErrorState error={streamError} onRetry={() => navigate('/')} className="pt-[calc(var(--top,var(--bar))+2.5rem)]" />
+        ) : liveId && !verified && messages.length === 0 ? (
           <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
             <Spinner /> 正在载入任务…
+          </div>
+        ) : liveId && stream.state === 'loading' && messages.length === 0 && detail.isPending ? (
+          <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
+            <Spinner /> 正在载入…
           </div>
         ) : (
           <TaskContext.Provider value={context}>
             <Thread
               key={sideRoute ? 'side' : (taskId ?? 'new')}
+              scene={sideRoute ? 'side_chat' : 'main_chat'}
               messages={messages}
               working={!replaying && working}
               readOnly={replaying}
@@ -715,10 +876,41 @@ export function WorkspacePage() {
               autoFocus={!isMobile}
               draftKey={liveId ?? 'new'}
               sendProgress={sendProgress}
-              unread={sideRoute ? (boundary?.unread ?? 0) : 0}
-              firstUnreadAt={sideRoute ? (boundary?.firstUnreadAt ?? null) : null}
-              onLoadUnread={sideRoute ? loadUnread : undefined}
+              unread={anchor.unread}
+              firstUnreadId={anchor.firstUnreadId}
+              firstUnreadSeq={anchor.firstUnreadSeq ?? page?.firstUnreadSeq ?? null}
+              ready={!!page}
+              onLoadUnread={loadUnread}
+              onSeen={confirmSeen}
+              {...(cursor === null && detail.hasNextPage ? { onOlder: loadOlder } : {})}
+              fetchingOlder={detail.isFetchingNextPage}
               banner={banner}
+              suggestContext={suggestContext}
+              suggestionProviders={suggestionProviders}
+              onMessageSubmitted={(text) => {
+                if (!suggestHistory || !me.data?.id) return
+                void rememberHistory(me.data.id, {
+                  text,
+                  chatKind: suggestContext.chatKind,
+                  chatId: liveId,
+                  projectId: suggestContext.projectId,
+                  ...(lastUserText ? { prevText: lastUserText } : {}),
+                })
+              }}
+              renderLastAssistantFooter={(message) => {
+                if (profile.data?.profile?.suggestFollowups !== true || !followUps) return null
+                const roundId = (message.metadata as { custom?: { roundId?: unknown } } | undefined)?.custom?.roundId
+                if (typeof roundId !== 'string' || roundId !== followUps.roundId) return null
+                return (
+                  <FollowUpChips
+                    items={followUps.items}
+                    onPick={(prompt) => {
+                      trackSuggestion('followup', 'accepted', isMobile ? 'mobile' : 'desktop')
+                      setDraft({ text: prompt, seq: Date.now() })
+                    }}
+                  />
+                )
+              }}
               composerPicks={picks.map((pick, index) => ({
                 key: `${pick.selector}-${index}`,
                 label: pickLabel(pick),
@@ -750,16 +942,17 @@ export function WorkspacePage() {
               }
               {...(sideRoute && messages.length === 0
                 ? {
+                    lowerEmpty: true,
                     empty: (
-                      <div className="flex flex-col items-center gap-3 pb-2">
-                        <Mark className="size-9" />
+                      <div className="flex justify-center pb-2">
+                        <AgentStage clip={null} portrait={petPortrait} fallback={petFallback} transparent={petTransparent} name={petName} className="size-16 rounded-full" />
                       </div>
                     ),
                   }
                 : {})}
+              draft={draft}
               {...(!sideRoute
                 ? {
-                    draft,
                     slot: slot?.title ?? null,
                     slotFiles: slot?.files ?? [],
                     onSlotFiles: (files: File[]) => setSlot((prev) => (prev ? { ...prev, files } : prev)),
@@ -851,7 +1044,6 @@ export function WorkspacePage() {
         computer={computer}
         tab={mobileTab}
         onTab={setMobileTab}
-        active={location.state?.tab === 'me' ? 'me' : 'chat'}
       />
     )
   }

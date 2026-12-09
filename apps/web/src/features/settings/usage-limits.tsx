@@ -1,4 +1,4 @@
-import { Plus } from '@/components/icons'
+import { ChevronRight, Plus } from '@/components/icons'
 import { Spinner } from '@/components/ui/spinner'
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -8,14 +8,13 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Slider } from '@/components/ui/slider'
 import { Textarea } from '@/components/ui/textarea'
 import { useContacts } from '@/features/friends/data'
 import { useGroups } from '@/features/groups/data'
 import { api, ApiError } from '@/lib/api'
 import { describeError } from '@/lib/errors'
 import { useAgentTasks } from '@/features/agents/data'
-import { UsageMeters, useAccount } from '@/features/me/account'
+import { countRunning, UsageMeters, useAccount } from '@/features/me/account'
 
 type Period = 'hour' | 'day' | 'week'
 type Check = { key: string; label: string; points: number; period: Period; periodLabel: string; action: 'pause' | 'remind'; limit: number; used: number; estimated: boolean; grant: number; resetsAt: string }
@@ -23,6 +22,7 @@ type Rule = { scope: 'all' | 'friends' | 'groups' | 'friend' | 'group'; name: st
 type Limits = {
   text: string
   tokensPerPoint: number
+  usedPoints: number
   defaultGroupPoints: number
   presets: { key: string; label: string; total: number; friend: number; text: string }[]
   checks: Check[]
@@ -62,7 +62,8 @@ function clearAll(text: string): string {
 
 export function UsageLimits() {
   const client = useQueryClient()
-  const account = useAccount(useAgentTasks().data ?? [])
+  const account = useAccount()
+  const running = countRunning(useAgentTasks().data ?? [])
   const limits = useQuery({ queryKey: ['usage-limits'], queryFn: () => api<Limits>('/api/agent/limits') })
   const [text, setText] = useState('')
   const [advanced, setAdvanced] = useState(false)
@@ -89,7 +90,7 @@ export function UsageLimits() {
     mutationFn: async (input: { text: string; confirm?: boolean }) => api<{ needsConfirm?: boolean; before?: number; after?: number }>('/api/agent/limits', { method: 'PUT', body: input }),
     onSuccess: async (result, input) => {
       if (result.needsConfirm) {
-        const message = result.after === undefined ? '要取消总上限，确定吗？' : `总上限要从 ${result.before} 点提到 ${result.after} 点，超过一倍了，确定吗？`
+        const message = result.after === undefined ? '要取消总上限，确定吗？' : `总上限要从 ${result.before} 点数提到 ${result.after} 点数，超过一倍了，确定吗？`
         if (window.confirm(message)) await save.mutateAsync({ text: input.text, confirm: true })
         return
       }
@@ -107,13 +108,22 @@ export function UsageLimits() {
   const preset = (value: string): void => {
     setText(value)
     setError('')
-    save.mutate({ text: value })
+  }
+  const saveAll = (): void => {
+    void (async () => {
+      if (friendId && friendPoints !== String(ruleFor('friend', friendId) ?? '')) await saveRule.mutateAsync({ scope: 'friend', name: friendId, points: friendPoints.trim() === '' || Number(friendPoints) === 0 ? null : Number(friendPoints) })
+      if (groupId) {
+        const name = myGroups.find((group) => group.id === groupId)?.name ?? ''
+        if (name && groupPoints !== String(ruleFor('group', name) ?? '')) await saveRule.mutateAsync({ scope: 'group', name, points: groupPoints.trim() === '' || Number(groupPoints) === 0 ? null : Number(groupPoints) })
+      }
+      save.mutate({ text })
+    })()
   }
 
   const grant = useMutation({
     mutationFn: () => api('/api/agent/limits/grant', { method: 'POST', body: { scope: 'all', period, points: Number(extra) } }),
     onSuccess: async () => {
-      toast.success(`本${period === 'hour' ? '小时' : period === 'week' ? '周' : '天'}多给了 ${extra} 点`)
+      toast.success(`本${period === 'hour' ? '小时' : period === 'week' ? '周' : '天'}多给了 ${extra} 点数`)
       await refresh()
     },
     onError: (failure) => toast.error(describeError(failure).title, { description: describeError(failure).hint }),
@@ -134,7 +144,6 @@ export function UsageLimits() {
   const saveRule = useMutation({
     mutationFn: (body: { scope: 'friend' | 'group'; name: string; points: number | null }) => api('/api/agent/limits/rule', { method: 'PUT', body }),
     onSuccess: async () => {
-      toast.success('上限已保存')
       await refresh()
     },
     onError: (failure) => {
@@ -151,54 +160,48 @@ export function UsageLimits() {
 
   return (
     <div className="space-y-5 pb-4">
-      <UsageMeters running={account.running} maxConcurrent={account.maxConcurrent} quotaBytes={account.quotaBytes} usage={account.usage} />
+      <UsageMeters running={running} maxConcurrent={account.maxConcurrent} quotaBytes={account.quotaBytes} usage={account.usage} />
       <div className="border-t" />
+      <div className="flex items-baseline justify-between rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+        <span>今天用了</span>
+        <span className="tabular-nums font-medium">{limits.data ? `${limits.data.usedPoints} 点数` : '…'}</span>
+      </div>
+      <p className="-mt-2 text-[11px] text-muted-foreground">按字数折算，1 点数约 {limits.data?.tokensPerPoint ?? 1000} 字；只有你能改。</p>
       {(limits.data?.checks.length ?? 0) === 0 && <p className="text-sm text-muted-foreground">还没设上限。</p>}
       {(limits.data?.checks ?? []).map((check) => (
         <div key={`${check.key}/${check.period}`} className="space-y-1.5">
           <div className="flex items-baseline justify-between gap-3 text-sm">
-            <span>{check.label} {check.limit} 点/{check.periodLabel}</span>
+            <span>{check.label} {check.limit} 点数/{check.periodLabel}</span>
             <span className="tabular-nums text-muted-foreground">
-              {check.estimated ? '约 ' : ''}{check.used} / {check.limit} 点
+              {check.estimated ? '约 ' : ''}{check.used} / {check.limit} 点数
             </span>
           </div>
           <div className="h-1.5 overflow-hidden rounded-full bg-accent">
             <div className={progress(check) >= 100 ? 'h-full rounded-full bg-destructive' : 'h-full rounded-full bg-primary'} style={{ width: `${progress(check)}%` }} />
           </div>
           <p className="text-[11px] text-muted-foreground">
-            每{check.periodLabel === '小时' ? '小时' : check.periodLabel}重置{check.grant > 0 ? `，含临时加的 ${check.grant} 点` : ''}
+            每{check.periodLabel === '小时' ? '小时' : check.periodLabel}重置{check.grant > 0 ? `，含临时增加的 ${check.grant} 点数` : ''}
           </p>
         </div>
       ))}
 
       <div className="space-y-2">
-        <Label>额度多少</Label>
+        <Label>上限</Label>
         <div className="grid grid-cols-3 rounded-[11px] bg-muted p-[3px]">
           {(limits.data?.presets ?? []).map((option) => (
             <button
               key={option.key}
               type="button"
               aria-pressed={points > 0 && option.total === points}
-              className="h-[30px] rounded-[8px] text-sm font-medium text-foreground outline-none transition-colors hover:bg-card/60 focus-visible:ring-2 focus-visible:ring-ring/40 aria-pressed:bg-card aria-pressed:shadow-sm dark:aria-pressed:bg-accent"
+              className="flex h-10 flex-col items-center justify-center rounded-[8px] leading-tight outline-none transition-colors hover:bg-card/60 focus-visible:ring-2 focus-visible:ring-ring/40 aria-pressed:bg-card aria-pressed:shadow-sm dark:aria-pressed:bg-accent"
               onClick={() => preset(option.text)}
             >
-              {option.label}
+              <span className="text-sm font-medium">{option.label}</span>
+              <span className="text-[10px] text-muted-foreground tabular-nums">{option.total} 点数/天</span>
             </button>
           ))}
         </div>
         <div className="flex items-center gap-2">
-          <Slider
-            min={100}
-            max={18000}
-            step={100}
-            value={[Math.min(18000, points)]}
-            onValueChange={([value]) => {
-              if (value === undefined) return
-              setText(writeAll(text, value, period, action))
-              setError('')
-            }}
-            aria-label="总上限滑杆"
-          />
           <Input
             inputMode="numeric"
             className="w-20 shrink-0 text-right tabular-nums"
@@ -218,7 +221,7 @@ export function UsageLimits() {
             }}
             aria-label="总上限点数"
           />
-          <span className="shrink-0 text-xs text-muted-foreground">点/{period === 'hour' ? '小时' : period === 'week' ? '周' : '天'}</span>
+          <span className="shrink-0 text-xs text-muted-foreground">点数/{period === 'hour' ? '小时' : period === 'week' ? '周' : '天'}</span>
         </div>
         <div className="grid grid-cols-2 gap-2">
           <Select
@@ -269,10 +272,9 @@ export function UsageLimits() {
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && friendId !== '') saveCap('friend', friendId, friendPoints)
               }}
-              aria-label="好友每天多少点"
+              aria-label="好友每天多少点数"
             />
-            <span className="shrink-0 text-xs text-muted-foreground">点/天</span>
-            <Button size="sm" variant="outline" disabled={friendId === '' || saveRule.isPending} onClick={() => saveCap('friend', friendId, friendPoints)}>保存</Button>
+            <span className="shrink-0 text-xs text-muted-foreground">点数/天</span>
           </div>
           <div className="flex items-center gap-2">
             <Select
@@ -289,7 +291,7 @@ export function UsageLimits() {
             </Select>
             <Input
               inputMode="numeric"
-              className="w-20 text-right"
+              className="w-24 text-right"
               value={groupPoints}
               placeholder={limits.data?.defaultGroupPoints ? `默认 ${limits.data.defaultGroupPoints}` : '不限'}
               disabled={groupId === ''}
@@ -297,24 +299,28 @@ export function UsageLimits() {
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && groupId !== '') saveCap('group', groupId, groupPoints)
               }}
-              aria-label="群每天多少点"
+              aria-label="群每天多少点数"
             />
-            <span className="shrink-0 text-xs text-muted-foreground">点/天</span>
-            <Button size="sm" variant="outline" disabled={groupId === '' || saveRule.isPending} onClick={() => saveCap('group', groupId, groupPoints)}>保存</Button>
+            <span className="shrink-0 text-xs text-muted-foreground">点数/天</span>
           </div>
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
-        <Input value={extra} inputMode="numeric" maxLength={5} className="w-20 shrink-0" onChange={(event) => setExtra(event.target.value.replace(/\D/g, '').slice(0, 5))} aria-label="临时加点" />
-        <Button type="button" variant="outline" className="min-w-0 flex-1 gap-1" disabled={!Number(extra) || grant.isPending} onClick={() => grant.mutate()}>
-          <Plus className="size-4" /> 加点
-        </Button>
+      <div className="space-y-1.5">
+        <Label htmlFor="extra">临时多给</Label>
+        <div className="flex items-center gap-2">
+          <Input id="extra" value={extra} inputMode="numeric" maxLength={5} className="w-20 shrink-0" onChange={(event) => setExtra(event.target.value.replace(/\D/g, '').slice(0, 5))} aria-label="临时增加点数" />
+          <span className="shrink-0 text-xs text-muted-foreground">点数/{period === 'hour' ? '小时' : period === 'week' ? '周' : '天'}</span>
+          <Button type="button" variant="outline" className="min-w-0 flex-1 gap-1" disabled={!Number(extra) || grant.isPending} onClick={() => grant.mutate()}>
+            <Plus className="size-4" /> 增加点数
+          </Button>
+        </div>
       </div>
 
       <div className="space-y-2">
-        <button type="button" className="text-sm text-muted-foreground underline-offset-4 hover:underline" onClick={() => setAdvanced((value) => !value)}>
+        <button type="button" className="flex items-center gap-1 text-sm text-muted-foreground underline-offset-4 hover:underline" onClick={() => setAdvanced((value) => !value)}>
           {advanced ? '收起高级规则' : '高级：自己写规则'}
+          <ChevronRight className={`size-3.5 transition-transform ${advanced ? 'rotate-90' : ''}`} />
         </button>
         {advanced && (
           <div className="space-y-2">
@@ -333,8 +339,8 @@ export function UsageLimits() {
           </div>
         )}
         <div className="flex justify-end">
-          <Button disabled={save.isPending} onClick={() => save.mutate({ text })}>
-            {save.isPending && <Spinner />} 保存上限
+          <Button disabled={save.isPending || saveRule.isPending} onClick={saveAll}>
+            {(save.isPending || saveRule.isPending) && <Spinner />} 保存
           </Button>
         </div>
       </div>
@@ -352,7 +358,7 @@ export function UsageLimits() {
           </div>
         </details>
       )}
-      <p className="text-[11px] text-muted-foreground">1 点 = {limits.data?.tokensPerPoint ?? 1000} token。只有你能改。</p>
+
     </div>
   )
 }

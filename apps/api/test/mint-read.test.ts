@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -5,6 +6,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { BuiltApp } from '../src/app.js'
+import { cancelBounty, createBounty, deliverBounty, settleBounty, takeBounty } from '../src/mint/bounties.js'
+import { HttpError } from '../src/tasks.js'
 
 import {
   admin,
@@ -32,7 +35,8 @@ async function setup(roles: { id: string; name: string; pending?: boolean }[] = 
   const root = await mkdtemp(path.join(os.tmpdir(), 'atelier-defaults-'))
   dirs.push(root)
   const defaultsDir = await defaultsFixture(root, roles)
-  const built = await harness({ pipeline: pipelineDouble().pipeline, clock: clock(), config: { defaultsDir } })
+  const pipeline = pipelineDouble()
+  const built = await harness({ pipeline: pipeline.pipeline, clock: clock(), config: { defaultsDir } })
   const adminCookie = await admin(built)
   const alice = await user(built, adminCookie, 'alice')
   const bob = await user(built, adminCookie, 'bob')
@@ -40,7 +44,7 @@ async function setup(roles: { id: string; name: string; pending?: boolean }[] = 
   const bobId = await userIdOf(built, 'bob')
   await grant(built, adminCookie, aliceId, 200)
   await grant(built, adminCookie, bobId, 200)
-  return { built, dir: root, adminCookie, alice, bob, aliceId, bobId }
+  return { built, dir: root, adminCookie, alice, bob, aliceId, bobId, pipeline }
 }
 
 async function writeMedia(built: BuiltApp, scope: 'items' | 'drafts' | 'pets', id: string, name: string, bytes: number[]): Promise<void> {
@@ -158,29 +162,160 @@ describe('starter cats', () => {
     expect((await call(built, 'GET', '/api/mint/media/items/cat/portrait.png', alice)).statusCode).toBe(200)
     expect((await call(built, 'GET', '/api/mint/media/items/cat/idle.mp4', alice)).statusCode).toBe(200)
     expect((await call(built, 'GET', '/api/mint/media/items/cat/manifest.json', alice)).statusCode).toBe(404)
+    // Starter art is public but its URL is mutable, so it revalidates; the tag answers a second fetch.
+    const art = await built.app.inject({ method: 'GET', url: '/api/mint/media/items/cat/portrait.png' })
+    expect(art.statusCode, art.body).toBe(200)
+    expect(art.headers['cache-control']).toBe('public, no-cache')
+    expect(art.headers['set-cookie']).toBeUndefined()
+    const tag = String(art.headers.etag)
+    expect(tag.length).toBeGreaterThan(16)
+    expect((await built.app.inject({ method: 'GET', url: '/api/mint/media/items/cat/portrait.png', headers: { 'if-none-match': tag } })).statusCode).toBe(304)
+    // Minted work still needs a session.
+    expect((await built.app.inject({ method: 'GET', url: `/api/mint/media/items/ghost/portrait.png` })).statusCode).toBe(401)
   })
 })
 
+interface EntryRow {
+  seq: number
+  amount: number
+  account: string
+  boundAmount: number
+  tradableAmount: number
+  business: string
+  status: string
+  ref: string
+}
+
 describe('credit entries', () => {
-  it('pages newest first with account and reason fields', async () => {
-    const { built, adminCookie, alice, aliceId } = await setup()
-    await grant(built, adminCookie, aliceId, 5)
-    await grant(built, adminCookie, aliceId, 7)
-    await call(built, 'POST', '/api/mint/admin/credits', adminCookie, { username: 'alice', amount: 3, tradable: false })
+  const entries = async (built: BuiltApp, cookie: string): Promise<EntryRow[]> =>
+    (await call(built, 'GET', '/api/mint/credits/entries?limit=50', cookie)).json().entries as EntryRow[]
 
-    const first = await call(built, 'GET', '/api/mint/credits/entries?limit=2', alice)
+  it('names a theme machine and labels a mixed deduction across pages', async () => {
+    const { built, adminCookie, alice, aliceId } = await setup([{ id: 'fox', name: '狐狸' }])
+    expect((await call(built, 'GET', '/api/mint/starter', alice)).statusCode).toBe(200)
+    expect((await call(built, 'POST', '/api/admin/blind/machines/theme-forest/entry', adminCookie, { itemId: 'fox' })).statusCode).toBe(200)
+    await call(built, 'POST', '/api/mint/admin/credits', adminCookie, { userId: aliceId, amount: 2, tradable: false })
+    const opened = await call(built, 'POST', '/api/mint/machines/theme-forest/open', alice, { idempotencyKey: randomUUID() })
+    expect(opened.statusCode, opened.body).toBe(200)
+    await grant(built, adminCookie, aliceId, 1)
+    const machine = built.db.raw.prepare('SELECT title, price FROM blind_machines WHERE id = ?').get('theme-forest') as { title: string; price: number }
+
+    const first = await call(built, 'GET', '/api/mint/credits/entries?limit=1', alice)
     expect(first.statusCode, first.body).toBe(200)
-    const page = first.json().entries as { seq: number; account: string; amount: number; reason: string; createdAt: string }[]
-    expect(page).toHaveLength(2)
-    expect(page[0]).toMatchObject({ account: 'bound', amount: 3, reason: 'grant' })
-    expect(page[1]).toMatchObject({ account: 'tradable', amount: 7 })
-    expect(Date.parse(page[0]!.createdAt)).toBeGreaterThan(0)
-    expect(first.json().nextCursor).toBe(page[1]!.seq)
+    const cursor = first.json().nextCursor as number
+    expect(cursor).toBeGreaterThan(0)
+    const second = await call(built, 'GET', `/api/mint/credits/entries?limit=1&cursor=${cursor}`, alice)
+    expect((second.json().entries as EntryRow[])[0]).toMatchObject({ account: 'mixed', boundAmount: -2, tradableAmount: -(machine.price - 2), business: `${machine.title}盲盒`, status: 'settled' })
+    const thirdCursor = second.json().nextCursor as number
+    expect(thirdCursor).toBeGreaterThan(0)
+    const third = await call(built, 'GET', `/api/mint/credits/entries?limit=1&cursor=${thirdCursor}`, alice)
+    expect(third.statusCode, third.body).toBe(200)
+    expect((third.json().entries as EntryRow[]).every((one) => one.seq < (second.json().entries as EntryRow[])[0]!.seq)).toBe(true)
+  })
 
-    const second = await call(built, 'GET', `/api/mint/credits/entries?limit=2&cursor=${page[1]!.seq}`, alice)
-    expect((second.json().entries as { seq: number }[]).every((row) => row.seq < page[1]!.seq)).toBe(true)
-    expect(await balance(built, aliceId)).toBe(212)
-    expect(await boundBalance(built, aliceId)).toBe(3)
+  it('tracks a design order through processing, minted and abandoned', async () => {
+    const { built, alice } = await setup()
+    const opened = await call(built, 'POST', '/api/mint/orders', alice, { kind: 'character', request: { name: '草稿' }, payWith: 'credits' })
+    const orderId = (opened.json().order as { id: string }).id
+    let row = (await entries(built, alice)).find((one) => one.ref === orderId)!
+    expect(row).toMatchObject({ amount: -20, status: 'processing', business: '设计预扣' })
+    expect((await call(built, 'POST', `/api/mint/orders/${orderId}/abandon`, alice)).statusCode).toBe(200)
+    row = (await entries(built, alice)).find((one) => one.ref === orderId)!
+    expect(row.status).toBe('refunded')
+    expect((await entries(built, alice)).filter((one) => one.ref === orderId)).toHaveLength(1)
+
+    const made = await mintItem(built, alice, 'character', { name: '成品' })
+    expect(made.itemId).toBeTruthy()
+    const minted = built.db.raw.prepare("SELECT id FROM mint_orders WHERE user_id = ? AND status = 'minted' ORDER BY created_at DESC LIMIT 1").get(built.db.userByUsername('alice')!.id) as { id: string }
+    row = (await entries(built, alice)).find((one) => one.ref === minted.id)!
+    expect(row).toMatchObject({ amount: -20, status: 'settled' })
+  })
+
+  it('settles an extra draft and refunds only that extra, not the design hold', async () => {
+    const { built, alice, pipeline } = await setup()
+    const opened = await call(built, 'POST', '/api/mint/orders', alice, { kind: 'character', request: { name: '加购' }, payWith: 'credits' })
+    const orderId = (opened.json().order as { id: string }).id
+    for (let index = 0; index < 4; index += 1) {
+      expect((await call(built, 'POST', `/api/mint/orders/${orderId}/drafts`, alice)).statusCode).toBe(202)
+    }
+    let rows = (await entries(built, alice)).filter((one) => one.ref === orderId)
+    let extras = rows.filter((one) => one.business === '加购草稿')
+    expect(extras.map((one) => one.status)).toEqual(['settled'])
+    expect(extras[0]).toMatchObject({ amount: -1, account: 'tradable' })
+    expect(rows.find((one) => one.business === '设计预扣')?.status).toBe('processing')
+
+    pipeline.pipeline.startDraft = async () => { throw new HttpError(500, 'generator_failed', '渲染失败') }
+    await call(built, 'POST', `/api/mint/orders/${orderId}/drafts`, alice)
+    rows = (await entries(built, alice)).filter((one) => one.ref === orderId)
+    extras = rows.filter((one) => one.business === '加购草稿')
+    expect(extras.map((one) => one.status)).toEqual(['refunded', 'settled'])
+    const paged: EntryRow[] = []
+    let pageCursor: number | undefined
+    for (;;) {
+      const page = await call(built, 'GET', `/api/mint/credits/entries?limit=1${pageCursor === undefined ? '' : `&cursor=${pageCursor}`}`, alice)
+      expect(page.statusCode, page.body).toBe(200)
+      paged.push(...(page.json().entries as EntryRow[]))
+      const next = page.json().nextCursor as number | null
+      if (next === null) break
+      pageCursor = next
+    }
+    expect(paged.find((one) => one.ref === orderId && one.business === '加购草稿')?.status).toBe('refunded')
+    expect(rows.find((one) => one.business === '设计预扣')?.status).toBe('processing')
+
+    await call(built, 'POST', `/api/mint/orders/${orderId}/abandon`, alice)
+    rows = (await entries(built, alice)).filter((one) => one.ref === orderId)
+    expect(rows.filter((one) => one.business === '加购草稿').map((one) => one.status)).toEqual(['refunded', 'settled'])
+    expect(rows.find((one) => one.business === '设计预扣')?.status).toBe('refunded')
+  })
+
+  it('keeps an orphan escrow refund as its own row', async () => {
+    const { built, alice, aliceId } = await setup()
+    const tx = randomUUID()
+    built.mint.credits.entry(tx, `user:${aliceId}`, 5, 'refund', 'missing-order', Date.now())
+    built.mint.credits.entry(tx, 'escrow', -5, 'refund', 'missing-order', Date.now())
+    built.mint.credits.assertBalanced(tx)
+    const row = (await entries(built, alice)).find((one) => one.ref === 'missing-order')!
+    expect(row).toMatchObject({ amount: 5, business: '预扣退回', status: 'settled' })
+  })
+
+  it('shows a settled bounty as spending for the poster and income for the taker', async () => {
+    const { built, alice, bob } = await setup()
+    const bounty = createBounty(built.mint, built.db.userByUsername('alice')!.id, '做一张图', 5) as { id: string }
+    takeBounty(built.mint, built.db.userByUsername('bob')!.id, bounty.id)
+    deliverBounty(built.mint, built.db.userByUsername('bob')!.id, bounty.id, 'file-1')
+    const delivery = built.db.raw.prepare('SELECT id FROM bounty_deliveries WHERE bounty_id = ?').get(bounty.id) as { id: string }
+    settleBounty(built.mint, built.db.userByUsername('alice')!.id, bounty.id, delivery.id)
+
+    const poster = (await entries(built, alice)).find((one) => one.ref === bounty.id)!
+    expect(poster).toMatchObject({ amount: -5, business: '悬赏托管', status: 'settled' })
+    const taker = (await entries(built, bob)).find((one) => one.ref === bounty.id)!
+    expect(taker).toMatchObject({ business: '悬赏入账', status: 'settled', account: 'tradable' })
+    expect(taker.amount).toBeGreaterThan(0)
+  })
+
+  it('marks an open bounty as processing and a cancelled one as refunded', async () => {
+    const { built, alice } = await setup()
+    const open = createBounty(built.mint, built.db.userByUsername('alice')!.id, '还没人接', 5) as { id: string }
+    expect((await entries(built, alice)).find((one) => one.ref === open.id)?.status).toBe('processing')
+    const cancelled = createBounty(built.mint, built.db.userByUsername('alice')!.id, '撤掉', 5) as { id: string }
+    cancelBounty(built.mint, built.db.userByUsername('alice')!.id, cancelled.id)
+    const rows = (await entries(built, alice)).filter((one) => one.ref === cancelled.id)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ amount: -5, status: 'refunded' })
+  })
+
+  it('shows shop spending and selling income as settled', async () => {
+    const { built, alice, bob } = await setup()
+    const made = await mintItem(built, alice, 'character', { name: '出售品' })
+    expect((await call(built, 'POST', `/api/mint/items/${made.itemId}/list`, alice, { price: 5 })).statusCode).toBe(200)
+    const before = (await entries(built, bob)).at(0)?.seq ?? 0
+    expect((await call(built, 'POST', `/api/mint/items/${made.itemId}/buy`, bob)).statusCode).toBeLessThan(300)
+    const bought = (await entries(built, bob)).find((one) => one.seq > before && one.business === '商店购买')!
+    expect(bought).toMatchObject({ status: 'settled', account: 'tradable' })
+    expect(bought.amount).toBeLessThan(0)
+    const sold = (await entries(built, alice)).find((one) => one.seq > before && one.business === '售出收入')
+    expect(sold?.status).toBe('settled')
+    expect(sold!.amount).toBeGreaterThan(0)
   })
 })
 
@@ -189,15 +324,16 @@ describe('bounties', () => {
     const { built, alice, bob, aliceId, bobId } = await setup()
     const created = await call(built, 'POST', '/api/mint/bounties', bob, { title: '做个动作', credits: 5 })
     expect(created.statusCode, created.body).toBe(201)
-    const bounty = created.json().bounty as { id: string; posterName: string; takerName: string | null }
+    const bounty = created.json().bounty as { id: string; posterName: string; takers: number; deliveries: unknown[] }
     expect(bounty.posterName).toBe('bob')
-    expect(bounty.takerName).toBeNull()
+    expect(bounty.takers).toBe(0)
+    expect(bounty.deliveries).toHaveLength(0)
     await call(built, 'POST', `/api/mint/bounties/${bounty.id}/take`, alice)
 
     const minePoster = await call(built, 'GET', '/api/mint/bounties?status=all&mine=poster', bob)
     expect((minePoster.json().bounties as { id: string }[]).map((one) => one.id)).toEqual([bounty.id])
     const mineTaker = await call(built, 'GET', '/api/mint/bounties?status=all&mine=taker', alice)
-    expect((mineTaker.json().bounties as { takerName: string }[])[0]!.takerName).toBe('alice')
+    expect((mineTaker.json().bounties as { takers: number; mineTaken: boolean }[])[0]).toMatchObject({ takers: 1, mineTaken: true })
     const all = await call(built, 'GET', '/api/mint/bounties?status=all', alice)
     expect((all.json().bounties as { id: string }[]).length).toBe(1)
     expect((await call(built, 'GET', '/api/mint/bounties?mine=bogus', alice)).statusCode).toBe(400)
@@ -248,5 +384,20 @@ describe('pet view', () => {
     expect((pet.clips as { url: string }[])[0]!.url).toContain(`/api/mint/media/items/${minted.itemId}/`)
     expect(pet.unlocked).toEqual([])
     expect(apps.length).toBeGreaterThan(0)
+  })
+})
+
+describe('UI entry assets', () => {
+  it('serves a present file with its mime and names the missing one', async () => {
+    const { built, dir, alice } = await setup()
+    await mkdir(path.join(dir, 'ui'), { recursive: true })
+    await writeFile(path.join(dir, 'ui', 'mint-entry-character.mp4'), 'video')
+    const found = await call(built, 'GET', '/api/mint/ui/mint-entry-character.mp4', alice)
+    expect(found.statusCode).toBe(200)
+    const raw = await built.app.inject({ method: 'GET', url: '/api/mint/ui/mint-entry-character.mp4', headers: { cookie: alice } })
+    expect(raw.headers['content-type']).toBe('video/mp4')
+    const missing = await call(built, 'GET', '/api/mint/ui/mint-entry-transform.mp4', alice)
+    expect(missing.statusCode).toBe(404)
+    expect(missing.body).toContain('缺少界面素材')
   })
 })

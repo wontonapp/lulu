@@ -8,7 +8,7 @@ bad=0
 check() {
   local label=$1 url=$2
   local code
-  code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$url" 2>/dev/null)
+  code=$(curl -s --noproxy '*' -o /dev/null -m 3 -w '%{http_code}' "$url" 2>/dev/null)
   if [ "$code" = 200 ]; then
     printf 'ok    %-24s %s\n' "$label" "$url"
   else
@@ -18,7 +18,7 @@ check() {
 }
 check_slow() {
   local code
-  code=$(curl -s -o /dev/null -m 25 -w '%{http_code}' "$2" 2>/dev/null)
+  code=$(curl -s --noproxy '*' -o /dev/null -m 25 -w '%{http_code}' "$2" 2>/dev/null)
   if [ "$code" = 200 ]; then printf 'ok    %-24s %s\n' "$1" "$2"; else printf 'FAIL  %-24s %s (%s)\n' "$1" "$2" "${code:-no answer}"; bad=1; fi
 }
 
@@ -26,6 +26,7 @@ check "edge + api"   http://127.0.0.1:3020/healthz
 check "api direct"   http://127.0.0.1:3026/healthz
 check "preview gate" http://127.0.0.1:3024/__health
 check_slow "searxng" 'http://127.0.0.1:3023/search?q=ping&format=json'
+check "office convert" http://10.203.0.2:3000/health
 check "sandboxd"     http://127.0.0.1:3022/healthz
 check "GPU clip"     http://127.0.0.1:17860/api/health
 check "GPU image"    http://127.0.0.1:18190/health
@@ -46,7 +47,7 @@ else
 fi
 
 echo
-for unit in demo-atelier-api demo-atelier-preview demo-atelier-sandboxd demo-atelier-h3-tunnel demo-atelier-frpc demo-atelier-acme-renew.timer; do
+for unit in demo-atelier-api demo-atelier-preview demo-atelier-sandboxd demo-atelier-lan-dns demo-atelier-h3-tunnel demo-atelier-frpc demo-atelier-acme-renew.timer; do
   printf '%-28s %s\n' "$unit" "$(systemctl --user is-active "$unit" 2>/dev/null || true)"
 done
 echo

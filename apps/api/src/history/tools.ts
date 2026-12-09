@@ -14,6 +14,8 @@ interface Hook {
 }
 
 /** Five read-only tools for the main chat; a side chat only searches the main. */
+export const HISTORY_TOOL_NAMES = ['search_history', 'read_history', 'list_work', 'list_work_files', 'read_work_file']
+
 export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet {
   if (hook.kind === 'task') return {}
   const main = hook.kind === 'main'
@@ -53,7 +55,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
     inputSchema: jsonSchema({
       ...OBJECT,
       properties: {
-        work_id: { type: 'string', description: '要读的对话或任务 id；不填读当前主对话' },
+        work_id: { type: 'string', description: '要读的对话 id；不填读当前主对话' },
         anchor: { type: 'string', description: '从哪条消息开始，用搜索结果里的 messageId' },
         direction: { type: 'string', enum: ['before', 'after'], description: '往前还是往后，默认 before' },
         cursor: { type: 'string', description: '长消息续读或翻页游标' },
@@ -74,7 +76,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
   if (!main) return tools
 
   tools.list_work = tool({
-    description: '用户问“刚才那个网页做好了吗”“另外那个任务怎样了”时，先用它列旁聊和任务卡：带状态、一句话进展和交付物（名字、版本、能不能预览、发没发布）。默认 5 条最多 10 条，当前主对话在最前（current: true），每条都带交付物。',
+    description: '用户问“刚才那个网页做好了吗”“另外那件事怎样了”时，先用它列临时会话和后台卡片：带状态、一句话进展和文件（名字、版本、能不能预览、发没发布）。默认 5 条最多 10 条，当前主对话在最前（current: true），每条都带文件。',
     inputSchema: jsonSchema({
       ...OBJECT,
       properties: {
@@ -89,7 +91,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
   })
 
   tools.list_work_files = tool({
-    description: '列一个旁聊或任务卡交付过的文件，最多 16 项，带版本、能不能预览、发没发布。',
+    description: '列一个临时会话或后台卡片交付过的文件，最多 16 项，带版本、能不能预览、发没发布。',
     inputSchema: jsonSchema({ ...OBJECT, properties: { work_id: { type: 'string', description: '对话或任务 id' } }, required: ['work_id'] }),
     execute: (args: Record<string, unknown>, options: { toolCallId: string }) => run('list_work_files', args, options.toolCallId, () => service.listFiles(hook.userId, hook.kind, hook.taskId, String(args.work_id ?? ''))),
   })
@@ -99,7 +101,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
     inputSchema: jsonSchema({
       ...OBJECT,
       properties: {
-        work_id: { type: 'string', description: '对话或任务 id' },
+        work_id: { type: 'string', description: '对话 id' },
         file_id: { type: 'string', description: 'list_work_files 返回的 id' },
         version: { type: 'number', description: 'list_work_files 返回的 version' },
         cursor: { type: 'string', description: '续读游标' },

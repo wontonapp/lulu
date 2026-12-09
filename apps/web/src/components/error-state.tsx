@@ -1,4 +1,4 @@
-import { ChevronRight, RotateCw, TriangleAlert } from '@/components/icons'
+import { ChevronRight, RotateCw, TriangleAlert } from '@/components/icons-core'
 import { useEffect, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
@@ -41,7 +41,7 @@ export function ErrorState({
     track('error.shown', { code, route: routePattern(location.pathname) })
   }, [code])
   return (
-    <div className={cn('flex flex-col items-start gap-2', !compact && 'mx-auto max-w-sm items-center py-10 text-center', className)}>
+    <div data-error-state className={cn('flex flex-col items-start gap-2', !compact && 'mx-auto max-w-sm items-center py-10 text-center', className)}>
       <div className="flex items-center gap-2 text-sm font-medium" data-kubai-trigger>
         <TriangleAlert className="size-4 text-destructive" />
         {text.title}

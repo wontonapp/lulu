@@ -12,6 +12,7 @@ export class DueTimer {
   readonly #minMs: number
   #timer: NodeJS.Timeout | undefined
   #at = Number.POSITIVE_INFINITY
+  #running: Promise<void> | undefined
 
   constructor(run: () => unknown, minMs = 0) {
     this.#run = run
@@ -41,13 +42,22 @@ export class DueTimer {
     this.#timer = setTimeout(() => {
       this.#timer = undefined
       this.#at = Number.POSITIVE_INFINITY
-      void this.#run()
+      this.#running = Promise.resolve(this.#run())
+        .then(() => undefined, () => undefined)
+        .finally(() => {
+          this.#running = undefined
+        })
     }, Math.max(0, delay))
     this.#timer.unref()
   }
 
   in(ms: number): void {
     this.at(Date.now() + ms)
+  }
+
+  /** The callback in flight, so shutdown can wait before closing the database. */
+  async settle(): Promise<void> {
+    await this.#running
   }
 
   cancel(): void {

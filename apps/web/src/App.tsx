@@ -1,21 +1,23 @@
-import { Suspense, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react'
-import { Navigate, Route, Routes, useLocation } from 'react-router'
+import { Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router'
 
-import { Mark } from '@/components/brand'
 import { ErrorState } from '@/components/error-state'
-import { OfflineNotice } from '@/components/offline-notice'
-import { Retryable } from '@/components/lazy-route'
-import { PageLoading, StepEyes } from '@/components/step-eyes'
-import { ForgotPage } from '@/features/auth/forgot-page'
-import { LoginPage } from '@/features/auth/login-page'
-import { RegisterPage } from '@/features/auth/register-page'
+import { Toaster } from '@/components/ui/sonner'
+import { TooltipProvider } from '@/components/ui/tooltip'
+import { Retryable, type Loader } from '@/lib/retryable'
+import { LinkStatus } from '@/components/network-status'
+import { StepEyes } from '@/components/step-eyes'
 import { useMe } from '@/features/auth/session'
 import { UserEvents } from '@/features/events/live'
-import { isApiError } from '@/lib/api'
+import { BrowserNotifications } from '@/features/notifications/data'
+import { AppShell, ContentLoading, Waiting } from '@/features/shell/app-shell'
+import { useHeldLocation } from '@/features/shell/held-location'
+import { SCREEN_ROOT } from '@/features/shell/screen'
+import { classifyError, isApiError } from '@/lib/api'
+import { persister, useCacheOwner } from '@/lib/query-cache'
 import { pageRoutes, ROUTES, type AppRoute } from '@/routes'
+import { ThemeProvider } from '@/lib/theme'
 import { routePattern, track } from '@/lib/track'
-
-type Loader = () => Promise<{ default: ComponentType<any> }>
 
 // Route code is split: login only downloads the shell, other pages load on open.
 export const LOADERS: Record<string, Loader> = {
@@ -23,7 +25,8 @@ export const LOADERS: Record<string, Loader> = {
   '/t/:taskId': () => import('@/pages/workspace').then((m) => ({ default: m.WorkspacePage })),
   '/pets': () => import('@/features/pets/pets-layout').then((m) => ({ default: m.PetsLayout })),
   '/pets/index': () => import('@/features/pets/my-pets-page').then((m) => ({ default: m.MyPetsPage })),
-  '/tasks': () => import('@/features/tasks/tasks-page').then((m) => ({ default: m.TasksPage })),
+  '/files': () => import('@/features/files/files-page').then((m) => ({ default: m.FilesPage })),
+  '/tasks': () => import('@/features/agents/tasks-page').then((m) => ({ default: m.TasksPage })),
   '/projects': () => import('@/features/projects/projects-page').then((m) => ({ default: m.ProjectsPage })),
   '/admin': () => import('@/features/admin/admin-page').then((m) => ({ default: m.AdminPage })),
   '/admin/analytics': () => import('@/features/admin/admin-page').then((m) => ({ default: m.AdminPage })),
@@ -34,15 +37,19 @@ export const LOADERS: Record<string, Loader> = {
   '/admin/analytics/experiments/:key': () => import('@/features/admin/admin-page').then((m) => ({ default: m.AdminPage })),
   '/icon-sheet': () => import('@/pages/icon-sheet').then((m) => ({ default: m.IconSheet })),
   '/_lab': () => import('@/features/agents/lab-page').then((m) => ({ default: m.LabPage })),
+  '/platform-icons': () => import('@/pages/platform-icons').then((m) => ({ default: m.PlatformIconsPage })),
   '/share/:token': () => import('@/features/share/share-page').then((m) => ({ default: m.SharePage })),
   '/projects/:projectId': () => import('@/features/projects/project-page').then((m) => ({ default: m.ProjectPage })),
   '/pages': () => import('@/features/pages/pages-page').then((m) => ({ default: m.PagesPage })),
   '/pages/:id': () => import('@/features/pages/page-detail-page').then((m) => ({ default: m.PageDetailPage })),
+  '/pages/:id/compare': () => import('@/features/pages/page-compare-page').then((m) => ({ default: m.PageComparePage })),
   '/v/:token': () => import('@/features/pages/share-page').then((m) => ({ default: m.SharePage })),
+  '/app/:appId': () => import('@/features/apps/app-shell').then((m) => ({ default: m.AppShellPage })),
   '/scheduled': () => import('@/features/scheduled/scheduled-page').then((m) => ({ default: m.ScheduledPage })),
   '/scheduled/new': () => import('@/features/scheduled/schedule-pages').then((m) => ({ default: m.ScheduleNewPage })),
   '/scheduled/:id': () => import('@/features/scheduled/schedule-pages').then((m) => ({ default: m.ScheduleEditPage })),
   '/me': () => import('@/features/me/me-page').then((m) => ({ default: m.MePage })),
+  '/feedback': () => import('@/features/feedback/feedback-page').then((m) => ({ default: m.FeedbackPage })),
   '/pets/starter': () => import('@/features/pets/starter-page').then((m) => ({ default: m.StarterPage })),
   '/welcome': () => import('@/features/pets/starter-page').then((m) => ({ default: m.WelcomePage })),
   '/pets/:petId': () => import('@/features/pets/pet-detail-page').then((m) => ({ default: m.PetDetailPage })),
@@ -56,44 +63,79 @@ export const LOADERS: Record<string, Loader> = {
   '/pets/mint/:orderId': () => import('@/features/pets/order-page').then((m) => ({ default: m.OrderPage })),
   '/help': () => import('@/features/help/help-page').then((m) => ({ default: m.HelpPage })),
   '/help/:page': () => import('@/features/help/help-page').then((m) => ({ default: m.HelpPage })),
+  '/admin/feedback': () => import('@/features/feedback/admin-page').then((m) => ({ default: m.FeedbackAdminPage })),
   '/admin/pets': () => import('@/features/pets/admin-pets-page').then((m) => ({ default: m.AdminPetsPage })),
   '/admin/cobuilds': () => import('@/features/cobuild/admin-cobuilds-page').then((m) => ({ default: m.AdminCobuildsPage })),
   '/contacts': () => import('@/features/friends/contacts-page').then((m) => ({ default: m.ContactsPage })),
   '/add/:userId': () => import('@/features/friends/add-friend-page').then((m) => ({ default: m.AddFriendPage })),
   '/dm/:taskId': () => import('@/features/friends/dm-page').then((m) => ({ default: m.DmPage })),
   '/group/:groupId/settings': () => import('@/features/groups/group-settings-page').then((m) => ({ default: m.GroupSettingsPage })),
+  '/group/new': () => import('@/features/groups/create-group-page').then((m) => ({ default: m.CreateGroupPage })),
   '/group/:groupId': () => import('@/features/groups/group-page').then((m) => ({ default: m.GroupPage })),
   '/side/new': () => import('@/pages/workspace').then((m) => ({ default: m.WorkspacePage })),
   '/side/:taskId': () => import('@/pages/workspace').then((m) => ({ default: m.WorkspacePage })),
-  '/login': async () => ({ default: LoginPage }),
-  '/login/forgot': async () => ({ default: ForgotPage }),
-  '/login/forgot/:token': async () => ({ default: ForgotPage }),
-  '/register': async () => ({ default: RegisterPage }),
+  '/login': () => import('@/features/auth/login-page').then((m) => ({ default: m.LoginPage })),
+  '/login/forgot': () => import('@/features/auth/forgot-page').then((m) => ({ default: m.ForgotPage })),
+  '/login/forgot/:token': () => import('@/features/auth/forgot-page').then((m) => ({ default: m.ForgotPage })),
+  '/register': () => import('@/features/auth/register-page').then((m) => ({ default: m.RegisterPage })),
   '/memory': () => import('@/features/agents/agent-page').then((m) => ({ default: () => <m.AgentPage section="memory" /> })),
   '/settings': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsPage })),
-  '/settings/lulu': () => import('@/features/agents/agent-page').then((m) => ({ default: () => <m.AgentPage section="settings" /> })),
-  '/settings/profile': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsProfilePage })),
-  '/settings/quota': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsQuotaPage })),
+  '/lulu': () => import('@/features/lulu/lulu-page').then((m) => ({ default: m.LuluPage })),
+  '/lulu/persona': () => import('@/features/lulu/persona-page').then((m) => ({ default: m.LuluPersonaPage })),
+  '/lulu/proactive': () => import('@/features/lulu/proactive-page').then((m) => ({ default: m.LuluProactivePage })),
+  '/settings/profile': () => import('@/features/lulu/lulu-sections').then((m) => ({ default: m.LuluProfilePage })),
+  '/settings/quota': () => import('@/features/lulu/lulu-sections').then((m) => ({ default: m.LuluQuotaPage })),
   '/settings/notifications': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsNotificationsPage })),
   '/settings/display': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsDisplayPage })),
   '/settings/data': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsDataPage })),
-  '/settings/models': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsModelsPage })),
-  '/settings/wechat': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsWechatPage })),
-  '/settings/connectors': () => import('@/features/settings/settings-page').then((m) => ({ default: m.SettingsConnectorsPage })),
-  '/settings/connectors/install': () => import('@/features/settings/connector-pages').then((m) => ({ default: m.ConnectorInstallPage })),
-  '/settings/connectors/:id': () => import('@/features/settings/connector-pages').then((m) => ({ default: m.ConnectorDetailPage })),
+  '/settings/models': () => import('@/features/lulu/lulu-sections').then((m) => ({ default: m.LuluModelsPage })),
+  '/settings/display-rules': () => import('@/features/settings/display-rules-page').then((m) => ({ default: m.DisplayRules })),
+  '/settings/wechat': () => import('@/features/connect/redirects').then((m) => ({ default: m.OldWechatPage })),
+  '/settings/connectors': () => import('@/features/connect/redirects').then((m) => ({ default: m.OldConnectorsPage })),
+  '/settings/connectors/install': () => import('@/features/connect/redirects').then((m) => ({ default: m.OldConnectorInstallPage })),
+  '/settings/connectors/:id': () => import('@/features/connect/redirects').then((m) => ({ default: m.OldConnectorDetailPage })),
+  '/settings/connect': () => import('@/features/connect/connect-page').then((m) => ({ default: m.ConnectPage })),
+  '/settings/connect/wechat': () => import('@/features/connect/connect-page').then((m) => ({ default: m.ConnectWechatPage })),
+  '/settings/connect/feishu': () => import('@/features/connect/channel-page').then((m) => ({ default: () => <m.ChannelPage channel="feishu" /> })),
+  '/settings/connect/wecom': () => import('@/features/connect/channel-page').then((m) => ({ default: () => <m.ChannelPage channel="wecom" /> })),
+  '/settings/connect/more': () => import('@/features/connect/more-page').then((m) => ({ default: m.ConnectMorePage })),
+  '/settings/connect/add': () => import('@/features/connect/install-page').then((m) => ({ default: m.AddConnectPage })),
+  '/settings/connect/catalog/:id': () => import('@/features/connect/platform-page').then((m) => ({ default: m.CatalogConnectPage })),
+  '/settings/connect/catalog/:id/install': () => import('@/features/connect/install-page').then((m) => ({ default: m.CatalogInstallPage })),
+  '/settings/connect/installed/:id': () => import('@/features/connect/platform-page').then((m) => ({ default: m.InstalledConnectPage })),
+  '/settings/connect/install/:source/*': () => import('@/features/connect/install-page').then((m) => ({ default: m.MarketInstallPage })),
+  '/settings/connect/oauth': () => import('@/features/connect/oauth-page').then((m) => ({ default: m.ConnectOauthPage })),
+  '/settings/connect/:source/*': () => import('@/features/connect/platform-page').then((m) => ({ default: m.MarketConnectPage })),
   '/messages': () => import('@/features/notifications/messages-page').then((m) => ({ default: m.MessagesPage })),
   '/notifications': () => import('@/features/notifications/notifications-page').then((m) => ({ default: m.NotificationsPage })),
   '/sides': () => import('@/features/agents/sides-page').then((m) => ({ default: m.SidesPage })),
+  '/sides/archived': () => import('@/features/agents/archived-sides-page').then((m) => ({ default: m.ArchivedSidesPage })),
   '/shared/:token': () => import('@/features/share/share-page').then((m) => ({ default: m.SharePage })),
   '/group/face': () => import('@/features/groups/face-page').then((m) => ({ default: m.FacePage })),
   '/pets/queue': async () => ({ default: () => <Navigate to="/admin?tab=queue" replace /> }),
 }
 
+/** A page outside the sign-in has the whole screen to itself, so it waits on the whole screen. */
 function page(path: string): ReactNode {
   const load = LOADERS[path]
   return load ? <Retryable load={load} fallback={<Splash />} /> : null
 }
+
+/** A page inside the shell waits in the content area; the frame around it stays. */
+function inner(path: string): ReactNode {
+  const load = LOADERS[path]
+  return load ? <Retryable load={load} fallback={<ContentLoading />} /> : null
+}
+
+/** The code an address needs before it can paint; the pets pages sit inside their own layout. */
+function codeFor(pathname: string): Loader[] {
+  const route = routePattern(pathname)
+  const keys = route === '/pets' ? ['/pets', '/pets/index'] : route.startsWith('/pets/') ? ['/pets', route] : [route]
+  return keys.flatMap((key) => LOADERS[key] ?? [])
+}
+
+/** The tab pages, fetched while the first one sits idle. */
+const WARM: Loader[] = ['/', '/messages', '/me', '/pets', '/pets/index'].map((path) => LOADERS[path]!)
 
 function Splash() {
   const [slow, setSlow] = useState(false)
@@ -104,66 +146,66 @@ function Splash() {
   return (
     <div className="grid h-dvh place-items-center">
       <div className="flex flex-col items-center gap-3">
-        <div className="flex items-center gap-3 text-sm text-muted-foreground">
-          <Mark />
-          <StepEyes blink label="加载中" className="text-foreground/70" />
-        </div>
+        <StepEyes blink label="加载中" className="text-foreground/70" />
         {slow && <p className="animate-in text-xs text-muted-foreground fade-in">服务响应有点慢，再等一会儿</p>}
       </div>
     </div>
   )
 }
 
-/** Share links keep the header and blink the eyes while the session or the page loads. */
-function ShareSplash() {
-  return (
-    <div className="flex min-h-dvh flex-col">
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b bg-card px-3">
-        <Mark />
-        <span className="h-3 w-16 animate-pulse rounded bg-muted" />
-      </header>
-      <PageLoading className="flex-1" />
-    </div>
-  )
-}
-
 /**
- * Share links show their shell at once: the page-kind link is public, the task
- * link needs a session first, so both wait behind the same visible eyes.
+ * The page-kind share link is public, the task link needs a session first;
+ * both wait behind the same eyes.
  */
 function ShareGate({ children, publicPage }: { children: ReactNode; publicPage: boolean }) {
   const me = useMe()
   const location = useLocation()
   if (!publicPage && !me.data) {
-    if (me.isPending) return <ShareSplash />
+    if (me.isPending) return <Splash />
     return <Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />
   }
-  return <Suspense fallback={<ShareSplash />}>{children}</Suspense>
+  return <Suspense fallback={<Splash />}>{children}</Suspense>
 }
 
-export function RequireAuth({ children, admin }: { children: ReactNode; admin?: boolean }) {
+/**
+ * The one gate every signed-in page sits behind. It is a layout, mounted once:
+ * a page switch keeps the session check, the event stream and the shell.
+ */
+export function RequireAuth({ children }: { children: ReactNode }) {
   const me = useMe()
   const location = useLocation()
+  // The hint is synchronous; the restore it names fills the data a moment later.
+  const hinted = persister.snapshotOwner() !== null
+  const owner = useCacheOwner()
   const offline = typeof navigator !== 'undefined' && !navigator.onLine
-  const shell = (retry?: () => void) => (
-    <>
-      <div className="fixed inset-x-0 top-12 z-50">
-        <OfflineNotice onRetry={() => (retry ? retry() : void me.refetch())} />
+  const shell = () => (
+    <div {...SCREEN_ROOT} className="flex h-dvh flex-col [&_.h-dvh]:h-full">
+      <LinkStatus place="float" />
+      <div className="min-h-0 flex-1">
+        <Suspense fallback={<Splash />}><UserEvents key={owner ?? persister.snapshotOwner() ?? 'anon'}>
+          <BrowserNotifications />
+          {children}
+        </UserEvents></Suspense>
       </div>
-      <Suspense fallback={<Splash />}>{children}</Suspense>
-    </>
+    </div>
   )
+  // Only the three routes whose data a snapshot can paint open before `/me`;
+  // every other route needs the account first (dm/group/pets would otherwise
+  // read and write with the previous account's identity).
+  const optimistic = location.pathname === '/' || /^\/(?:t|side)\/[^/]+$/.test(location.pathname)
+  const cached = hinted && optimistic
   // Known offline: open the page at once instead of sitting on the splash
   // while the session query runs out its retries.
-  if (offline && !me.data && !admin) return shell()
+  if (offline && !me.data) return shell()
+  if (cached && me.isPending) return shell()
   if (me.isPending) return <Splash />
   // Errors come before the empty state: a cookie conflict would otherwise sit
   // on the splash forever and never offer the way back.
   if (me.isError && !isApiError(me.error, 'unauthorized')) {
-    const transport = isApiError(me.error, 'network') || isApiError(me.error, 'api_down') || isApiError(me.error, 'timeout')
-    // A dead link must not take the whole shell away: keep the tabs and let
-    // each block say what it could not load.
-    if (transport && !admin) return shell()
+    const kind = classifyError(me.error)
+    // A dead link or a broken server must not take the whole shell away: keep
+    // the tabs and let each block say what it could not load.
+    if (kind === 'transport' || kind === 'server') return shell()
     return (
       <div className="grid h-dvh place-items-center gap-3 p-6">
         <ErrorState error={me.error} onRetry={() => void me.refetch()} />
@@ -176,26 +218,47 @@ export function RequireAuth({ children, admin }: { children: ReactNode; admin?: 
   if (!me.data) {
     return <Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />
   }
-  if (admin && me.data.role !== 'admin') {
+  return shell()
+}
+
+/** Admin pages open only once the session says admin; an unverified session never shows them. */
+export function RequireAdmin({ children }: { children: ReactNode }) {
+  const me = useMe()
+  const location = useLocation()
+  if (me.data?.role === 'admin') return children
+  if (me.data) {
     return (
       <div className="grid h-dvh place-items-center p-6">
         <ErrorState copy={{ code: 'forbidden', title: '没有权限', hint: '管理后台只对管理员开放。', detail: undefined }} />
       </div>
     )
   }
-  return (
-    <Suspense fallback={<Splash />}>
-      <UserEvents>{children}</UserEvents>
-    </Suspense>
-  )
+  // No answer about the session: the gate above already says the network is
+  // down and offers the retry, so this adds no second error under it.
+  if (me.isError) return null
+  if (me.isPending) return typeof navigator !== 'undefined' && !navigator.onLine ? null : <Splash />
+  return <Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />
 }
 
+const SHARE: Record<string, boolean> = { '/share/:token': false, '/shared/:token': false, '/v/:token': true }
 
-function guarded(route: AppRoute, element: ReactNode): ReactNode {
-  if (route.path === '/share/:token') return <ShareGate publicPage={false}>{element}</ShareGate>
-  if (route.path === '/shared/:token') return <ShareGate publicPage={false}>{element}</ShareGate>
-  if (route.path === '/v/:token') return <ShareGate publicPage>{element}</ShareGate>
-  return route.auth ? <RequireAuth admin={route.admin}>{element}</RequireAuth> : element
+export function PushOpen(): null {
+  const navigate = useNavigate()
+  useEffect(() => {
+    const onMessage = (event: MessageEvent): void => {
+      const data = event.data as { type?: unknown; url?: unknown } | null
+      if (data?.type !== 'push-open' || typeof data.url !== 'string') return
+      try {
+        const url = new URL(data.url, window.location.origin)
+        if (url.origin === window.location.origin) void navigate(url.pathname + url.search)
+      } catch {
+        void navigate('/notifications')
+      }
+    }
+    navigator.serviceWorker?.addEventListener('message', onMessage)
+    return () => navigator.serviceWorker?.removeEventListener('message', onMessage)
+  }, [navigate])
+  return null
 }
 
 function TrackRoute() {
@@ -220,23 +283,65 @@ function TrackRoute() {
 }
 
 export function App() {
+  const routes = pageRoutes(import.meta.env.DEV)
+  const signedIn = routes.filter((route) => route.auth && !(route.path in SHARE))
+  const { location, waiting } = useHeldLocation(codeFor)
   return (
-    <Suspense fallback={<Splash />}>
-      <TrackRoute />
-      <Routes>
-        {pageRoutes(import.meta.env.DEV).map((route) => (
-          <Route key={route.path} path={route.path} element={guarded(route, page(route.path))} />
-        ))}
-        <Route path="/pets" element={guarded(ROUTES.find((route) => route.path === '/pets')!, page('/pets'))}>
-          <Route index element={page('/pets/index')} />
-          {ROUTES.filter((route) => route.path.startsWith('/pets/')).map((route) => (
-            <Route key={route.path} path={route.path.slice('/pets/'.length)} element={page(route.path)} />
+    <ThemeProvider>
+      <TooltipProvider delayDuration={300}>
+        <Suspense fallback={<Splash />}>
+          <TrackRoute />
+      <PushOpen />
+      <Routes location={location}>
+        {routes
+          .filter((route) => !route.auth || route.path in SHARE)
+          .map((route) => (
+            <Route
+              key={route.path}
+              path={route.path}
+              element={route.path in SHARE ? <ShareGate publicPage={SHARE[route.path]!}>{page(route.path)}</ShareGate> : page(route.path)}
+            />
           ))}
+        <Route
+          element={
+            <RequireAuth>
+              <AppShell warm={WARM} />
+            </RequireAuth>
+          }
+        >
+          {signedIn
+            .filter((route) => !route.admin)
+            .map((route) => (
+              <Route key={route.path} path={route.path} element={inner(route.path)} />
+            ))}
+          <Route
+            element={
+              <RequireAdmin>
+                <Outlet />
+              </RequireAdmin>
+            }
+          >
+            {signedIn
+              .filter((route) => route.admin)
+              .map((route) => (
+                <Route key={route.path} path={route.path} element={inner(route.path)} />
+              ))}
+          </Route>
+          <Route path="/pets" element={inner('/pets')}>
+            <Route index element={inner('/pets/index')} />
+            {ROUTES.filter((route) => route.path.startsWith('/pets/')).map((route) => (
+              <Route key={route.path} path={route.path.slice('/pets/'.length)} element={inner(route.path)} />
+            ))}
+          </Route>
+          <Route path="/" element={inner('/')} />
         </Route>
-        <Route path="/" element={guarded(ROUTES.find((route) => route.path === '/')!, page('/'))} />
 
         <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </Suspense>
+        </Routes>
+        {waiting && <Waiting />}
+        <Toaster position="top-center" offset={{ top: 100 }} mobileOffset={{ top: 100 }} />
+      </Suspense>
+      </TooltipProvider>
+    </ThemeProvider>
   )
 }

@@ -53,7 +53,8 @@ export function FriendPicker({
     <div className="space-y-1.5">
       <Input
         id={id}
-        value={value}
+        // Settled picks show the nickname; focusing again brings the username back for editing.
+        value={focused ? value : (picked?.name ?? value)}
         placeholder={placeholder}
         autoComplete="off"
         onFocus={() => setFocused(true)}

@@ -4,6 +4,7 @@ import path from 'node:path'
 
 import type { FastifyReply, FastifyRequest } from 'fastify'
 
+import { prepareContent } from '../content-headers.js'
 import { HttpError } from '../tasks.js'
 
 /**
@@ -14,6 +15,8 @@ export type MediaScope = 'items' | 'drafts' | 'pets'
 
 const MIME: Record<string, string> = {
   mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -21,11 +24,20 @@ const MIME: Record<string, string> = {
   gif: 'image/gif',
 }
 
+export interface AlphaClip {
+  webm: string
+  hevc?: string
+}
+
 export interface MediaClip {
   name: string
   fileId?: string
   url: string
   poster: string
+  /** No stored cover: the poster is a guessed file path. */
+  posterFallback?: boolean
+  /** Transparent renditions: WebM for Chromium, HEVC for Safari. */
+  alpha?: AlphaClip
   /** 384px watermarked still for draft cards. */
   thumb?: string
   detailFileId?: string
@@ -48,6 +60,31 @@ export interface MediaClip {
   error?: string
 }
 
+/** Safe name with the expected media extension. */
+function mediaNamed(name: string, ext: string): string | null {
+  const safe = safeMediaName(name)
+  return safe?.toLowerCase().endsWith(ext) ? safe : null
+}
+
+/** Validated transparent file names from a manifest, keyed by state. */
+export type AlphaNames = Record<string, { webm?: string; hevc?: string }>
+
+export function alphaNames(manifest: { transparent?: unknown } | undefined): AlphaNames | undefined {
+  const transparent = manifest?.transparent
+  if (transparent === null || typeof transparent !== 'object') return undefined
+  const clips = (transparent as Record<string, unknown>).clips
+  if (clips === null || typeof clips !== 'object') return undefined
+  const out: AlphaNames = {}
+  for (const [key, raw] of Object.entries(clips as Record<string, unknown>)) {
+    if (safeMediaName(key) !== key || raw === null || typeof raw !== 'object') continue
+    const entry = raw as Record<string, unknown>
+    const webm = typeof entry.webm === 'string' ? mediaNamed(entry.webm, '.webm') : null
+    const hevc = typeof entry.hevc === 'string' ? mediaNamed(entry.hevc, '.mov') : null
+    if (webm) out[key] = { webm, ...(hevc ? { hevc } : {}) }
+  }
+  return Object.keys(out).length === 0 ? undefined : out
+}
+
 function kindOf(name: string): 'image' | 'video' {
   return /\.(png|jpe?g|webp|gif)$/i.test(name) ? 'image' : 'video'
 }
@@ -67,6 +104,16 @@ export function posterName(name: string): string {
 /** One path segment: no slashes, no `..`, no leading dot. */
 export function safeMediaName(name: string): string | null {
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes('..') ? name : null
+}
+/** Transparent portrait names, when the manifest declares both renditions. */
+export function alphaPortrait(manifest: { transparent?: unknown } | undefined): { png: string; webp: string } | undefined {
+  const transparent = manifest?.transparent
+  if (transparent === null || typeof transparent !== 'object') return undefined
+  const portrait = (transparent as Record<string, unknown>).portrait
+  if (portrait === null || typeof portrait !== 'object') return undefined
+  const png = typeof (portrait as Record<string, unknown>).png === 'string' ? mediaNamed((portrait as Record<string, unknown>).png as string, '.png') : null
+  const webp = typeof (portrait as Record<string, unknown>).webp === 'string' ? mediaNamed((portrait as Record<string, unknown>).webp as string, '.webp') : null
+  return png && webp ? { png, webp } : undefined
 }
 
 /** Names from a stored file list, skipping malformed entries. */
@@ -91,7 +138,7 @@ export function clipFileNames(files: unknown): string[] {
 }
 
 /** Stored file descriptors (`{name, sha256, bytes}`) become playable clips. */
-export function viewClips(scope: MediaScope, id: string, files: unknown): MediaClip[] {
+export function viewClips(scope: MediaScope, id: string, files: unknown, alpha?: AlphaNames): MediaClip[] {
   if (!Array.isArray(files)) return []
   const clips: MediaClip[] = []
   for (const item of files) {
@@ -103,13 +150,17 @@ export function viewClips(scope: MediaScope, id: string, files: unknown): MediaC
         const name = `${key}.mp4`
         const fileId = typeof state.fileId === 'string' ? state.fileId : undefined
         const url = typeof state.url === 'string' && state.url.startsWith('/api/mint/media/') ? state.url : fileId ? `/api/mint/media/${fileId}` : mediaUrl(scope, id, name)
-        const poster = typeof state.poster === 'string' && state.poster.startsWith('/api/mint/media/') ? state.poster : mediaUrl(scope, id, posterName(name))
+        const ownPoster = typeof state.poster === 'string' && state.poster.startsWith('/api/mint/media/')
+        const poster = ownPoster ? state.poster as string : mediaUrl(scope, id, posterName(name))
+        const transparent = alpha?.[key]
         clips.push({
           name,
           url,
           poster,
           coverUrl: poster,
+          ...(ownPoster ? {} : { posterFallback: true }),
           ...(fileId ? { fileId } : {}),
+          ...(transparent?.webm ? { alpha: { webm: mediaUrl(scope, id, transparent.webm), ...(transparent.hevc ? { hevc: mediaUrl(scope, id, transparent.hevc) } : {}) } } : {}),
           ...(typeof state.label === 'string' ? { label: state.label } : {}),
           ...(state.pending === true ? { pending: true } : {}),
           ...(state.failed === true ? { failed: true } : {}),
@@ -131,14 +182,15 @@ export function viewClips(scope: MediaScope, id: string, files: unknown): MediaC
       scope === 'drafts'
         ? typeof entry.url === 'string' && entry.url.startsWith('/api/mint/media/') ? entry.url : (byPreview ?? clean)
         : typeof entry.previewUrl === 'string' && entry.previewUrl.startsWith('/api/mint/media/') ? entry.previewUrl : (byPreview ?? clean)
-    const poster =
+    const ownPoster =
       typeof entry.coverUrl === 'string' && entry.coverUrl.startsWith('/api/mint/media/')
         ? entry.coverUrl
         : typeof entry.coverFileId === 'string'
           ? `/api/mint/media/${entry.coverFileId}`
           : typeof entry.poster === 'string' && entry.poster.startsWith('/api/mint/media/')
             ? entry.poster
-            : mediaUrl(scope, id, posterName(name))
+            : null
+    const poster = ownPoster ?? mediaUrl(scope, id, posterName(name))
     clips.push({
       name,
       ...(typeof entry.fileId === 'string' ? { fileId: entry.fileId } : {}),
@@ -147,6 +199,7 @@ export function viewClips(scope: MediaScope, id: string, files: unknown): MediaC
       ...(typeof entry.previewSmallFileId === 'string' ? { previewSmallFileId: entry.previewSmallFileId } : {}),
       url: scope === 'drafts' ? preview : clean,
       ...(typeof entry.previewSmallFileId === 'string' ? { thumb: `/api/mint/media/${entry.previewSmallFileId}` } : {}),
+      ...(ownPoster ? {} : { posterFallback: true }),
       poster,
       coverUrl: poster,
       ...(typeof entry.sha256 === 'string' ? { sha256: entry.sha256 } : {}),
@@ -178,32 +231,24 @@ export function petMediaPath(dataDir: string, id: string, name: string): string 
 }
 
 /** Streams a file with a single byte range, which is what <video> seeking uses. */
-export async function sendMedia(request: FastifyRequest, reply: FastifyReply, file: string): Promise<void> {
+export async function sendMedia(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  file: string,
+  cache: 'public' | 'private' | 'draft' = 'private',
+): Promise<void> {
   const info = await stat(file).catch(() => undefined)
   if (!info?.isFile()) throw new HttpError(404, 'not_found', '文件不存在')
   const mime = MIME[path.extname(file).slice(1).toLowerCase()]
   if (!mime) throw new HttpError(404, 'not_found', '文件类型不支持')
-  reply.header('cache-control', 'private, max-age=3600')
-  reply.type(mime)
-  const range = typeof request.headers.range === 'string' ? /^bytes=(\d*)-(\d*)$/.exec(request.headers.range) : null
-  if (!range) {
-    reply.header('content-length', info.size)
-    return reply.send(createReadStream(file))
-  }
-  const [, from, to] = range
-  let start = from ? Number(from) : 0
-  let end = to ? Number(to) : info.size - 1
-  if (!from && to) {
-    start = Math.max(0, info.size - Number(to))
-    end = info.size - 1
-  }
-  if (start > end || start >= info.size) {
-    return reply.code(416).header('content-range', `bytes */${info.size}`).send()
-  }
-  end = Math.min(end, info.size - 1)
-  return reply
-    .code(206)
-    .header('content-range', `bytes ${start}-${end}/${info.size}`)
-    .header('content-length', end - start + 1)
-    .send(createReadStream(file, { start, end }))
+  const prepared = prepareContent(request, reply, {
+    size: info.size,
+    mtimeMs: info.mtimeMs,
+    cache: cache === 'public' ? 'public, no-cache' : 'private, no-cache',
+    type: mime,
+    name: path.basename(file),
+    inline: true,
+  })
+  if (prepared.status === 304 || prepared.status === 416) return reply.send()
+  return reply.send(createReadStream(file, prepared.status === 206 ? { start: prepared.start, end: prepared.end } : undefined))
 }

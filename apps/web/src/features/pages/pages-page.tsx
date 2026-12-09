@@ -4,7 +4,7 @@ import { Link } from 'react-router'
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { BackLink } from '@/components/back-link'
+import { PageHeader } from '@/components/page-header'
 import { usePageActions, usePages, formatDate } from '@/features/pages/data'
 import { RailShell } from '@/features/agents/rail-shell'
 
@@ -12,16 +12,11 @@ export function PagesPage() {
   const pages = usePages()
 
   return (
-    <RailShell active="me">
-    <div className="min-h-dvh bg-background">
-      <header className="sticky top-0 z-10 border-b bg-background/90 backdrop-blur">
-        <div className="mx-auto flex h-12 max-w-3xl items-center gap-2 px-3">
-          <BackLink />
-          <h1 className="text-sm font-medium">我的网页</h1>
-        </div>
-      </header>
+    <RailShell>
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-3xl flex-col">
+      <PageHeader title="我的网页" />
 
-      <main className="mx-auto max-w-3xl space-y-3 px-4 py-6 md:px-6">
+      <main className="scrollbar-thin min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-6 md:px-6">
         {pages.isPending ? (
           navigator.onLine ? <Skeleton className="h-40" /> : null
         ) : pages.isError ? (

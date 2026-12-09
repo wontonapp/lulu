@@ -3,17 +3,7 @@
 export const CHAT_KINDS = ['main', 'side', 'task'] as const
 export type ChatKind = (typeof CHAT_KINDS)[number]
 
-export const AGENT_STATES = [
-  'idle',
-  'listening',
-  'thinking',
-  'working',
-  'speaking',
-  'waiting',
-  'sleeping',
-  'unavailable',
-  'unknown',
-] as const
+export const AGENT_STATES = ['idle', 'working', 'waiting'] as const
 export type AgentState = (typeof AGENT_STATES)[number]
 
 export const AGENT_TOOL_KINDS = ['search', 'browser', 'code', 'file', 'context'] as const
@@ -28,13 +18,14 @@ export const ROUND_ERROR_CATEGORIES = [
   'stopped_by_user',
   'context_overflow',
   'quota_exceeded',
+  'step_limit',
 ] as const
 export type RoundErrorCategory = (typeof ROUND_ERROR_CATEGORIES)[number]
 
 export const AGENT_REACTIONS = ['happy', 'sorry', 'greet'] as const
 export type AgentReaction = (typeof AGENT_REACTIONS)[number]
 
-export const BUBBLE_TYPES = ['text', 'deliverable', 'page', 'file', 'ask'] as const
+export const BUBBLE_TYPES = ['text', 'deliverable', 'page', 'file', 'ask', 'owner_ask'] as const
 export type BubbleType = (typeof BUBBLE_TYPES)[number]
 
 /** The avatar currently shown for the Agent. */
@@ -130,16 +121,118 @@ export interface AgentMemories {
   memories: AgentMemory[]
 }
 
-/** The only things a working state may expose; never raw arguments or tokens. */
+/** The only things a working step may expose; never raw arguments or tokens. */
+export const AGENT_STEP_KINDS = [
+  'search',
+  'browse',
+  'file-read',
+  'file-write',
+  'code',
+  'image',
+  'video',
+  'connector',
+  'skill',
+  'subtask',
+  'ask',
+  'plan',
+  'other',
+] as const
+export type AgentStepKind = (typeof AGENT_STEP_KINDS)[number]
+
+export const AGENT_STEP_STATUSES = ['running', 'done', 'failed', 'waiting', 'stopped', 'unknown'] as const
+export type AgentStepStatus = (typeof AGENT_STEP_STATUSES)[number]
+
+export type AgentStepTarget =
+  | { kind: 'count'; value: number; unit: 'hits' | 'percent' }
+  | { kind: 'domain'; value: string }
+  | { kind: 'file'; name: string; path: string; size?: number; mime?: string }
+  | { kind: 'connector'; id: string; name: string; readOnly: boolean }
+  | { kind: 'task'; id: string }
+  | { kind: 'page'; id: string; title: string }
+  | { kind: 'image'; deliverableId?: string; prompt: string }
+  | { kind: 'url'; value: string }
+
 export type AgentToolTarget =
   | { kind: 'domain'; value: string }
   | { kind: 'file'; name: string }
   | { kind: 'connector'; name: string }
 
+export interface AgentStepDetailSearch {
+  query: string
+  total: number
+  hits: { title: string; url: string; site: string }[]
+}
+export interface AgentStepDetailBrowse {
+  pageTitle: string
+  site: string
+  url: string
+}
+export interface AgentStepDetailFile {
+  name: string
+  path: string
+  size: number | null
+  bytesWritten?: number
+  action: 'read' | 'list' | 'write' | 'edit' | 'deliver'
+}
+export interface AgentStepDetailCode {
+  language: 'shell' | 'python'
+  summary: string
+  tail: string
+  exitCode: number | null
+  truncated: boolean
+}
+export interface AgentStepDetailImage {
+  prompt: string
+  count: number
+  deliverableIds: string[]
+  failed: number
+}
+export interface AgentStepDetailConnector {
+  connector: string
+  readOnly: boolean
+  result: string
+}
+export interface AgentStepDetailSubtask {
+  taskId: string
+  title: string
+  progress: number
+  status: string
+}
+export interface AgentStepDetailAsk {
+  question: string
+  options: string[]
+}
+export interface AgentStepDetailText {
+  result: string
+}
+
 export interface ActivityStep {
-  kind: AgentToolKind
-  target: AgentToolTarget | null
-  at: string
+  id: string
+  roundId: string
+  ownerUserId: string
+  seq: number
+  kind: AgentStepKind
+  status: AgentStepStatus
+  title: string
+  target: AgentStepTarget | null
+  startedAt: string
+  endedAt: string | null
+  durationMs: number | null
+  error: string | null
+  errorCode: string | null
+  detail:
+    | AgentStepDetailSearch
+    | AgentStepDetailBrowse
+    | AgentStepDetailFile
+    | AgentStepDetailCode
+    | AgentStepDetailImage
+    | AgentStepDetailConnector
+    | AgentStepDetailSubtask
+    | AgentStepDetailAsk
+    | AgentStepDetailText
+    | null
+  /** A human-only line; never sent to the model. */
+  note: string | null
 }
 
 export interface ActivityTask {
@@ -149,9 +242,12 @@ export interface ActivityTask {
   progress: number
 }
 
+/** One dispatched batch. A task waiting for an answer is neither done nor being worked on. */
 export interface ActivityBatch {
   total: number
   done: number
+  working: number
+  waiting: number
 }
 
 export interface ActivityQuota {
@@ -166,18 +262,21 @@ export interface ActivityQuota {
 export interface AgentActivity {
   roundId: string | null
   steps: ActivityStep[]
+  stepCount?: number
   tasks: ActivityTask[]
   /** The latest dispatch batch that still has active cards. */
   batch: ActivityBatch | null
   quota: ActivityQuota | null
+  /** Input tokens of the session's latest first step against the model's window; null when no turn has run yet. */
+  context: { used: number; window: number } | null
   updatedAt: string
 }
 
-export interface AgentCheckSettings {
+export interface HeartbeatSettings {
   enabled: boolean
-  perDay: number
-  window: string
+  quietHours: string
   list: string
+  intervalMinutes: number
 }
 
 /** A BYOK model with the user-visible context budget. */
@@ -193,7 +292,7 @@ export interface ModelLimitsBody {
   maxOutput?: number
 }
 
-export const USAGE_PURPOSES = ['chat', 'compact', 'history', 'check', 'task', 'cobuild'] as const
+export const USAGE_PURPOSES = ['chat', 'compact', 'history', 'check', 'task', 'cobuild', 'voice', 'image', 'predict_followup', 'predict_autocomplete'] as const
 export type UsagePurpose = (typeof USAGE_PURPOSES)[number]
 
 /** Who caused a model call; friend/group ids come with A41. */

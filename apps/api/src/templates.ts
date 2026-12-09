@@ -51,7 +51,7 @@ export const BUILTIN_TEMPLATES: Builtin[] = [
     id: 'builtin-page-ledger',
     title: '做一个记账小页',
     description: '自己记收支，存在网页里，还能问模型',
-    prompt: '做一个简单的记账网页：可以记一笔收入或支出（金额、说明、日期），列表能删，合计即时更新，数据存在浏览器这一侧下次打开还在；再放一个“分析一下”按钮，把最近记录交给模型给出省钱的建议。按 zing 的存储和模型能力写 public/zing.page.json，手机也要好看，发布预览并自检。',
+    prompt: '做一个简单的记账网页：可以记一笔收入或支出（金额、说明、日期），列表能删，合计即时更新，数据存进网页的 db，下次打开还在；再放一个“分析一下”按钮，把最近记录交给模型给出省钱的建议。用 claude.use("db") 存记录、claude.use("sample") 做分析，能力写进 public/.artifact.json，手机也要好看，发布预览并自检。',
     icon: 'file-text',
   },
   {

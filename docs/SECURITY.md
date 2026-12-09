@@ -35,6 +35,25 @@ once the real daemon exists.
 - **Service worker**: only static assets are precached; `/api/*` and `/healthz`
   stay network-first (`navigateFallbackDenylist`).
 
+## Chat safety gate
+
+Visitor DMs and groups run an entry check before the agent answers and an exit
+check before the draft is sent.
+
+- Entry verdicts are three levels: `pass`, `decline` (out of scope once) and
+  `stop` (injection, impersonation, secret/prompt requests, repeated probing).
+  A decline is generated as a short normal reply and does not pause the chat;
+  another decline by the same sender within 30 minutes escalates to stop.
+- An exit hit keeps the draft and asks the owner instead of sending it.
+- A check that itself fails (timeout, connection, truncated/bad JSON) never
+  lets the draft through. The message goes unanswered, the chat stays open, and
+  the reader is told to resend; the category stays in collapsed details. A stop
+  pauses the chat until the owner restores it from the safety card.
+- Verdicts are plain JSON with `level`/`hit` as the first field. There is no
+  regex fallback: only a complete JSON object is accepted. Failure logs carry
+  category, model source, elapsed time, output tokens and finish reason only,
+  never prompt text.
+
 ## Threat notes
 
 - **Command injection** — the model writes command lines. The sandbox is the

@@ -23,7 +23,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { AdminMachines } from '@/features/admin/machines'
-import { AdminShell } from '@/features/admin/shell'
+import { AdminShell, adminPath } from '@/features/admin/shell'
 import { formatTime } from '@/lib/format'
 
 import {
@@ -122,7 +122,7 @@ function CreateActivityDialog({ open, onOpenChange }: { open: boolean; onOpenCha
             <SelectTrigger><SelectValue placeholder="条件" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="none">无条件的</SelectItem>
-              <SelectItem value="task_used_today">今天真的用过噜噜</SelectItem>
+              <SelectItem value="message_today">今天发过消息</SelectItem>
             </SelectContent>
           </Select>
           <div className="flex items-center gap-2 text-sm">
@@ -138,7 +138,7 @@ function CreateActivityDialog({ open, onOpenChange }: { open: boolean; onOpenCha
               <div key={index} className="flex items-center gap-1.5 rounded-md border p-1.5">
                 <Select value={reward.type} onValueChange={(value) => update(index, { type: value as RewardDraft['type'] })}>
                   <SelectContent>
-                    <SelectItem value="credits">额度</SelectItem>
+                    <SelectItem value="credits">点数</SelectItem>
                     <SelectItem value="potion">药水</SelectItem>
                     <SelectItem value="pet">噜噜</SelectItem>
                   </SelectContent>
@@ -350,8 +350,8 @@ function FreezeTab() {
             <AlertDialogTitle>{pending?.status === 'frozen' ? '解冻' : '冻结'} {pending?.id}？</AlertDialogTitle>
             <AlertDialogDescription>
               {pending?.status === 'frozen'
-                ? '解冻只恢复作品定义，已吊销的噜噜和药水不会复活。'
-                : '冻结后立刻下架，所有已发出的噜噜和没喝的药水都会被吊销，喝过的动作片段也会撤下；解冻也不会复活它们。'}
+                ? '解冻只恢复作品定义，已停用的噜噜和药水不会复活。'
+                : '冻结后立刻下架，所有已发出的噜噜和没喝的药水都会被停用，喝过的动作片段也会撤下；解冻也不会复活它们。'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -393,15 +393,15 @@ function GrantTab() {
       <Input inputMode="numeric" placeholder="点数" value={amount} onChange={(event) => setAmount(event.target.value)} />
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={tradable} onChange={(event) => setTradable(event.target.checked)} />
-        进可交易账户；不勾选只能设计
+        进可交易账户；不勾选只进不可交易账户
       </label>
       {error && <p className="text-xs text-destructive">{error}</p>}
       <Button disabled={username.trim() === '' || !Number.isInteger(value) || value < 1} onClick={() => setConfirm(true)}>确认发放</Button>
-      {result && <p className="rounded-md border border-ok/40 bg-ok/5 px-3 py-2 text-xs text-ok">已向 {result.username} 发放。他现在可交易 {result.tradable} 点、不可交易 {result.bound} 点。</p>}
+      {result && <p className="rounded-md border border-ok/40 bg-ok/5 px-3 py-2 text-xs text-ok">已向 {result.username} 发放。他现在可交易 {result.tradable} 点数、不可交易 {result.bound} 点数。</p>}
       <AlertDialog open={confirm} onOpenChange={setConfirm}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>给 {username} 发放 {value} 点？</AlertDialogTitle>
+            <AlertDialogTitle>给 {username} 发放 {value} 点数？</AlertDialogTitle>
             <AlertDialogDescription>发放后不可撤回，会记进流水和账本来源。</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -510,7 +510,7 @@ function RateRow({ rate, editing, amount, onAmount }: { rate: TaxRate; editing: 
           <span className="text-xs text-muted-foreground">点</span>
         </>
       ) : (
-        <span className="font-medium tabular-nums">{rate.amount} 点</span>
+        <span className="font-medium tabular-nums">{rate.amount} 点数</span>
       )}
     </div>
   )
@@ -574,7 +574,7 @@ function TaxTab() {
           {taxes.data.changes.length === 0 && <p>还没有改过。</p>}
           {taxes.data.changes.map((change: TaxChange) => (
             <p key={change.seq}>
-              {formatTime(change.effectiveAt)} · {change.kind === 'character' ? '角色' : '药水'} {change.slot} 秒内：{change.oldAmount} → {change.newAmount} 点
+              {formatTime(change.effectiveAt)} · {change.kind === 'character' ? '角色' : '药水'} {change.slot} 秒内：{change.oldAmount} → {change.newAmount} 点数
             </p>
           ))}
         </div>
@@ -586,13 +586,13 @@ function TaxTab() {
 export function AdminPetsPage() {
   const navigate = useNavigate()
   return (
-    <AdminShell section="pets" onSection={(value) => navigate(value === 'pets' ? '/admin/pets' : '/admin')}>
+    <AdminShell section="pets" onSection={(value) => navigate(adminPath(value))}>
       <h1 className="mb-3 text-base font-medium">噜噜管理</h1>
       <Tabs defaultValue="activities">
         <TabsList className="scroll-hint-x max-w-full justify-start [&>button]:flex-none">
           <TabsTrigger value="activities">活动管理</TabsTrigger>
           <TabsTrigger value="freeze">作品冻结</TabsTrigger>
-          <TabsTrigger value="grant">发放额度</TabsTrigger>
+          <TabsTrigger value="grant">发放点数</TabsTrigger>
           <TabsTrigger value="log">设计日志</TabsTrigger>
           <TabsTrigger value="tax">算力税</TabsTrigger>
           <TabsTrigger value="machines">扭蛋机</TabsTrigger>

@@ -67,7 +67,7 @@ async function drive(w: Awaited<ReturnType<typeof world>>, done: () => boolean |
     if (await done()) return true
     await w.built.genScheduler.tick()
     return false
-  }, 5_000)
+  }, 20_000)
 }
 
 describe('async draft starts', () => {

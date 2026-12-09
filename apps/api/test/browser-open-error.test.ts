@@ -8,7 +8,7 @@ describe('browser open failures', () => {
   it('names an unreachable preview as not published, not a generic failure', () => {
     expect(browserOpenFailure('page.goto: net::ERR_CONNECTION_REFUSED at http://172.30.0.1:3027/p/x', `${PREVIEW}/p/x`, PREVIEW)).toEqual({
       category: 'preview_not_published',
-      message: expect.stringContaining('preview.publish'),
+      message: expect.stringMatching(/preview_(new|update)/),
     })
   })
 

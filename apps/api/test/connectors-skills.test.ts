@@ -1,13 +1,27 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
 import FormData from 'form-data'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
+import { item } from '../src/connectors/adapters/types.js'
+import { withinRoot } from '../src/connectors/skills.js'
+
+// Git clones are the only network part of these previews.
+vi.mock('../src/connectors/skills.js', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>()
+  return {
+    ...actual,
+    cloneAt: async (_config: unknown, _url: string, _commit: string, dest: string) => {
+      await mkdir(dest, { recursive: true })
+      await writeFile(path.join(dest, 'SKILL.md'), '---\nname: root-skill\ndescription: 根目录技能\n---\n正文')
+    },
+  }
+})
 
 const run = promisify(execFile)
 const closers: (() => Promise<void>)[] = []
@@ -115,5 +129,64 @@ describe('skill connector', () => {
     expect(preview.statusCode).toBe(422)
     expect((preview.json() as { error: { category: string } }).error.category).toBe('upstream_error')
     await rm(dir, { recursive: true, force: true })
+  })
+})
+
+it('overwrites dirty proxy vars and fails closed without a proxy', async () => {
+  const { gitEnv } = await import('../src/connectors/skills.js')
+  const saved = { ...process.env }
+  Object.assign(process.env, {
+    http_proxy: 'http://127.0.0.1:7890',
+    HTTPS_PROXY: 'http://127.0.0.1:7890',
+    ALL_PROXY: 'socks5://127.0.0.1:1080',
+    all_proxy: 'socks5://127.0.0.1:1080',
+    NO_PROXY: 'localhost,127.0.0.1',
+    no_proxy: 'localhost,127.0.0.1',
+  })
+  try {
+    const env = gitEnv({ connectorAllowPrivate: false, connectorProxy: 'http://10.0.0.2:3129', pushProxy: 'http://127.0.0.1:7890' } as never)
+    for (const key of ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY']) expect(env[key]).toBe('http://10.0.0.2:3129')
+    for (const key of ['ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy']) expect(env[key]).toBeUndefined()
+    let failure: unknown
+    try {
+      gitEnv({ connectorAllowPrivate: false, connectorProxy: '' } as never)
+    } catch (error) {
+      failure = error
+    }
+    expect(failure).toMatchObject({ category: 'egress_blocked' })
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]
+    Object.assign(process.env, saved)
+  }
+})
+
+describe('skill subpath boundary', () => {
+  it('accepts the root itself and anything below it, rejects escapes', () => {
+    expect(withinRoot('/data/tmp', '/data/tmp')).toBe(true)
+    expect(withinRoot('/data/tmp', '/data/tmp/skills/x')).toBe(true)
+    expect(withinRoot('/data/tmp', '/data/tmp-sibling')).toBe(false)
+    expect(withinRoot('/data/tmp', '/data/tmp/../storage')).toBe(false)
+  })
+
+  it('previews a git skill without a subpath', async () => {
+    const { built, userId } = await harness()
+    const view = await built.connectors.preview(userId, { git: 'https://github.com/example/skills', commit: 'a'.repeat(40) })
+    expect(view.tools).toHaveLength(1)
+    expect(view.tools[0]!.name).toBe('root-skill')
+  })
+
+  it('rejects a subpath that leaves the clone and removes the temp tree', async () => {
+    const { built, userId } = await harness()
+    built.connectors.index.put('skill-anthropic', item('skill-anthropic', 'skills/x/SKILL.md', { title: 'x', payload: { path: 'skills/x/SKILL.md' } }))
+    vi.spyOn(built.connectors.index, 'resolve').mockResolvedValueOnce({
+      kind: 'skill',
+      git: { url: 'https://github.com/example/skills', commit: 'a'.repeat(40), subpath: '../../storage' },
+      domains: [],
+      fields: [],
+      version: null,
+    })
+    await expect(built.connectors.preview(userId, { source: 'skill-anthropic', ref: 'skills/x/SKILL.md' })).rejects.toThrow(/跑出了仓库/)
+    const dir = path.join(built.config.dataDir, 'connector-tmp')
+    expect(await readdir(dir).catch(() => [])).toEqual([])
   })
 })

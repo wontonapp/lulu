@@ -1,12 +1,31 @@
 export type Kind = 'character' | 'transform'
 export type Via = 'default' | 'mint' | 'buy' | 'gift' | 'activity'
 
+export interface AlphaSources {
+  webm: string
+  hevc?: string
+}
+
+export interface TransparentStill {
+  png: string
+  webp: string
+}
+
+export interface AlphaStill {
+  /** Original still, for browsers that fail on the transparent WebP. */
+  portraitFallback?: string | null
+  portraitAlpha?: TransparentStill
+  transparentPortrait?: boolean
+}
+
 export interface MediaClip {
   name: string
   url: string
+  alpha?: AlphaSources
   /** 384px thumb when the API derived one. */
   thumb?: string
   poster: string
+  portrait?: string | null
   sha256?: string
   bytes?: number
   kind?: 'image' | 'video'
@@ -46,6 +65,9 @@ export interface Item {
   contentHash: string
   manifest: Manifest
   portrait: string | null
+  portraitFallback?: string | null
+  portraitAlpha?: TransparentStill
+  transparentPortrait?: boolean
   /** 384px portrait for lists. */
   portraitSmall?: string
   turnaround?: string | null
@@ -64,13 +86,17 @@ export interface Pet {
   characterId: string
   name: string
   via: Via
+  source: string | null
   status: 'active' | 'revoked'
   createdAt: string
   character: { id: string; name: string } | null
   portrait: string | null
+  portraitFallback?: string | null
+  portraitAlpha?: TransparentStill
+  transparentPortrait?: boolean
   portraitSmall?: string
   clips: MediaClip[]
-  unlocked: { id: string; transformId: string; name: string; clips: MediaClip[] }[]
+  unlocked: { id: string; transformId: string; name: string; portrait?: string | null; portraitSmall?: string; clips: MediaClip[] }[]
 }
 
 export interface Potion {
@@ -78,6 +104,7 @@ export interface Potion {
   transformId: string
   holderId: string
   via: Via
+  source: string | null
   status: 'unused' | 'generating' | 'used' | 'revoked'
   usedOnPet: string | null
   usedAt: string | null
@@ -95,14 +122,18 @@ export interface Credits {
 export interface CreditEntry {
   seq: number
   txId: string
-  account: 'tradable' | 'bound'
   amount: number
+  account: 'tradable' | 'bound' | 'mixed'
+  boundAmount: number
+  tradableAmount: number
   reason: string
+  business: string
+  status: 'settled' | 'refunded' | 'processing'
   ref: string | null
   createdAt: string
 }
 
-export interface StarterRole {
+export interface StarterRole extends AlphaStill {
   id: string
   name: string
   animal: string
@@ -165,19 +196,33 @@ export interface TaxChange {
   effectiveAt: string
 }
 
+export interface BountyDelivery {
+  id: string
+  takerId: string
+  takerName: string | null
+  deliverableRef: string
+  deliveredAt: string
+  rejected: boolean
+  best: boolean
+}
+
 export interface Bounty {
   id: string
   posterId: string
   posterName: string | null
   title: string
   credits: number
-  status: 'open' | 'taken' | 'delivered' | 'paid' | 'cancelled'
-  takerId: string | null
-  takerName: string | null
-  deliverableRef: string | null
+  status: 'open' | 'settled' | 'cancelled'
+  takers: number
+  deliveries: BountyDelivery[]
+  bestDeliveryId: string | null
+  mineTaken: boolean
+  mineDelivered: boolean
   deadlineAt: string
+  autoSettleAt: string
   createdAt: string
   updatedAt: string
+  settledAt: string | null
 }
 
 export interface LedgerEvent {
@@ -238,14 +283,14 @@ export interface Draft {
     votes?: { segment: number; votes: { ok: boolean; issues: string[] }[] }[]
   } | null
   similarTo: string[]
-  similar: { id: string; name: string; portrait: string | null }[]
+  similar: { id: string; name: string; portrait: string | null; portraitFallback?: string | null; transparentPortrait?: boolean }[]
   createdAt: string
 }
 
 export interface Order {
   id: string
   kind: Kind
-  request: { name?: string; description?: string; actions?: MintAction[]; signature?: { name: string; durationSec: number; motion: string }; photo?: string }
+  request: { name?: string; description?: string; actions?: MintAction[]; signature?: { name: string; durationSec: number; motion: string }; signatureNote?: string; photo?: string }
   /** Owner's own photo for this design; only the order page shows it. */
   photoUrl?: string | null
   basePetId: string | null
@@ -271,7 +316,7 @@ export interface AdminOrder {
   userId: string
   username: string | null
   kind: Kind
-  request: { name?: string; description?: string; actions?: MintAction[]; signature?: { name: string; durationSec: number; motion: string } }
+  request: { name?: string; description?: string; actions?: MintAction[]; signature?: { name: string; durationSec: number; motion: string }; signatureNote?: string }
   summary: string | null
   status: Order['status']
   attempts: number

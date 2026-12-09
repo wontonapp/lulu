@@ -5,7 +5,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
-import { billableTokens, parseLimits, pointsOf, quotaWindow, writeDayRule } from '../src/quota.js'
+import { billableTokens, parseLimits, pointsOf, QuotaService, quotaWindow, writeDayRule } from '../src/quota.js'
+import { UsageLedger } from '../src/usage.js'
 import { TOOLS } from '@cellar/shared'
 
 const closers: (() => Promise<void>)[] = []
@@ -195,8 +196,8 @@ describe('quota windows and grants', () => {
 describe('agent read-only quota tool', () => {
   it('has a remaining tool and no setter', async () => {
     const names = TOOLS.map((tool) => tool.name)
-    expect(names).toContain('quota.remaining')
-    expect(names.filter((name) => name.startsWith('quota.'))).toEqual(['quota.remaining'])
+    expect(names).toContain('quota_remaining')
+    expect(names.filter((name) => name.startsWith('quota_'))).toEqual(['quota_remaining'])
   })
 })
 
@@ -230,9 +231,44 @@ describe('quota ledger', () => {
     await built.app.inject({ method: 'POST', url: `/api/tasks/${main.id}/messages`, headers: { cookie }, payload: { text: '跑' } })
     await waitFor(async () => built.db.task(main.id)!.status === 'failed')
     expect(built.db.task(main.id)!.error_category).toBe('quota_exceeded')
+    // The limit is a failed round, not something the model said.
+    expect(built.db.messages(main.id).filter((row) => row.role === 'assistant')).toHaveLength(0)
+    const rounds = built.db.raw.prepare('SELECT summary FROM rounds WHERE task_id = ?').all(main.id) as { summary: string }[]
+    expect(JSON.parse(rounds[0]!.summary)).toMatchObject({ ok: false, category: 'quota_exceeded' })
+    expect(JSON.parse(rounds[0]!.summary).error).toContain('quota_exceeded')
     // A reader that only sees events must learn the run ended.
     const events = await built.log.history(main.id)
     const last = events.filter((event) => event.kind === 'task.status').at(-1)
     expect(last?.payload).toMatchObject({ status: 'failed' })
+    expect(events.filter((event) => event.kind === 'round.finished').at(-1)?.payload).toMatchObject({ status: 'failed', category: 'quota_exceeded' })
+    expect(events.filter((event) => event.kind === 'task.failed').at(-1)?.payload).toMatchObject({ category: 'quota_exceeded' })
+  })
+})
+
+describe('near-limit reminders', () => {
+  it('reminds at 80 percent without waiting for the limit', async () => {
+    const { built, admin } = await harness()
+    await user(built, admin)
+    const alice = built.db.userByUsername('alice')!
+    const ledger = new UsageLedger(built.db)
+    const quota = new QuotaService(built.db, built.config, ledger)
+    quota.save(alice.id, '全部: 100点/天 提醒', 'test')
+    ledger.record({ userId: alice.id, scope: 'self', purpose: 'chat', source: 'platform', inputTokens: Math.ceil(built.config.quotaTokensPerPoint * 81), outputTokens: 0, taskId: built.db.ensureMainTask(alice.id).id })
+    const checks = quota.checks(alice.id, 'Asia/Shanghai', 10)
+    const reminded = checks.reminded
+    expect(reminded.some((check) => check.rule.key === 'all@80')).toBe(true)
+    expect(quota.checks(alice.id, 'Asia/Shanghai', 10).paused).toHaveLength(0)
+  })
+
+  it('gives the same reminder for the default group cap', async () => {
+    const { built, admin } = await harness()
+    await user(built, admin)
+    const alice = built.db.userByUsername('alice')!
+    const ledger = new UsageLedger(built.db)
+    const quota = new QuotaService(built.db, built.config, ledger)
+    const task = built.db.ensureMainTask(alice.id)
+    ledger.record({ userId: alice.id, scope: 'group:g1', purpose: 'chat', source: 'platform', inputTokens: Math.ceil(built.config.quotaTokensPerPoint * (built.config.defaultGroupPoints * 0.85)), outputTokens: 0, taskId: task.id })
+    const reminded = quota.checks(alice.id, 'Asia/Shanghai', 10, Date.now(), { kind: 'group', id: 'g1', name: '测试群' }).reminded
+    expect(reminded.some((check) => check.rule.key === 'group:g1@80')).toBe(true)
   })
 })

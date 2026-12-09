@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { admin, balance, call, cleanup, errorCode, fakeAgent, FakeBackend, grant, guest, harness, makeAudioClip, makeClip, user, userIdOf } from './mint-helpers.js'
 import { Defaults } from '../src/gen/defaults.js'
@@ -21,12 +21,14 @@ interface Role {
   name: string
   pending?: boolean
   unlisted?: boolean
-  edition?: number
+  edition?: number | null
   price?: number
   turnaround?: boolean
   voice?: string
   voiceName?: string
   audio?: boolean
+  transparent?: boolean
+  noHevc?: boolean
   signature?: string
 }
 
@@ -45,6 +47,17 @@ async function dirWith(roles: Role[], potions: Role[] = []): Promise<{ character
       await writeFile(path.join(folder, `${clip}.mp4`), await readFile(row.audio ? await makeAudioClip(folder) : await makeClip(folder)))
       const signed = kind === 'characters' && row.signature !== undefined
       if (signed) await writeFile(path.join(folder, 'signature.mp4'), await readFile(row.audio ? await makeAudioClip(folder) : await makeClip(folder)))
+      const alphaClip = async (key: string): Promise<void> => {
+        const bytes = await readFile(path.join(folder, `${key}.mp4`))
+        await writeFile(path.join(folder, `${key}-alpha.webm`), bytes)
+        if (!row.noHevc) await writeFile(path.join(folder, `${key}-alpha.mov`), bytes)
+      }
+      if (row.transparent) {
+        await writeFile(path.join(folder, 'portrait-alpha.png'), PNG)
+        await writeFile(path.join(folder, 'portrait-alpha.webp'), PNG)
+        await alphaClip(clip)
+        if (signed) await alphaClip('signature')
+      }
       await writeFile(
         path.join(folder, 'manifest.json'),
         JSON.stringify({
@@ -60,6 +73,14 @@ async function dirWith(roles: Role[], potions: Role[] = []): Promise<{ character
           ...(row.voiceName === undefined ? {} : { voiceName: row.voiceName }),
           ...(row.signature === undefined ? {} : { signature: { name: row.signature, durationSec: 4, motion: 'nod off' } }),
           ...(kind === 'potions' ? { actions: [{ name: '发光', durationSec: 3, motion: 'glow' }] } : {}),
+          ...(row.transparent
+            ? {
+                transparent: {
+                  portrait: { png: 'portrait-alpha.png', webp: 'portrait-alpha.webp' },
+                  clips: { [clip]: { webm: `${clip}-alpha.webm`, hevc: `${clip}-alpha.mov` }, ...(signed ? { signature: { webm: 'signature-alpha.webm', hevc: 'signature-alpha.mov' } } : {}) },
+                },
+              }
+            : {}),
         }),
       )
     }
@@ -134,6 +155,81 @@ describe('starter cats', () => {
     expect((await call(built, 'POST', '/api/mint/starter/cat', bob)).statusCode).toBe(201)
     expect(errorCode(await call(built, 'POST', '/api/mint/starter/nope', bob))).toBe('invalid_input')
     expect((await call(built, 'GET', '/api/mint/starter', bob)).json()).toMatchObject({ available: false })
+  })
+
+  it('serves transparent renditions and keeps the opaque ones as fallback', async () => {
+    const { built, alice } = await setup([
+      { id: 'cat-white', name: '白猫', transparent: true, signature: '歪头' },
+      { id: 'cat', name: '灰猫' },
+    ])
+    const starter = (await call(built, 'GET', '/api/mint/starter', alice)).json() as {
+      roles: { id: string; portrait: string; portraitFallback?: string; portraitAlpha?: { webp: string }; clips: { name: string; alpha?: { webm: string; hevc?: string } }[] }[]
+    }
+    const white = starter.roles.find((role) => role.id === 'cat-white')!
+    expect(white.portrait).toContain('portrait-alpha.webp')
+    expect(white.portraitFallback).toContain('portrait.png')
+    expect(white.portraitAlpha!.webp).toContain('portrait-alpha.webp')
+    const idle = white.clips.find((clip) => clip.name === 'idle.mp4')!
+    expect(idle.alpha!.webm).toContain('idle-alpha.webm')
+    expect(idle.alpha!.hevc).toContain('idle-alpha.mov')
+    for (const url of [white.portrait, white.portraitAlpha!.webp, idle.alpha!.webm, idle.alpha!.hevc].filter((url): url is string => url !== undefined)) {
+      expect((await call(built, 'GET', url, alice)).statusCode, url).toBe(200)
+    }
+
+    const plain = starter.roles.find((role) => role.id === 'cat')!
+    expect(plain.portraitAlpha).toBeUndefined()
+    expect(plain.clips[0]!.alpha).toBeUndefined()
+    const item = (await call(built, 'GET', '/api/mint/items/cat-white', alice)).json().item as {
+      portrait: string
+      portraitSmall: string
+      transparentPortrait?: boolean
+      version: number
+      clips: { name: string; alpha?: { webm: string } }[]
+    }
+    expect(item.transparentPortrait).toBe(true)
+    expect(item.portrait).toContain('portrait-alpha.webp')
+    expect(item.portraitSmall).toContain('portrait-alpha-384.webp')
+    expect(item.clips.find((clip) => clip.name === 'signature.mp4')!.alpha!.webm).toContain('signature-alpha.webm')
+    expect((await call(built, 'GET', item.portraitSmall, alice)).statusCode).toBe(200)
+
+    const pet = (await call(built, 'POST', '/api/mint/starter/cat-white', alice)).json().pet as { id: string }
+    const mine = (await call(built, 'GET', '/api/mint/pets', alice)).json().pets as { id: string; portrait: string; transparentPortrait?: boolean }[]
+    const adopted = mine.find((one) => one.id === pet.id)!
+    expect(adopted.portrait).toContain('portrait-alpha.webp')
+    expect(adopted.transparentPortrait).toBe(true)
+
+    const agent = ((await call(built, 'GET', '/api/agent', alice)).json() as { agent: { pet: { portraitFallback?: string; transparentPortrait?: boolean } } }).agent.pet
+    expect(agent.portraitFallback).toContain('portrait.png')
+    expect(agent.transparentPortrait).toBe(true)
+
+    await new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    const again = built.db.raw.prepare('SELECT version FROM item_definitions WHERE id = ?').get('cat-white') as { version: number }
+    expect(again.version).toBe(item.version)
+  })
+
+  it('drops declared HEVC while the file is missing', async () => {
+    const { built, alice } = await setup([{ id: 'cat-white', name: '白猫', transparent: true, noHevc: true }])
+    const starter = (await call(built, 'GET', '/api/mint/starter', alice)).json() as {
+      roles: { id: string; clips: { alpha?: { webm: string; hevc?: string } }[] }[]
+    }
+    const idle = starter.roles[0]!.clips[0]!
+    expect(idle.alpha!.webm).toContain('idle-alpha.webm')
+    expect(idle.alpha!.hevc).toBeUndefined()
+    const item = (await call(built, 'GET', '/api/mint/items/cat-white', alice)).json().item as { clips: { alpha?: { hevc?: string } }[] }
+    expect(item.clips[0]!.alpha!.hevc).toBeUndefined()
+  })
+
+  it('ignores transparent names that escape the character dir', async () => {
+    const { built, alice, dirs } = await setup([{ id: 'cat-white', name: '白猫', transparent: true }])
+    const file = path.join(dirs.characters, 'cat-white', 'manifest.json')
+    const manifest = JSON.parse(await readFile(file, 'utf8')) as { transparent: { portrait: { png: string }; clips: { idle: { webm: string } } } }
+    manifest.transparent.portrait.png = '../portrait.png'
+    manifest.transparent.clips.idle.webm = '../idle-alpha.webm'
+    await writeFile(file, JSON.stringify(manifest))
+    await new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    const item = (await call(built, 'GET', '/api/mint/items/cat-white', alice)).json().item as { portraitAlpha?: unknown; clips: { alpha?: unknown }[] }
+    expect(item.portraitAlpha).toBeUndefined()
+    expect(item.clips[0]!.alpha).toBeUndefined()
   })
 
   it('drops old voice and audio markers on sync and keeps the version', async () => {
@@ -291,9 +387,50 @@ describe('official catalog', () => {
     const entry = built.db.raw.prepare("SELECT tier FROM blind_entries WHERE item_id = 'bear'").get() as { tier: string }
     expect(entry).toMatchObject({ tier: 'common' })
     const bear = (await call(built, 'GET', '/api/mint/items/bear', alice)).json().item as { editionSize: number; price: number; listed: boolean }
-    expect(bear).toMatchObject({ editionSize: null, price: 42, listed: true })
+    expect(bear).toMatchObject({ editionSize: 100, price: 42, listed: true })
     const cat = (await call(built, 'GET', '/api/mint/items/cat', alice)).json().item as { listed: boolean; editionSize: number | null; price: number | null }
     expect(cat).toMatchObject({ listed: false, editionSize: null, price: null })
+  })
+
+  it('keeps an operator edition and a roster-null unlimited setting across a restart', async () => {
+    const { built } = await setup([{ id: 'bear', name: '小熊', edition: 100 }])
+    const index = path.join(built.config.defaultsDir, 'index.json')
+    const retune = async (price: number, edition?: number | null): Promise<void> => {
+      const roster = JSON.parse(await readFile(index, 'utf8')) as { characters: { id: string; price?: number; edition?: number | null }[] }
+      const bear = roster.characters.find((row) => row.id === 'bear')!
+      bear.price = price
+      if (edition !== undefined) bear.edition = edition
+      await writeFile(index, JSON.stringify(roster))
+    }
+    const restart = (): Promise<void> => new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    built.db.raw.prepare("UPDATE item_definitions SET edition_size = 1000 WHERE id = 'bear'").run()
+    await retune(77)
+    await restart()
+    expect(built.db.raw.prepare("SELECT edition_size, price FROM item_definitions WHERE id = 'bear'").get()).toEqual({ edition_size: 1000, price: 77 })
+    built.db.raw.prepare("UPDATE item_definitions SET edition_size = NULL WHERE id = 'bear'").run()
+    await retune(88, null)
+    await restart()
+    expect(built.db.raw.prepare("SELECT edition_size, price FROM item_definitions WHERE id = 'bear'").get()).toEqual({ edition_size: null, price: 88 })
+  })
+
+  it('accepts an explicit unlimited edition and ignores invalid numbers', async () => {
+    const { built } = await setup([{ id: 'bear', name: '小熊', edition: 100 }])
+    const index = path.join(built.config.defaultsDir, 'index.json')
+    const retune = async (edition: unknown, price: number): Promise<void> => {
+      const roster = JSON.parse(await readFile(index, 'utf8')) as { characters: { id: string; edition?: unknown; price?: number }[] }
+      const bear = roster.characters.find((row) => row.id === 'bear')!
+      bear.edition = edition
+      bear.price = price
+      await writeFile(index, JSON.stringify(roster))
+    }
+    const restart = (): Promise<void> => new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    built.db.raw.prepare("UPDATE item_definitions SET edition_size = NULL WHERE id = 'bear'").run()
+    await retune(0, 66)
+    await restart()
+    expect(built.db.raw.prepare("SELECT edition_size, price FROM item_definitions WHERE id = 'bear'").get()).toEqual({ edition_size: null, price: 66 })
+    await retune(null, 67)
+    await restart()
+    expect(built.db.raw.prepare("SELECT edition_size FROM item_definitions WHERE id = 'bear'").get()).toEqual({ edition_size: null })
   })
 
   it('refuses the direct buy of an official role and keeps its edition alone', async () => {
@@ -304,7 +441,88 @@ describe('official catalog', () => {
     expect(errorCode(response)).toBe('gacha_only')
     expect(await balance(built, aliceId)).toBe(20)
     const row = built.db.raw.prepare('SELECT issued, edition_size FROM item_definitions WHERE id = ?').get('puppy') as { issued: number; edition_size: number | null }
-    expect(row).toEqual({ issued: 0, edition_size: null })
+    expect(row).toEqual({ issued: 0, edition_size: 10 })
+  })
+
+  it('writes the roster edition once when a placeholder gets real material', async () => {
+    const { built } = await setup([{ id: 'bear', name: '小熊' }])
+    const index = path.join(built.config.defaultsDir, 'index.json')
+    built.db.raw.prepare("UPDATE item_definitions SET content_hash = '', issued = 0, edition_size = NULL WHERE id = 'bear'").run()
+    const roster = JSON.parse(await readFile(index, 'utf8')) as { characters: { id: string; edition?: number; price?: number }[] }
+    const bear = roster.characters.find((row) => row.id === 'bear')!
+    bear.edition = 50
+    bear.price = 70
+    await writeFile(index, JSON.stringify(roster))
+    await new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    expect(built.db.raw.prepare("SELECT edition_size, price FROM item_definitions WHERE id = 'bear'").get()).toEqual({ edition_size: 50, price: 70 })
+    built.db.raw.prepare("UPDATE item_definitions SET edition_size = 1000 WHERE id = 'bear'").run()
+    const again = JSON.parse(await readFile(index, 'utf8')) as { characters: { id: string; price?: number }[] }
+    again.characters.find((row) => row.id === 'bear')!.price = 71
+    await writeFile(index, JSON.stringify(again))
+    await new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    expect(built.db.raw.prepare("SELECT edition_size FROM item_definitions WHERE id = 'bear'").get()).toEqual({ edition_size: 1000 })
+  })
+
+  it('writes a null edition on first registration', async () => {
+    const { built } = await setup([{ id: 'panda', name: '熊猫', edition: null }, { id: 'fox', name: '狐狸', edition: 0 as unknown as number }])
+    expect(built.db.raw.prepare("SELECT edition_size FROM item_definitions WHERE id = 'panda'").get()).toEqual({ edition_size: null })
+    expect(built.db.raw.prepare("SELECT edition_size FROM item_definitions WHERE id = 'fox'").get()).toEqual({ edition_size: 10 })
+  })
+
+  it('backfills on an unchanged signature with every guard', async () => {
+    const { built } = await setup(
+      [
+        { id: 'panda', name: '熊猫', edition: 100 },
+        { id: 'koala', name: '考拉', edition: 100 },
+        { id: 'fox', name: '狐狸', edition: 10 },
+        { id: 'ghost', name: '幽灵' },
+        { id: 'mine', name: '我的', edition: 5 },
+        { id: 'calico', name: '小花', edition: 50 },
+        { id: 'cat-white', name: '小白', edition: 50 },
+        { id: 'cat', name: '灰猫', edition: 50 },
+      ],
+      [{ id: 'nod', name: '点头', edition: 10 }],
+    )
+    const restart = (): Promise<void> => new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    await restart()
+    const ids = ['panda', 'koala', 'fox', 'ghost', 'mine', 'calico', 'cat-white', 'cat', 'nod']
+    built.db.raw.prepare(`UPDATE item_definitions SET edition_size = NULL WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids)
+    built.db.raw.prepare("UPDATE item_definitions SET issued = 10 WHERE id = 'fox'").run()
+    built.db.raw.prepare("UPDATE item_definitions SET content_hash = '' WHERE id = 'koala'").run()
+    built.db.raw.prepare("UPDATE item_definitions SET creator_id = 'user' WHERE id = 'mine'").run()
+    await restart()
+    const rows = built.db.raw.prepare(`SELECT id, edition_size FROM item_definitions WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`).all(...ids) as { id: string; edition_size: number | null }[]
+    expect(Object.fromEntries(rows.map((row) => [row.id, row.edition_size]))).toEqual({
+      calico: null, cat: null, 'cat-white': null, fox: null, ghost: null, koala: null, mine: null, nod: 10, panda: 100,
+    })
+    await restart()
+    expect(built.db.raw.prepare("SELECT edition_size FROM item_definitions WHERE id = 'panda'").get()).toEqual({ edition_size: 100 })
+  })
+
+  it('backfills a cleared edition from the roster, once, without touching starters or issued-over rows', async () => {
+    const { built } = await setup([
+      { id: 'panda', name: '熊猫', edition: 100 },
+      { id: 'cat', name: '灰猫', edition: 50 },
+      { id: 'bear', name: '小熊', edition: 10 },
+    ])
+    const index = path.join(built.config.defaultsDir, 'index.json')
+    const retune = async (edition: number): Promise<void> => {
+      const roster = JSON.parse(await readFile(index, 'utf8')) as { characters: { id: string; edition?: number; price?: number }[] }
+      roster.characters.find((row) => row.id === 'panda')!.edition = edition
+      await writeFile(index, JSON.stringify(roster))
+    }
+    const restart = (): Promise<void> => new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+    built.db.raw.prepare("UPDATE item_definitions SET edition_size = NULL, issued = 0 WHERE id IN ('panda','cat')").run()
+    built.db.raw.prepare("UPDATE item_definitions SET edition_size = NULL, issued = 20 WHERE id = 'bear'").run()
+    await restart()
+    expect(built.db.raw.prepare("SELECT id, edition_size, issued FROM item_definitions WHERE id IN ('panda','cat','bear') ORDER BY id").all()).toEqual([
+      { id: 'bear', edition_size: null, issued: 20 },
+      { id: 'cat', edition_size: null, issued: 0 },
+      { id: 'panda', edition_size: 100, issued: 0 },
+    ])
+    await retune(120)
+    await restart()
+    expect(built.db.raw.prepare("SELECT edition_size FROM item_definitions WHERE id = 'panda'").get()).toEqual({ edition_size: 100 })
   })
 
   it('retires a role the roster dropped and keeps the adopted pet whole', async () => {
@@ -418,5 +636,20 @@ describe('official catalog', () => {
     await call(built, 'GET', '/api/mint/defaults', alice)
     const item = (await call(built, 'GET', '/api/mint/items/cat', alice)).json().item as { clips: { name: string; label?: string }[] }
     expect(item.clips.find((clip) => clip.name === 'signature.mp4')?.label).toBe('犯困')
+  })
+})
+
+describe('UI asset startup check', () => {
+  it('warns with the missing mint entry files', async () => {
+    const { built } = await setup([{ id: 'cat', name: '灰猫' }])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      await new Defaults(built.db, built.media, { characters: built.config.defaultsDir, potions: built.config.defaultPotionsDir }).ensure()
+      const lines = warn.mock.calls.map((call) => String(call[0])).join('\n')
+      expect(lines).toContain('mint-entry-character.mp4')
+      expect(lines).toContain('mint-entry-transform.mp4')
+    } finally {
+      warn.mockRestore()
+    }
   })
 })

@@ -6,9 +6,10 @@ import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
-import { deliverableUrl } from '@/features/chat/data-parts'
+import { deliverableUrl } from '@/lib/deliverable-url'
 import { HtmlFrame, selfContained } from '@/features/computer/html-frame'
 import { apiFetch } from '@/lib/api'
+import { useOverlayHistory } from '@/lib/overlay-history'
 import type { Deliverable } from '@/lib/types'
 
 const PICTURE = /\.(png|jpe?g|gif|webp|svg|avif)$/i
@@ -69,8 +70,9 @@ function Body({ deliverable, token }: { deliverable: Deliverable; token?: string
 }
 
 export function DeliverablePreview({ deliverable, token, onClose }: { deliverable: Deliverable | null; token?: string; onClose: () => void }) {
+  const view = useOverlayHistory(!!deliverable, onClose)
   return (
-    <Dialog open={!!deliverable} onOpenChange={(open) => !open && onClose()}>
+    <Dialog open={!!deliverable} onOpenChange={(open) => !open && view.close()}>
       <DialogContent aria-describedby={undefined} className="flex max-h-[90dvh] flex-col gap-3 sm:max-w-3xl">
         {deliverable && (
           <>

@@ -284,6 +284,31 @@ describe('streams', () => {
     expect(text).toContain('abandoned')
   })
 
+  it('closes an order stream when its session ends', async () => {
+    const w = await world()
+    const opened = await open(w)
+    const orderId = (opened.json().order as Record<string, unknown>).id as string
+    const address = await w.built.app.listen({ host: '127.0.0.1', port: 0 })
+    const response = await fetch(`${address}/api/mint/orders/${orderId}/events`, { headers: { cookie: w.cookie } })
+    const reader = response.body!.getReader()
+    await reader.read()
+    w.built.db.deleteUserSessions(w.built.db.userByUsername('alice')!.id)
+    const closed = await Promise.race([
+      (async () => {
+        for (;;) {
+          try {
+            const next = await reader.read()
+            if (next.done) return true
+          } catch {
+            return true
+          }
+        }
+      })(),
+      new Promise((resolve) => setTimeout(() => resolve(false), 40_000)),
+    ])
+    expect(closed).toBe(true)
+  }, 60_000)
+
   it('pushes a public queue snapshot when a job appears', async () => {
     const w = await world()
     const address = await w.built.app.listen({ host: '127.0.0.1', port: 0 })

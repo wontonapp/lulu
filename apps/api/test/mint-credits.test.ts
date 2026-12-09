@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { verifyLedgerChain } from '../src/mint/ledger.js'
+import { HttpError } from '../src/tasks.js'
+import { settleAttempt, settleOrphans } from '../src/mint/recover.js'
 import type { LedgerRow } from '../src/mint/types.js'
 import {
   admin,
   apps,
   balance,
+  boundBalance,
   call,
   cleanup,
   clock,
@@ -139,6 +142,26 @@ describe('mint orders', () => {
     expect((fetched.drafts as unknown[]).length).toBe(0)
   })
 
+  it('refunds an abandoned hold back to bound money', async () => {
+    const { built, alice, aliceId, adminCookie } = await setup()
+    expect((await call(built, 'POST', '/api/mint/admin/credits', adminCookie, { userId: aliceId, amount: 20, tradable: false })).statusCode).toBe(200)
+    const opened = await call(built, 'POST', '/api/mint/orders', alice, { kind: 'character', request: {}, payWith: 'credits' })
+    expect(opened.statusCode, opened.body).toBe(201)
+    expect(await boundBalance(built, aliceId)).toBe(0)
+    const order = opened.json().order as Record<string, unknown>
+    const abandoned = await call(built, 'POST', `/api/mint/orders/${order.id}/abandon`, alice)
+    expect(abandoned.statusCode, abandoned.body).toBe(200)
+    expect(await boundBalance(built, aliceId)).toBe(20)
+    expect(await balance(built, aliceId)).toBe(0)
+  })
+
+  it('will not pay a bounty from bound money', async () => {
+    const { built, alice, aliceId, adminCookie } = await setup()
+    expect((await call(built, 'POST', '/api/mint/admin/credits', adminCookie, { userId: aliceId, amount: 50, tradable: false })).statusCode).toBe(200)
+    const denied = await call(built, 'POST', '/api/mint/bounties', alice, { title: '只能交易点', credits: 5 })
+    expect(denied.statusCode).toBe(409)
+  })
+
   it('never reuses a number after an abandoned order', async () => {
     const { built, alice, aliceId, adminCookie } = await setup()
     await grant(built, adminCookie, aliceId, 60)
@@ -148,6 +171,67 @@ describe('mint orders', () => {
     expect(second.itemId).toBe('ZING-C-000001')
     const third = await mintItem(built, alice, 'character')
     expect(third.itemId).toBe('ZING-C-000002')
+  })
+
+  it('returns an audit-refunded extra to the bound account', async () => {
+    const double = pipelineDouble()
+    const built = await harness({ pipeline: double.pipeline })
+    const adminCookie = await admin(built)
+    const alice = await user(built, adminCookie, 'alice')
+    const aliceId = await userIdOf(built, 'alice')
+    await call(built, 'POST', '/api/mint/admin/credits', adminCookie, { userId: aliceId, amount: 35, tradable: false })
+    const opened = await call(built, 'POST', '/api/mint/orders', alice, { kind: 'character', request: {}, payWith: 'credits' })
+    const order = opened.json().order as Record<string, unknown>
+    for (let index = 0; index < 3; index += 1) await call(built, 'POST', `/api/mint/orders/${order.id}/drafts`, alice)
+    double.pipeline.checkOutput = async () => ({ ok: true, issues: [], upstream: 'down' }) as never
+    const fourth = await call(built, 'POST', `/api/mint/orders/${order.id}/drafts`, alice)
+    expect(fourth.statusCode, fourth.body).toBe(202)
+    expect(await boundBalance(built, aliceId)).toBe(15)
+    expect(await balance(built, aliceId)).toBe(0)
+    expect((fourth.json().order as Record<string, unknown>).attempts).toBe(3)
+  })
+
+  it('returns an extra to bound when dispatch throws before an attempt exists', async () => {
+    const double = pipelineDouble()
+    const built = await harness({ pipeline: double.pipeline })
+    const adminCookie = await admin(built)
+    const alice = await user(built, adminCookie, 'alice')
+    const aliceId = await userIdOf(built, 'alice')
+    await call(built, 'POST', '/api/mint/admin/credits', adminCookie, { userId: aliceId, amount: 35, tradable: false })
+    const opened = await call(built, 'POST', '/api/mint/orders', alice, { kind: 'character', request: {}, payWith: 'credits' })
+    const order = opened.json().order as Record<string, unknown>
+    for (let index = 0; index < 3; index += 1) await call(built, 'POST', `/api/mint/orders/${order.id}/drafts`, alice)
+    const original = double.pipeline.startDraft
+    double.pipeline.startDraft = async () => { throw new HttpError(503, 'image_backend_not_connected', '生图没连上') }
+    const fourth = await call(built, 'POST', `/api/mint/orders/${order.id}/drafts`, alice)
+    expect(fourth.statusCode).toBe(503)
+    expect(await boundBalance(built, aliceId)).toBe(15)
+    expect(await balance(built, aliceId)).toBe(0)
+    const row = built.mint.db.raw.prepare('SELECT extra_bound, extra_tradable FROM mint_orders WHERE id = ?').get(order.id as string)
+    expect(row).toMatchObject({ extra_bound: 0, extra_tradable: 0 })
+    double.pipeline.startDraft = original
+  })
+
+  it('returns a crash-left extra to bound, both before and after the attempt row', async () => {
+    const { built, alice, aliceId, adminCookie } = await setup()
+    await call(built, 'POST', '/api/mint/admin/credits', adminCookie, { userId: aliceId, amount: 35, tradable: false })
+    const opened = await call(built, 'POST', '/api/mint/orders', alice, { kind: 'character', request: {}, payWith: 'credits' })
+    const order = opened.json().order as Record<string, unknown>
+    for (let index = 0; index < 4; index += 1) await call(built, 'POST', `/api/mint/orders/${order.id}/drafts`, alice)
+    expect(await boundBalance(built, aliceId)).toBe(14)
+    const attemptId = (await import('node:crypto')).randomUUID()
+    built.mint.db.raw.prepare("INSERT INTO mint_attempts (id, order_id, user_id, ordinal, charged, charged_bound, plan, state, created_at) VALUES (?, ?, ?, 4, 1, 1, '{}', 'running', 0)")
+      .run(attemptId, order.id as string, aliceId)
+    // Crash after the attempt row: the attempt carries the split.
+    settleAttempt(built.mint, {} as never, built.mint.db.raw.prepare('SELECT * FROM mint_attempts WHERE id = ?').get(attemptId) as never, '重启')
+    expect(await boundBalance(built, aliceId)).toBe(15)
+    // Crash before the attempt row: the order carries the split.
+    built.mint.db.raw.prepare('DELETE FROM mint_attempts WHERE order_id = ?').run(order.id as string)
+    built.mint.db.raw.prepare("UPDATE mint_orders SET status = 'drafting', extra_bound = 1, extra_tradable = 0 WHERE id = ?").run(order.id as string)
+    settleOrphans(built.mint, {} as never)
+    expect(await boundBalance(built, aliceId)).toBe(16)
+    const done = built.mint.db.raw.prepare('SELECT status, attempts FROM mint_orders WHERE id = ?').get(order.id as string)
+    expect(done).toMatchObject({ status: 'review', attempts: 3 })
   })
 
   it('refunds the hold on abandon but not the extra attempt', async () => {
@@ -201,7 +285,7 @@ describe('mint orders', () => {
     expect(opened.statusCode).toBe(409)
     expect(errorCode(opened)).toBe('insufficient_credits')
     expect(await balance(built, aliceId)).toBe(0)
-    const escrow = built.db.raw.prepare('SELECT COUNT(*) AS count FROM credit_entries').get() as { count: number }
+    const escrow = built.db.raw.prepare("SELECT COUNT(*) AS count FROM credit_entries WHERE account_id = 'escrow'").get() as { count: number }
     expect(escrow.count).toBe(0)
   })
 })

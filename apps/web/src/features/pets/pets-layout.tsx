@@ -1,13 +1,12 @@
-import { Menu, Paw } from '@/components/icons'
 import { useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router'
 
-import { BackLink } from '@/components/back-link'
+import { BackButton } from '@/components/page-header'
+import { LinkStatus } from '@/components/network-status'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { AgentRail } from '@/features/agents/agent-rail'
-import { MobileTabs } from '@/features/agents/shell'
+import { PAGE_AREA, useFrameHeight } from '@/features/shell/frame'
 import { useIsMobile } from '@/hooks/use-media'
 import { cn } from '@/lib/utils'
 
@@ -23,7 +22,7 @@ const TABS = [
 ]
 
 const TITLES: { match: (path: string) => boolean; title: string }[] = [
-  { match: (path) => path === '/pets/starter', title: '选一只猫' },
+  { match: (path) => path === '/pets/starter', title: '选一只噜噜' },
   { match: (path) => path === '/pets', title: '我的噜噜' },
   { match: (path) => path === '/pets/shop', title: '商店' },
   { match: (path) => path.startsWith('/pets/shop/'), title: '作品详情' },
@@ -61,55 +60,42 @@ export function PetsLayout() {
   const location = useLocation()
   const navigate = useNavigate()
   const mobile = useIsMobile()
-  const [drawer, setDrawer] = useState(false)
+  const height = useFrameHeight()
   const claimable = useClaimable()
   const starter = useStarter()
   const tabs = TABS
   const [starterDismissed, setStarterDismissed] = useState(false)
   const starterOpen = location.pathname === '/pets' && !starterDismissed && starter.data?.available === true
-  const title = TITLES.find((one) => one.match(location.pathname))!.title
+  const title = location.pathname === '/pets/starter' && starter.data?.available === false ? '换形象' : TITLES.find((one) => one.match(location.pathname))!.title
+  const path = location.pathname
+  const subpage = !['/pets', '/pets/shop', '/pets/mint', '/pets/activities', '/pets/bounties'].includes(path)
 
   return (
-      <div className="flex h-dvh bg-background">
+      <div className={cn('flex bg-background', height)}>
         {!mobile && (
           <aside className="w-64 shrink-0 border-r">
             <AgentRail />
           </aside>
         )}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="sticky top-0 z-20 border-b bg-background/90 backdrop-blur">
+        <div {...(mobile ? {} : PAGE_AREA)} className="relative flex min-w-0 flex-1 flex-col">
+          <header className="sticky top-0 z-20 border-b bg-background/90 pt-[env(safe-area-inset-top)] backdrop-blur">
             <div className="flex h-12 items-center gap-2 px-3 md:px-6">
-              <Sheet open={drawer} onOpenChange={setDrawer}>
-                <SheetTrigger asChild>
-                  <Button variant="ghost" size="icon" className="size-8 md:hidden" aria-label="打开菜单">
-                    <Menu />
-                  </Button>
-                </SheetTrigger>
-                <SheetContent side="left" className="w-72 p-0">
-                  <SheetTitle className="sr-only">噜噜导航</SheetTitle>
-                  <AgentRail onPick={() => setDrawer(false)} />
-                </SheetContent>
-              </Sheet>
-              <BackLink />
+              <BackButton />
               <h1 className="min-w-0 flex-1 truncate text-base font-medium">{title}</h1>
+              <LinkStatus />
             </div>
-            <nav className="scroll-hint-x flex px-2 md:px-4" aria-label="噜噜专区">
+            {!subpage && <nav className="scroll-hint-x max-md:grid max-md:grid-cols-3 max-md:items-center px-2 md:flex md:px-4" aria-label="噜噜专区">
               {tabs.map((tab) => (
-                <NavLink key={tab.to} to={tab.to} end={tab.end} className={({ isActive }) => tabClass(isActive || ownerTab(location.pathname) === tab.to)}>
+                <NavLink key={tab.to} to={tab.to} end={tab.end} replace className={({ isActive }) => cn(tabClass(isActive || ownerTab(location.pathname) === tab.to), 'max-md:justify-self-center')}>
                   {tab.label}
                   {tab.label === '签到和活动' && claimable > 0 && <span aria-label="有可领奖励" className="absolute top-1 -right-0.5 size-1.5 rounded-full bg-unread" />}
                 </NavLink>
               ))}
-              <div className="min-w-2 flex-1" />
-              <NavLink to="/pets/starter" className={({ isActive }) => cn(tabClass(isActive || ownerTab(location.pathname) === '/pets/starter'), 'inline-flex items-center gap-1')} end>
-                <Paw className="size-3.5" /> {starter.data?.picked ? '换形象' : '选猫'}
-              </NavLink>
-            </nav>
+            </nav>}
           </header>
           <main className="min-h-0 flex-1 overflow-y-auto">
             <Outlet />
           </main>
-          <MobileTabs active="me" className="md:hidden" />
       <Dialog open={starterOpen} onOpenChange={(open) => !open && setStarterDismissed(true)}>
         <DialogContent className="max-h-[90dvh] max-w-3xl overflow-y-auto">
           <StarterPicker onPicked={(pet) => navigate(`/pets/${pet.id}`, { replace: true })} />

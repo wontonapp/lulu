@@ -1,7 +1,5 @@
 import { useRef, useState } from 'react'
-import { ArrowLeft, Flask } from '@/components/icons'
 import { Link, useParams } from 'react-router'
-import { toast } from 'sonner'
 
 import { ErrorState } from '@/components/error-state'
 import { Badge } from '@/components/ui/badge'
@@ -9,8 +7,11 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AssetActions } from './asset-actions'
+import { CapsuleMachine, type CapsuleHandle, type CapsuleTier } from './capsule/machine'
+import { canRenderCapsule } from './capsule/support'
+import { displayTone } from './capsule/tone'
 import { useCredits, useMachine, useOpenMachine, useOpens } from './data'
-import { GachaCabinet, GachaStage } from './gacha'
+import { GachaCabinet, GachaReel, GachaStage, PotionArt } from './gacha'
 import { petError } from './labels'
 import { Cover } from './media'
 import { Mono } from './ui'
@@ -22,6 +23,9 @@ const TIER = {
   hidden: { text: '隐藏', className: 'bg-warn/18 text-foreground' },
 } as const
 
+/** Rarity only picks the shell colours. */
+const SHELL: Record<MachineEntry['tier'], CapsuleTier> = { common: 1, rare: 3, hidden: 5 }
+
 interface OpenBody {
   item: { manifest: { name: string }; portrait: string | null }
   tier: MachineEntry['tier']
@@ -31,8 +35,13 @@ interface OpenBody {
   pet?: { id: string; name: string }
 }
 
+/** Keyed by machine so a jump to another machine starts with no result, error or timer from the last one. */
 export function MachinePage() {
   const { id = '' } = useParams()
+  return <Machine key={id} id={id} />
+}
+
+function Machine({ id }: { id: string }) {
   const machine = useMachine(id)
   const open = useOpenMachine(id)
   const opens = useOpens()
@@ -40,30 +49,55 @@ export function MachinePage() {
   const [result, setResult] = useState<OpenBody | null>(null)
   const [opening, setOpening] = useState(false)
   const [nonce, setNonce] = useState(0)
+  const [solid, setSolid] = useState(canRenderCapsule)
+  const [playing, setPlaying] = useState(false)
+  const [failure, setFailure] = useState<unknown>(null)
+  const capsule = useRef<CapsuleHandle>(null)
   const reveal = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   if (machine.isPending) return <div className="mx-auto max-w-4xl space-y-3 px-4 py-4"><Skeleton className="h-40" /><Skeleton className="h-64" /></div>
   if (machine.isError) return <div className="mx-auto max-w-4xl px-4 py-4"><ErrorState error={machine.error} onRetry={() => void machine.refetch()} /></div>
   const row = machine.data.machine
-  const canPay = credits.data === undefined || credits.data.tradable >= row.price
+  const canPay = credits.data === undefined || credits.data.total >= row.price
 
-  /** The capsule plays on its own clock so a fast server cannot cut the animation. */
+  const busy = open.isPending || playing
+
+  /**
+   * Nothing moves until the server has answered: the capsule's colours come
+   * from the result, and a failed draw must not look like a capsule on its way.
+   * The flat page has no such tie and shows its stand-in drop while waiting.
+   */
   const draw = (): void => {
-    if (open.isPending) return
+    if (busy) return
     if (reveal.current) clearTimeout(reveal.current)
     setResult(null)
-    setOpening(true)
-    setNonce((value) => value + 1)
+    setFailure(null)
+    capsule.current?.reset()
+    if (!solid) {
+      setOpening(true)
+      setNonce((value) => value + 1)
+    }
     open.mutate(undefined, {
       onSuccess: (body) => {
         if (body.repeat) return
-        const delay = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 1_100
-        reveal.current = setTimeout(() => setResult({ ...body, tier: body.tier as OpenBody['tier'] }), delay)
+        const next = { ...body, tier: body.tier as OpenBody['tier'] }
+        const machine = capsule.current
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+          setResult(next)
+        } else if (machine) {
+          setPlaying(true)
+          // Potions have no portrait of their own; the card shows drawn art, so the capsule shows none.
+          void machine.play(SHELL[next.tier], row.kind === 'transform' ? null : next.item.portrait).then(() => {
+            setPlaying(false)
+            setResult(next)
+          })
+        } else {
+          reveal.current = setTimeout(() => setResult(next), 1_100)
+        }
       },
-      onError: (failure) => {
+      onError: (error) => {
         setOpening(false)
-        const copy = petError(failure)
-        toast.error(copy.title, { description: copy.hint })
+        setFailure(error)
       },
     })
   }
@@ -72,29 +106,32 @@ export function MachinePage() {
     if (reveal.current) clearTimeout(reveal.current)
     setResult(null)
     setOpening(false)
+    capsule.current?.reset()
   }
 
   return (
     <div className="mx-auto max-w-4xl space-y-4 px-4 py-4">
       <div className="flex items-center gap-2">
-        <Button variant="ghost" size="sm" asChild><Link to="/pets/shop"><ArrowLeft /> 扭蛋机</Link></Button>
-        <h1 className="text-base font-semibold">{row.title}</h1>
         {row.ownedFrame && <Badge variant="outline">已集齐</Badge>}
       </div>
 
       <div className="mx-auto w-full max-w-md min-w-0 space-y-3">
-        <GachaCabinet machine={row} full onOpen={draw} />
+        {solid
+          ? <CapsuleMachine ref={capsule} tone={displayTone(row.color)} disabled={busy || !canPay || row.total === 0} onTurn={draw} onUnavailable={() => setSolid(false)} />
+          : <GachaCabinet machine={row} full onOpen={draw} />}
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
           <div className="space-y-0.5 text-xs text-muted-foreground">
             {row.pity.rareIn !== null && <p>再开 <span className="font-semibold text-foreground">{row.pity.rareIn}</span> 次必出稀有</p>}
             {row.pity.hiddenIn !== null && <p>再开 <span className="font-semibold text-foreground">{row.pity.hiddenIn}</span> 次必出隐藏</p>}
           </div>
-          <p className="ml-auto text-xs text-muted-foreground">余额 <Mono>{credits.data?.tradable ?? '…'}</Mono> 点</p>
+          <p className="ml-auto text-xs text-muted-foreground">点数 <Mono>{credits.data?.total ?? '…'}</Mono></p>
         </div>
-        <Button className="w-full" size="lg" data-track="gacha.draw" onClick={draw} disabled={open.isPending || !canPay || row.total === 0}>
-          {open.isPending ? '扭着…' : row.total === 0 ? '还没上款' : canPay ? `扭一次 · ${row.price} 点` : '点数不足'}
+        <Button className="w-full" size="lg" data-track="gacha.draw" onClick={draw} disabled={busy || !canPay || row.total === 0}>
+          {busy ? '扭着…' : row.total === 0 ? '还没上款' : canPay ? `扭一次 · ${row.price} 点数` : '点数不足'}
         </Button>
+        {failure !== null && <ErrorState compact error={failure} copy={petError(failure)} onRetry={draw} />}
+        {solid && <GachaReel machine={row} />}
       </div>
 
       <section className="space-y-2">
@@ -104,7 +141,7 @@ export function MachinePage() {
           {(opens.data?.opens ?? []).filter((record) => record.machineId === id).map((record) => (
             <div key={record.id} className="space-y-0.5">
               {row.kind === 'transform'
-                ? <div className="grid aspect-square place-items-center rounded-md bg-muted"><Flask className="size-5" /></div>
+                ? <div className="aspect-square rounded-md bg-muted p-0.5"><PotionArt name={record.name} /></div>
                 : <Cover clip={undefined} portrait={record.portrait} alt={record.name} />}
               <p className={`text-[10px] ${record.duplicate ? 'text-muted-foreground' : ''}`}>{record.duplicate ? '重复' : record.name}</p>
             </div>
@@ -112,7 +149,7 @@ export function MachinePage() {
         </div>
       </section>
 
-      <Dialog open={opening} onOpenChange={(next) => !next && close()}>
+      <Dialog open={opening || result !== null} onOpenChange={(next) => !next && close()}>
         <DialogContent className="overflow-hidden bg-popover shadow-xl data-[state=open]:animate-none sm:max-w-sm" style={{ '--tone': row.color } as React.CSSProperties}>
           <DialogHeader className="text-center sm:text-center">
             <DialogTitle>{result ? (result.duplicate ? '又是这一款' : '扭到了') : '扭一下'}</DialogTitle>
@@ -121,12 +158,12 @@ export function MachinePage() {
             </DialogDescription>
           </DialogHeader>
 
-          <GachaStage key={nonce} done={result !== null} />
+          {!solid && <GachaStage key={nonce} done={result !== null} />}
 
           {result && (
             <div className="gacha-reveal relative mx-auto -mt-2 w-44 space-y-1.5">
               {row.kind === 'transform'
-                ? <div className="grid aspect-square place-items-center rounded-2xl bg-[color-mix(in_srgb,var(--tone)_12%,var(--muted))]"><Flask className="size-16" /></div>
+                ? <div className="aspect-square rounded-2xl bg-[color-mix(in_srgb,var(--tone)_12%,var(--muted))] p-2"><PotionArt name={result.item.manifest.name} /></div>
                 : <Cover clip={undefined} portrait={result.item.portrait} alt={result.item.manifest.name} className="rounded-2xl" />}
               <p className="flex items-center justify-center gap-1.5 pt-1 text-base font-semibold">
                 {result.item.manifest.name}
@@ -141,8 +178,10 @@ export function MachinePage() {
           <DialogFooter className="gap-2 sm:flex-row [&>*]:flex-1">
             {result ? (
               <>
-                <Button variant="outline" onClick={close}>收下</Button>
-                <Button onClick={draw} disabled={open.isPending || !canPay}>{canPay ? `再来一次 · ${row.price} 点` : '点数不足'}</Button>
+                {result.pet
+                  ? <Button asChild><Link to={`/pets/${result.pet.id}`} onClick={close}>收下</Link></Button>
+                  : <Button onClick={close}>收下</Button>}
+                <Button variant="outline" onClick={draw} disabled={busy || !canPay}>{canPay ? `再来一次 · ${row.price} 点数` : '点数不足'}</Button>
               </>
             ) : (
               <Button variant="outline" onClick={close}>先不扭了</Button>

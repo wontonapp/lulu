@@ -13,6 +13,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 function json(body: unknown): Response {
@@ -67,16 +68,17 @@ describe('open result refreshes the page', () => {
         <MemoryRouter initialEntries={['/pets/machines/m1']}>
           <Routes>
             <Route path="/pets/machines/:id" element={<MachinePage />} />
+            <Route path="/pets/:id" element={<div>宠物详情页</div>} />
           </Routes>
         </MemoryRouter>
       </QueryClientProvider>,
     )
 
-    await screen.findByText(/余额/)
+    await screen.findByText((_, node) => node?.tagName === 'P' && (node.textContent ?? '').startsWith('点数'))
     expect(document.body.textContent).not.toContain('券')
     expect(document.body.textContent).toContain('？')
 
-    fireEvent.click(screen.getByText('扭一次 · 10 点'))
+    fireEvent.click(screen.getByText('扭一次 · 10 点数'))
     await screen.findByText('扭到了')
     await waitFor(() => expect(document.body.textContent).toContain('已有 1/2'))
 
@@ -107,14 +109,53 @@ describe('open result refreshes the page', () => {
         <MemoryRouter initialEntries={['/pets/machines/m1']}>
           <Routes>
             <Route path="/pets/machines/:id" element={<MachinePage />} />
+            <Route path="/pets/:id" element={<div>宠物详情页</div>} />
           </Routes>
         </MemoryRouter>
       </QueryClientProvider>,
     )
 
-    await screen.findByText(/余额/)
-    fireEvent.click(screen.getByText('扭一次 · 10 点'))
+    await screen.findByText((_, node) => node?.tagName === 'P' && (node.textContent ?? '').startsWith('点数'))
+    fireEvent.click(screen.getByText('扭一次 · 10 点数'))
     await screen.findByText('又是这一款')
-    for (const label of ['送', '换', '卖']) expect(screen.getByText(label)).toBeTruthy()
+    for (const label of ['送', '交换', '卖']) expect(screen.getByText(label)).toBeTruthy()
+    fireEvent.click(screen.getByText('收下'))
+    await screen.findByText('宠物详情页')
+  })
+
+  it('opens with a UUID key when crypto.randomUUID is absent', async () => {
+    const original = globalThis.crypto
+    vi.stubGlobal('crypto', { getRandomValues: <T extends ArrayBufferView | null>(array: T): T => original.getRandomValues(array as never) })
+    let key = ''
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/mint/machines/m1/open')) {
+        key = (JSON.parse(String(init?.body)) as { idempotencyKey: string }).idempotencyKey
+        return json({
+          item: { manifest: { name: '兔子' }, portrait: null },
+          tier: 'common', duplicate: false, frame: false, repeat: false, pet: { id: 'p1', name: '兔子' },
+          progress: { owned: 1, total: 2 },
+          pity: { rareIn: 10, hiddenIn: null },
+        })
+      }
+      if (url.endsWith('/api/mint/machines/m1')) return json(machine(false))
+      if (url.includes('/api/mint/credits')) return json({ tradable: 20, bound: 0, total: 20 })
+      if (url.endsWith('/api/mint/opens')) return json({ opens: [] })
+      if (url.endsWith('/api/mint/machines')) return json({ machines: [] })
+      return json({})
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/pets/machines/m1']}>
+          <Routes>
+            <Route path="/pets/machines/:id" element={<MachinePage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    await waitFor(() => expect(document.querySelector('[data-track="gacha.draw"]')).toBeTruthy())
+    fireEvent.click(document.querySelector('[data-track="gacha.draw"]')!)
+    await waitFor(() => expect(key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/))
   })
 })

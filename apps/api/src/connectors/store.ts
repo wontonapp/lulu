@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 
 import type { ConnectorCrypto } from './crypto.js'
+import type { ConnectorTool } from '@cellar/shared'
 import { HELP_TOOLS } from './builtin.js'
 import type {
   ConnectorErrorCategory,
@@ -10,7 +11,6 @@ import type {
   ConnectorSecret,
   ConnectorSource,
   ConnectorStatus,
-  ConnectorTool,
   ConnectorView,
 } from './types.js'
 
@@ -35,6 +35,8 @@ export interface NewConnector {
   domains: string[]
   env: Record<string, string>
   headers: Record<string, string>
+  args?: string[]
+  secretKeys?: string[]
   tools: ConnectorTool[]
   bundleId?: string | null
 }
@@ -132,8 +134,8 @@ export class ConnectorStore {
       .prepare(
         `INSERT INTO connectors
           (id, user_id, kind, source, catalog_id, name, ref, version, content_hash, declared_domains,
-           env_json, headers_json, tools_json, tools_hash, status, bundle_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+           env_json, headers_json, args_json, secret_keys_json, tools_json, tools_hash, status, bundle_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
       )
       .run(
         id,
@@ -148,6 +150,8 @@ export class ConnectorStore {
         JSON.stringify(input.domains),
         JSON.stringify(input.env),
         JSON.stringify(input.headers),
+        JSON.stringify(input.args ?? []),
+        JSON.stringify(input.secretKeys ?? []),
         JSON.stringify(input.tools),
         toolsHash(input.tools),
         input.bundleId ?? null,
@@ -188,11 +192,11 @@ export class ConnectorStore {
 
   updateContract(
     id: string,
-    input: { domains: string[]; env: Record<string, string>; headers: Record<string, string>; tools: ConnectorTool[]; version?: string | null },
+    input: { domains: string[]; env: Record<string, string>; headers: Record<string, string>; args?: string[]; secretKeys?: string[]; tools: ConnectorTool[]; version?: string | null },
   ): void {
     this.#db
       .prepare(
-        `UPDATE connectors SET declared_domains = ?, env_json = ?, headers_json = ?, tools_json = ?,
+        `UPDATE connectors SET declared_domains = ?, env_json = ?, headers_json = ?, args_json = ?, secret_keys_json = ?, tools_json = ?,
            tools_hash = ?, version = COALESCE(?, version), status = 'active', error_category = NULL,
            error_message = NULL, updated_at = ? WHERE id = ?`,
       )
@@ -200,6 +204,8 @@ export class ConnectorStore {
         JSON.stringify(input.domains),
         JSON.stringify(input.env),
         JSON.stringify(input.headers),
+        JSON.stringify(input.args ?? []),
+        JSON.stringify(input.secretKeys ?? []),
         JSON.stringify(input.tools),
         toolsHash(input.tools),
         input.version ?? null,
@@ -229,7 +235,7 @@ export class ConnectorStore {
   /** The user's live connectors, in install order; disabled and disconnected stay out. */
   forUser(userId: string): ConnectorView[] {
     const rows = this.#db
-      .prepare("SELECT * FROM connectors WHERE user_id = ? AND status != 'disconnected' AND enabled = 1 ORDER BY created_at")
+      .prepare("SELECT * FROM connectors WHERE user_id = ? AND kind != 'skill' AND status != 'disconnected' AND enabled = 1 AND source != 'builtin' ORDER BY created_at, id")
       .all(userId) as unknown as Record<string, string | number | null>[]
     return rows.map((row) => this.#view(row))
   }

@@ -35,10 +35,14 @@ export interface ImageBackendConfig {
   type: 'openai-images'
   baseUrl: string
   apiKey?: string
+  /** A 0600 file holding the key; read when the backend is made. */
+  apiKeyFile?: string
   model?: string
   extra?: Record<string, string | number>
   /** OpenAI Images `size`, e.g. "2048x2048"; omitted means the call width/height. */
   size?: string
+  /** Health probe URL when the vendor is behind a gateway without `/health`. */
+  healthUrl?: string
   /** Human label, e.g. "GPU · image". */
   label: string
   /** Physical card; image and video share one queue. */
@@ -46,9 +50,23 @@ export interface ImageBackendConfig {
   maxConcurrent: number
 }
 
+/** One registered official app; the register lands with the plugin route. */
+export interface OfficialApp {
+  id: string
+  name: string
+  /** Key the web maps to an icon component. */
+  icon: string
+  /** Absolute URL or a path on this origin; null when the app has no address yet. */
+  url: string | null
+  /** Accepted `aud` values; the id is always one of them. */
+  audiences: string[]
+}
+
 export interface ApiConfig {
   host: string
   port: number
+  /** How often an enabled heartbeat may wake; OpenClaw's default is 30 minutes. */
+  heartbeatIntervalMinutes: number
   logLevel: 'fatal' | 'error' | 'warn' | 'info' | 'debug' | 'trace'
   trustProxy: boolean
 
@@ -66,6 +84,8 @@ export interface ApiConfig {
   defaultsDir: string
   /** Platform official potions; same material layout as characters. */
   defaultPotionsDir: string
+  /** Set when the caller already knows the material bytes, skipping a scan. */
+  defaultsSignature?: string
   storageRoot: string
   dbPath: string
   artifactsDir: string
@@ -94,8 +114,6 @@ export interface ApiConfig {
   cookieDomain: string
   /** Tests inject no headers; pretend nginx did. */
   testDefaults: boolean
-  /** Parent zone of the two LAN names. */
-  dnsDomain: string
   /** Loopback instance boot: skips mail-like guards but still imports defaults. */
   devEdge: boolean
   /** Loopback-only simulations; production visitors arrive with public IPs. */
@@ -104,6 +122,11 @@ export interface ApiConfig {
   publicEgressOverride: string
   /** Our own app origins: the only ones allowed to open WebSockets. */
   appOrigins: string[]
+
+  /** Short-lived app tokens: issuer, lifetime, and the register of official apps. */
+  appTokenIssuer: string
+  appTokenTtlSeconds: number
+  officialApps: OfficialApp[]
   /** Office fast lane: LAN-only names, certificate dir, DNS watchdog. */
   directEnabled: boolean
   directAppHost: string
@@ -113,27 +136,52 @@ export interface ApiConfig {
   directDnsServer: string
   /** Whether the DNS-01 credential file exists; up.sh checks it outside the sandbox. */
   dnsCredPresent: boolean
-  dnsSecretId: string
-  dnsSecretKey: string
-  dnsEndpoint: string
-  dnsProtocol: string
+  publicCertStatic: boolean
   /** HTTP proxy for push services; empty means direct. */
   pushProxy: string
 
   modelBaseUrl: string
   modelName: string
   modelApiKey: string
+  /** Magpie's management key for the gateway at `modelBaseUrl`; empty turns BYOK off. */
+  modelAdminKey: string
+  /** Proxy every user provider's requests go through; empty means none. */
+  modelEgressProxy: string
   /** How much the model thinks before answering; none disables the reasoning stream. */
   modelReasoning: 'none' | 'low' | 'high' | 'max'
   modelTimeoutMs: number
   modelMaxSteps: number
   modelMaxOutputTokens: number
   modelContextWindow: number
+  /** Idle time before a finished private chat is mined for memory facts. */
+  memoryIdleMs: number
   /** Calls a single page may make on one person's behalf per hour. */
   pageModelPerHour: number
 
+  /** DeepSeek application API; an empty key means no microphone. */
+  deepseekBaseUrl: string
+  deepseekApiKey: string
+  /** Outbound proxy for the API; empty goes direct. */
+  deepseekProxy: string
+  deepseekTimeoutMs: number
+  voiceAsrTimeoutMs: number
+  /** Cheapest cleanup model; empty keeps the configured platform model. */
+  voicePolishModel: string
+  /** Fast model for one-time catalog translations; empty reuses the polish model. */
+  connectorDescribeModel: string
+  voicePolishTimeoutMs: number
+  voiceMaxSeconds: number
+  voicePerHour: number
+  voiceLivePerHour: number
+  voiceLiveConcurrent: number
+  /** MIT silk-v3-decoder CLI; only WeChat needs it. */
+  silkDecoderPath: string
+  /** Allow loopback media URLs (fake iLink bridge in tests/dev). */
+  wechatMediaLoopback: boolean
   execUrl: string
   execToken: string
+  /** Gotenberg loopback URL for Office/PDF previews. */
+  officeUrl: string
   execProbeMs: number
   execLocalFallback: boolean
   toolTimeoutMs: number
@@ -152,6 +200,12 @@ export interface ApiConfig {
   connectorIdleMs: number
   /** iLink Bot API root; tests point it at a local fake. */
   wechatIlinkBaseUrl: string
+  /** Feishu self-built app; empty disables the channel. */
+  feishuAppId: string
+  feishuAppSecret: string
+  /** WeCom smart-bot credentials; empty disables the channel. */
+  wecomBotId: string
+  wecomBotSecret: string
   /** Public HTTPS origin for the OAuth callback; empty disables OAuth. */
   connectorOauthOrigin: string
 
@@ -170,8 +224,13 @@ export interface ApiConfig {
   /** Stored clean clips, previews and covers (never served from the source dir). */
   mintMediaDir: string
   ffmpegPath: string
+  /** Content-addressed posters and thumbnails; repeated source bytes are not redrawn. */
+  mintCacheDir: string
+  mintCacheMaxBytes: number
   defaultQuota: Quota
   storageDefaultQuotaBytes: number
+  /** Per-caller bytes per UTC day across every upload route. */
+  uploadDailyBytes: number
   adminStorageQuotaBytes: number
   maxConcurrentTasks: number
   taskMaxMs: number
@@ -209,7 +268,7 @@ export interface ApiConfig {
   defaultGroupPoints: number
   /** Non-public webhook targets admins explicitly allow, e.g. 192.168.0.0/16. */
   webhookAllowedNets: Cidr[]
-  /** Extra ranges web.fetch may reach; loopback/link-local stay blocked. */
+  /** Extra ranges web_fetch may reach; loopback/link-local stay blocked. */
   fetchAllowedNets: Cidr[]
   maxActiveSchedules: number
   minScheduleIntervalMinutes: number
@@ -219,6 +278,15 @@ export interface ApiConfig {
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace'] as const
 type LogLevel = (typeof LOG_LEVELS)[number]
 const REASONING_LEVELS = ['none', 'low', 'high', 'max'] as const
+type ReasoningLevel = (typeof REASONING_LEVELS)[number]
+
+function readReasoning(value: string | undefined): ReasoningLevel {
+  if (value === undefined || value === '') return 'max'
+  if (!REASONING_LEVELS.includes(value as ReasoningLevel)) {
+    throw new Error(`MODEL_REASONING must be one of ${REASONING_LEVELS.join(', ')}, got "${value}"`)
+  }
+  return value as ReasoningLevel
+}
 
 function readLogLevel(value: string | undefined): LogLevel {
   return LOG_LEVELS.includes(value as LogLevel) ? (value as LogLevel) : 'info'
@@ -325,11 +393,14 @@ function readImageBackends(value: string | undefined): ImageBackendConfig[] {
       label: typeof row.label === 'string' && row.label !== '' ? row.label : id,
       device: readDevice(id, row.device),
       ...(typeof row.apiKey === 'string' && row.apiKey !== '' ? { apiKey: row.apiKey } : {}),
+      ...(typeof row.apiKeyFile === 'string' && row.apiKeyFile !== '' ? { apiKeyFile: row.apiKeyFile.trim() } : {}),
+      ...(typeof row.healthUrl === 'string' && /^https?:\/\//.test(row.healthUrl) ? { healthUrl: row.healthUrl.trim() } : {}),
       ...(typeof row.model === 'string' && row.model !== '' ? { model: row.model } : {}),
       ...(Object.keys(extra).length > 0 ? { extra } : {}),
     }
   })
 }
+
 function expandHome(file: string): string {
   return file.startsWith('~/') ? path.join(process.env.HOME ?? '', file.slice(2)) : file
 }
@@ -383,11 +454,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   if (production && modelApiKey === '') {
     throw new Error(`model key missing: set MODEL_KEY_FILE or MODEL_API_KEY (looked at ${modelKeyFile})`)
   }
+  const modelAdminKeyFile = env.MODEL_ADMIN_KEY_FILE ?? '~/.config/atelier/zing-magpie-admin.key'
+  const modelAdminKey = env.MODEL_ADMIN_API_KEY ?? readSecretFile(modelAdminKeyFile) ?? ''
+  const modelEgressProxy = env.MAGPIE_EGRESS_URL ?? ''
+  if (production && modelAdminKey !== '' && modelEgressProxy === '') {
+    throw new Error('MAGPIE_EGRESS_URL missing: providers would fall back to the platform proxy')
+  }
+
+  // Voice is optional: no key means the microphone stays hidden.
+  const deepseekApiKey = env.DEEPSEEK_API_KEY ?? readSecretFile(env.DEEPSEEK_KEY_FILE ?? 'secrets/deepseek.key') ?? ''
 
   const maxConcurrent = readInt('MAX_CONCURRENT_TASKS', env.MAX_CONCURRENT_TASKS, 10, 1, 64)
   const videoEdge = readInt('ZING_VIDEO_EDGE', env.ZING_VIDEO_EDGE, 768, 768, 1024)
   if (videoEdge % 32 !== 0) throw new Error('ZING_VIDEO_EDGE must be a multiple of 32')
 
+  if (production && env.CONNECTOR_ALLOW_PRIVATE === '1') throw new Error('CONNECTOR_ALLOW_PRIVATE=1 在生产里会关掉代理和内网拦截，改用默认')
   const splitOrigins = (value: string): string[] =>
     value.split(/[\s,]+/).map((origin) => origin.trim().replace(/\/$/, '')).filter(Boolean)
   const previewPublicOrigin = readString(env, 'PREVIEW_PUBLIC_ORIGIN', 'http://127.0.0.1:3020')
@@ -396,6 +477,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   // App origins come from the same entry list as the preview mapping, so a new
   // entry (the funnel name) is trusted for WebSocket Origin and CSRF at once.
   const appOrigins = splitOrigins(env.APP_ORIGINS ?? [previewPublicOrigin, ...appEntryOrigins()].join(' '))
+  const pushProxy = env.PUSH_PROXY === 'none'
+    ? ''
+    : readString(env, 'PUSH_PROXY', env.HTTPS_PROXY ?? env.https_proxy ?? 'http://127.0.0.1:7890')
   return {
     host: readString(env, 'HOST', '0.0.0.0'),
     port: readInt('PORT', env.PORT, 3021, 1, 65_535),
@@ -435,37 +519,51 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     officeLoopback: env.OFFICE_LOOPBACK === '1',
     publicEgressOverride: readString(env, 'PUBLIC_EGRESS_OVERRIDE', ''),
     appOrigins,
+    appTokenIssuer: readString(env, 'APP_TOKEN_ISSUER', 'lulu'),
+    appTokenTtlSeconds: readInt('APP_TOKEN_TTL_SECONDS', env.APP_TOKEN_TTL_SECONDS, 600, 60, 3600),
+    officialApps: [],
     directEnabled: readString(env, 'DIRECT_ENABLED', '1') !== '0',
     cookieDomain: readString(env, 'COOKIE_DOMAIN', 'atelier.test'),
     directAppHost: readString(env, 'DIRECT_APP_HOST', 'lan.zing.atelier.test'),
     directPreviewHost: readString(env, 'DIRECT_PREVIEW_HOST', 'lan.page.atelier.test'),
-    dnsDomain: readString(env, 'DIRECT_DOMAIN', 'atelier.test'),
     directTlsDir: readString(env, 'DIRECT_TLS_DIR', path.join(dataDir, 'tls-lan')),
     directDnsCheck: readString(env, 'DIRECT_DNS_CHECK', '1') !== '0',
     // Public resolver on purpose: the DNS check must not use the office one.
     directDnsServer: readString(env, 'DIRECT_DNS_SERVER', '119.29.29.29'),
     dnsCredPresent: env.PUBLIC_DNS_CRED_PRESENT === '1',
-    dnsSecretId: readString(env, 'TENCENTCLOUD_SECRET_ID', ''),
-    dnsSecretKey: readString(env, 'TENCENTCLOUD_SECRET_KEY', ''),
-    dnsEndpoint: readString(env, 'DNSPOD_ENDPOINT', 'dnspod.tencentcloudapi.com'),
-    dnsProtocol: readString(env, 'DNSPOD_PROTOCOL', 'https'),
-    pushProxy: env.PUSH_PROXY === 'none'
-      ? ''
-      : readString(env, 'PUSH_PROXY', env.HTTPS_PROXY ?? env.https_proxy ?? 'http://127.0.0.1:7890'),
+    publicCertStatic: env.PUBLIC_CERT_STATIC === '1',
+    pushProxy,
 
     modelBaseUrl: readString(env, 'MODEL_BASE_URL', 'http://127.0.0.1:3426/v1'),
     modelName: readString(env, 'MODEL', 'model'),
     modelApiKey,
+    modelAdminKey,
+    modelEgressProxy,
     modelTimeoutMs: readInt('MODEL_TIMEOUT_MS', env.MODEL_TIMEOUT_MS, 300_000, 5_000, 600_000),
     modelMaxSteps: readInt('MAX_STEPS', env.MAX_STEPS, 300, 1, 600),
-    modelMaxOutputTokens: readInt('MODEL_MAX_OUTPUT_TOKENS', env.MODEL_MAX_OUTPUT_TOKENS, 16_384, 256, 65_536),
+    modelMaxOutputTokens: readInt('MODEL_MAX_OUTPUT_TOKENS', env.MODEL_MAX_OUTPUT_TOKENS, 24_576, 256, 65_536),
     modelContextWindow: readInt('MODEL_CONTEXT_WINDOW', env.MODEL_CONTEXT_WINDOW, 131_072, 8_192, 1_048_576),
+    memoryIdleMs: readInt('MEMORY_IDLE_MS', env.MEMORY_IDLE_MS, 300_000, 100, 3_600_000),
     pageModelPerHour: readInt('PAGE_MODEL_PER_HOUR', env.PAGE_MODEL_PER_HOUR, 30, 1, 10_000),
-    modelReasoning: REASONING_LEVELS.includes(env.MODEL_REASONING as (typeof REASONING_LEVELS)[number])
-      ? (env.MODEL_REASONING as (typeof REASONING_LEVELS)[number])
-      : 'high',
+    modelReasoning: readReasoning(env.MODEL_REASONING),
+    deepseekBaseUrl: readString(env, 'DEEPSEEK_BASE_URL', 'https://api.deepseek.com').replace(/\/$/, ''),
+    deepseekApiKey,
+    deepseekProxy: env.DEEPSEEK_PROXY ?? pushProxy,
+    deepseekTimeoutMs: readInt('DEEPSEEK_TIMEOUT_MS', env.DEEPSEEK_TIMEOUT_MS, 12_000, 100, 120_000),
+    voiceAsrTimeoutMs: readInt('VOICE_ASR_TIMEOUT_MS', env.VOICE_ASR_TIMEOUT_MS, 20_000, 1_000, 600_000),
+    voicePolishModel: env.VOICE_POLISH_MODEL ?? '',
+    connectorDescribeModel: env.CONNECTOR_DESCRIBE_MODEL ?? '',
+    voicePolishTimeoutMs: readInt('VOICE_POLISH_TIMEOUT_MS', env.VOICE_POLISH_TIMEOUT_MS, 12_000, 1_000, 120_000),
+    voiceMaxSeconds: readInt('VOICE_MAX_SECONDS', env.VOICE_MAX_SECONDS, 240, 5, 240),
+    voicePerHour: readInt('VOICE_PER_HOUR', env.VOICE_PER_HOUR, 60, 1, 10_000),
+    voiceLivePerHour: readInt('VOICE_LIVE_PER_HOUR', env.VOICE_LIVE_PER_HOUR, 2_400, 1, 20_000),
+    voiceLiveConcurrent: readInt('VOICE_LIVE_CONCURRENT', env.VOICE_LIVE_CONCURRENT, 2, 1, 8),
+    silkDecoderPath: expandHome(readString(env, 'SILK_DECODER', path.join(import.meta.dirname, '../vendor/silk/decoder'))),
+    wechatMediaLoopback: env.WECHAT_MEDIA_LOOPBACK === '1',
+
 
     execUrl: readString(env, 'EXEC_URL', 'http://127.0.0.1:3022'),
+    officeUrl: readString(env, 'OFFICE_URL', 'http://10.203.0.2:3000'),
     execToken: env.EXEC_TOKEN ?? readSecretFile(env.SANDBOXD_KEY_FILE ?? path.join(import.meta.dirname, '../../../secrets/exec.key')) ?? readSecretFile(path.join(import.meta.dirname, '../../../secrets/sandboxd.key')) ?? '',
     execProbeMs: readInt('EXEC_PROBE_MS', env.EXEC_PROBE_MS, 8_000, 100, 30_000),
     execLocalFallback: env.EXEC_LOCAL_FALLBACK !== '0',
@@ -475,11 +573,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
 
     connectorsKey: connectorKey,
     connectorsAclDir: readString(env, 'CONNECTORS_ACL_DIR', path.join(dataDir, 'egress/connector-acl')),
-    connectorProxy: readString(env, 'SANDBOX_CONNECTOR_PROXY', 'http://172.30.0.2:3129'),
+    connectorProxy: readString(env, 'SANDBOX_CONNECTOR_PROXY', 'http://10.202.0.2:3129'),
     sandboxHttpProxy: readString(env, 'SANDBOX_HTTP_PROXY', 'http://172.30.0.2:3128'),
     connectorAllowPrivate: env.CONNECTOR_ALLOW_PRIVATE === '1' || (env.CONNECTOR_ALLOW_PRIVATE !== '0' && !production),
     connectorIdleMs: readInt('CONNECTOR_IDLE_MS', env.CONNECTOR_IDLE_MS, 300_000, 10_000, 3_600_000),
     wechatIlinkBaseUrl: readString(env, 'WECHAT_ILINK_BASE_URL', 'https://ilinkai.weixin.qq.com').replace(/\/$/, ''),
+    feishuAppId: readString(env, 'FEISHU_APP_ID', ''),
+    feishuAppSecret: readString(env, 'FEISHU_APP_SECRET', ''),
+    wecomBotId: readString(env, 'WECOM_BOT_ID', ''),
+    wecomBotSecret: readString(env, 'WECOM_BOT_SECRET', ''),
     connectorOauthOrigin: readString(env, 'CONNECTOR_OAUTH_ORIGIN', ''),
 
     searxngUrl: readString(env, 'SEARXNG_URL', 'http://127.0.0.1:3023'),
@@ -492,6 +594,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     imageBackends: readImageBackends(env.ZING_IMAGE_BACKENDS),
     mintMediaDir: readString(env, 'MINT_MEDIA_DIR', path.join(dataDir, 'mint')),
     ffmpegPath: readString(env, 'FFMPEG_PATH', 'ffmpeg'),
+    mintCacheDir: readString(env, 'MINT_MEDIA_CACHE', path.join(dataDir, 'mint-cache')),
+    mintCacheMaxBytes: Number(readString(env, 'MINT_MEDIA_CACHE_MAX_BYTES', String(256 * 1024 * 1024))),
 
     defaultQuota: {
       maxConcurrentTasks: maxConcurrent,
@@ -501,6 +605,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     },
     storageDefaultQuotaBytes: readInt('STORAGE_DEFAULT_QUOTA_BYTES', env.STORAGE_DEFAULT_QUOTA_BYTES, 20 * 1024 ** 3, 1024 ** 2, 1024 ** 5),
     adminStorageQuotaBytes: readInt('ADMIN_STORAGE_QUOTA_BYTES', env.ADMIN_STORAGE_QUOTA_BYTES, 100 * 1024 ** 3, 1024 ** 2, 1024 ** 5),
+    uploadDailyBytes: readInt('UPLOAD_DAILY_BYTES', env.UPLOAD_DAILY_BYTES, 2 * 1024 ** 3, 1024 ** 2, 1024 ** 5),
     maxConcurrentTasks: maxConcurrent,
     taskMaxMs: readInt('TASK_MAX_MS', env.TASK_MAX_MS, 3_600_000, 60_000, 24 * 3_600_000),
     drainTimeoutMs: readInt('DRAIN_TIMEOUT_MS', env.DRAIN_TIMEOUT_MS, 10 * 60_000, 1_000, 3_600_000),
@@ -540,6 +645,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     maxActiveSchedules: readInt('MAX_ACTIVE_SCHEDULES', env.MAX_ACTIVE_SCHEDULES, 10, 1, 1_000),
     minScheduleIntervalMinutes: readInt('MIN_SCHEDULE_INTERVAL_MINUTES', env.MIN_SCHEDULE_INTERVAL_MINUTES, 15, 1, 1_440),
     maxScheduleRunsPerDay: readInt('MAX_SCHEDULE_RUNS_PER_DAY', env.MAX_SCHEDULE_RUNS_PER_DAY, 30, 1, 10_000),
+    heartbeatIntervalMinutes: readInt('HEARTBEAT_INTERVAL_MINUTES', env.HEARTBEAT_INTERVAL_MINUTES, 30, 1, 1_440),
     defaultTimezone: readString(env, 'DEFAULT_TIMEZONE', 'Asia/Shanghai'),
   }
 }
@@ -547,4 +653,3 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
 export function taskWallMs(config: ApiConfig): number {
   return Math.max(1_000, Math.min(config.toolTimeoutMs, config.modelTimeoutMs - 15_000))
 }
-

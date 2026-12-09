@@ -1,12 +1,12 @@
 # Atelier
 
-给内网同事用的类 Manus Agent：浏览器里下任务，Agent 自己计划、调工具、跑沙箱、交付产物；执行环境与存储分离，浏览器关掉任务继续跑。
+给内网用的类 Manus Agent：浏览器里下任务，Agent 自己计划、调工具、跑沙箱、交付产物；执行环境与存储分离，浏览器关掉任务继续跑。
 
 产品名是「噜噜」（英文 Lulu）；代码里的 zing 标识符照旧。
 
 仓库：<https://github.com/wontonapp/lulu>
 
-**演示账号：`demo-zhang`（显示名“演示-张（示例）”），密码在 `secrets/accounts.txt`。** `demo-li` / `demo-wang` 是给测试用的示例同事。
+**演示账号：`demo-zhang`（显示名“演示-张（示例）”），密码在 `secrets/accounts.txt`。** `demo-li` / `demo-wang` 是给测试用的示例账号。
 
 这里是部署和运维入口。产品说明见 `docs/ARCH.md`。
 
@@ -15,7 +15,7 @@
 - Linux，Docker 24+，已配 `runsc`（gVisor，L1）和 `kata-runtime`（Kata，L2）两个 Docker runtime；`docker info` 的 Runtimes 里能看到它们。
 - Node 22.18+（用 `corepack npm`，不装全局 npm）。
 - 宿主：一台 Linux 盒子，根盘 xfs（任务快照用 `cp --reflink=always`）。下文 `<盒子 IP>` 指它的内网地址。
-- 默认只本地：内网 http 打开 3020（`http://<盒子 IP>:3020`、`http://atelier.local:3020`），不连中转、不续证书，CSP 和预览来源里没有公网域名。要接公网就把 `deploy/public-mode.conf` 的 `PUBLIC_ENABLED` 改成 1，步骤见 `deploy/README.md`；外网经主人的服务器中转（盒子跑 frpc）。打开页面要登录，注册任何来源都能做。
+- 默认只本地：内网 http 打开 3020（`http://<盒子 IP>:3020`、`http://atelier.local:3020`），不连中转、不续证书，CSP 和预览来源里没有公网域名。要接公网就把 `deploy/local.env` 的 `PUBLIC_ENABLED` 改成 1，步骤见 `deploy/README.md`；外网经主人的服务器中转（盒子跑 frpc）。打开页面要登录，注册任何来源都能做。
 - 内存 ≥ 32 GB；`scripts/up.sh` 不管系统配置，Docker/运行时/防火墙要事先装好。
 
 端口：80 跳转（只本地跳 3020，带公网跳 https）、443 名称入口、3020 http 入口、3021 API 开发实例、3022 sandboxd、3023 SearXNG（只回环）、3024 预览网关（只回环 + 3025 https）、3026 生产 API（只回环）、127.0.0.1:3080 与 127.0.0.1:3443 中转监听（只给 frpc），19410/19411 预留，21800–22599 沙箱映射。
@@ -25,11 +25,11 @@
 
 ## 公网
 
-由 `deploy/public-mode.conf` 控制，默认关。关着时 frpc 和证书续期定时器都不启用，证书状态在管理员页如实显示“未开公网”。打开后外网走主人的服务器中转（frps），盒子侧 frpc 用户服务在 `deploy/frp/`；凭据放 `ATELIER_FRP_ENV`（600），文件不在时服务保持不启动。来路由 nginx 覆盖写头，API 把访客 IP 等于盒子出口 IP 的判成 `office`。整条链路可以本机模拟，见 `deploy/README.md`。
+由 `deploy/local.env` 的 `PUBLIC_ENABLED` 控制，默认关；环境变量可临时覆盖。关着时 frpc 和证书续期定时器都不启用，证书状态在管理员页如实显示“未开公网”。打开后外网走主人的服务器中转（frps），盒子侧 frpc 用户服务在 `deploy/frp/`；凭据放 `ATELIER_FRP_ENV`（600），文件不在时服务保持不启动。来路由 nginx 覆盖写头，API 把访客 IP 等于盒子出口 IP 的判成 `office`。整条链路可以本机模拟，见 `deploy/README.md`。
 
 ## 一条命令
 
-部署前先把 `deploy/local.env.example` 复制成 `deploy/local.env` 并填好：域名、内网地址、模型网关、生成后端和外部目录都从这一份读，缺了 `up.sh` 会报缺哪一项并退出。
+部署前先把 `deploy/local.env.example` 复制成 `deploy/local.env` 并填好：域名、内网地址、模型网关和生成后端都从这一份读，缺了 `up.sh` 会报缺哪一项并退出。模型默认是 `group/main`；角色和药水素材放在 checkout 之外（示例是 `~/atelier/defaults/`），部署时由 `up.sh` 镜像进 `data/defaults/`。
 
 ```bash
 ./scripts/up.sh      # 生成 secrets、构建、起 SearXNG/网关/API/入口；幂等
@@ -49,7 +49,7 @@
 
 ## 加用户
 
-同事自己在登录页点“注册一个”就行，只要用户名和密码。也可以走接口：
+自己在登录页点“注册一个”就行，只要用户名和密码。也可以走接口：
 
 ```bash
 curl -s -H 'content-type: application/json' \
@@ -85,7 +85,7 @@ API（`data/run/api.env`，改完 `systemctl --user restart demo-atelier-api`）
 | `TASK_MAX_MS` | 60 min | 单任务墙钟 |
 | `DRAIN_TIMEOUT_MS` | 10 min | 部署等运行中任务收尾的最长时间，超时强停并在重启后自动接着做一次 |
 | `WEBHOOK_ALLOWED_NETS` | 空 | 只给 Webhook 放行的内网地址（CIDR，逗号分隔，如 `192.168.0.0/16`）；回环和链路本地永远不放 |
-| `FETCH_ALLOWED_NETS` | 空 | 给 `web.fetch` 额外放行的内网段（与 Webhook 名单独立）；回环、`0.0.0.0/8`、链路本地和 `fe80::/10` 永远不放 |
+| `FETCH_ALLOWED_NETS` | 空 | 给 `web_fetch` 额外放行的内网段（与 Webhook 名单独立）；回环、`0.0.0.0/8`、链路本地和 `fe80::/10` 永远不放 |
 | `MAX_ACTIVE_SCHEDULES` | 10 | 每用户启用中的定时任务上限 |
 | `MIN_SCHEDULE_INTERVAL_MINUTES` | 15 | 自定义 cron 的最短间隔 |
 | `MAX_SCHEDULE_RUNS_PER_DAY` | 30 | 每用户每天由定时触发的任务上限，超了跳过本次并发站内通知 |
@@ -108,7 +108,7 @@ sandboxd（`data/run/sandboxd.env`）：
 
 ```mermaid
 flowchart LR
-  U[同事浏览器] -->|3020| E[nginx 入口<br/>静态 dist + /api 反代]
+  U[浏览器] -->|3020| E[nginx 入口<br/>静态 dist + /api 反代]
   E --> A[API + Agent 循环<br/>127.0.0.1:3026]
   A --> D[(SQLite<br/>账号/任务/事件)]
   A --> S[sandboxd<br/>127.0.0.1:3022]
@@ -126,6 +126,21 @@ flowchart LR
 ## 第三方
 
 - 界面图标：kubai-icons-react 0.21.1（MIT，© Kubai087 and the Kubai Icons contributors）。
+- 平台 App 图标在 `apps/web/public/brand/`，只从厂商自有域名下载，未裁、未改色、未去字；仅等比缩放并转 PNG。2026-12-08 取用：
+  - 微信：下载 <https://wechat.design/uploads/2d1475113740209da263f5adc89219af/%E5%BE%AE%E4%BF%A1%E6%89%8B%E6%9C%BA%E5%AE%A2%E6%88%B7%E7%AB%AF%E6%A0%87%E5%BF%97_V2.0_20200528_roadqian.zip?download> 内 `png/WeChat_App_Icon_200528.png`；原文件 sha256 `6237f76116817de7e33692e69304f538cd8ca06cf02f91ce924d30199c4c8665`，仓库文件 sha256 `7c8c052da367479537682f5459eb2843b71b725fa72934ecc4b964c1600d03a7`；处理：等比缩放到 256、转 PNG。
+  - 飞书：下载 <https://www.feishu.cn/favicon.ico>；原文件 sha256 `69da9be6053530750202e4f674d621274bd86a9fc23f44a16c5e6c7aa56dfd9e`，仓库文件 sha256 `44fb3c3278075ea9708c57b4faf6531d73a662850d593396f642bbe6be7fa4a0`；处理：等比缩放到 256、转 PNG。
+  - 钉钉：下载 <https://img.alicdn.com/imgextra/i3/O1CN017PqYP51OX3bSJGxQY_!!6000000001714-2-tps-200-200.png>（官网首页引用）；原文件 sha256 `b7f92837c74c0f88f717aca54dabcbde2ae7bf0f4ab0e34f6d5c6b7955b9249f`，仓库文件 sha256 `f115eac82c16498a14f84918565462845a9e154860f127065489fe5bc2430e0a`；处理：等比缩放到 256、转 PNG。
+  - 百度网盘：下载 <https://pan.baidu.com/union/doc/_astro/baidu-netdisk-mark.BMiUdBUG.png>；原文件 sha256 `04d9c488511b96d7257fa7b7296a9245ef5987df0ae8ce539c79eca94896e6c1`，仓库文件 sha256 `aa722499cdab5eb10c474c6ad806ea3c8246139b171ce79a3a9bd6a41ae02bba`；处理：等比缩放宽 256、转 PNG。
+  - 企业微信：下载 <https://work.weixin.qq.com/favicon.ico>；原文件 sha256 `b11c0e4016a8e04ee32a85a638e23126cd6434dd9e4dc6b762aca3a61951a9d0`，仓库文件 sha256 `2699a4e3e9784ad109ff7c2f8aeb5c70e1c516641bcb89f5d07c7012f16ef1b0`；处理：等比缩放到 256、转 PNG。
+  - 以上商标归各自权利人，仅用于标明对应平台。
+- 扭蛋机画面：capsule-club-ui 的引擎模块（MIT，© 2026 Justin Fink (finktheartist)，<https://github.com/finktheartist/capsule-club-ui>，提交 `924d95f2fa16`）。只取了 `engine/cc-engine.js`，原样放在 `apps/web/vendor/capsule-club-ui/`；没有取它的组件、音效和贴纸，场景是自己写的。
+- 扭蛋机 3D 渲染：three 0.170.0（MIT，© three.js authors），版本跟上面引擎的 import map 一致；类型用 @types/three 0.170.0（MIT，只在开发时；它带进来的类型和工具包是 MIT，其中 @webgpu/types 是 BSD-3-Clause）。只在扭蛋页按需加载，不进首屏。
+- 微信 SILK 语音解码：silk-v3-decoder（MIT，© Karl Chen；SILK SDK 源码为 Skype BSD-3 式许可），源码和已编好的 x86-64 CLI 在 `apps/api/vendor/silk/`。
+- 语音词表拼音匹配：pinyin-pro 3.29.5（MIT，© zh-lx）。
+- 润色稿简繁统一：opencc-js 1.4.2（MIT AND Apache-2.0，© nk2028）。
+- 网页 SVG 清洗：DOMPurify 3.5（MPL-2.0 OR Apache-2.0）和 jsdom 27（MIT）。两者是 `@cellar/api` 的生产依赖，安装约 6.3 MB。
+- 飞书长连接：官方 `@larksuiteoapi/node-sdk` 1.77.0（MIT，https://github.com/larksuite/node-sdk）。
+- 企业微信长连接：官方 `@wecom/aibot-node-sdk` 1.0.7（MIT，`package.json` 声明，https://github.com/WecomTeam/aibot-node-sdk）。
 
 ## 已知限制
 

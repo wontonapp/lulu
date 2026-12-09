@@ -383,6 +383,22 @@ describe('registration', () => {
     expect((await register(built, '', { username: '张三' })).status).toBe(400)
     expect((await register(built, '', { username: 'ab' })).status).toBe(400)
     expect((await register(built, '', { username: 'ok-name', password: 'short' })).status).toBe(400)
+    expect((await register(built, '', { username: 'a'.repeat(41) })).status).toBe(400)
+  })
+
+  it('reports whether any alert channel can reach the user', async () => {
+    const { built } = await harness()
+    const registered = await register(built, '', { username: 'alerts' })
+    const id = (await me(built, registered.cookie))!.id
+    const read = async (): Promise<boolean> => {
+      const response = await built.app.inject({ method: 'GET', url: '/api/push', headers: { cookie: registered.cookie } })
+      return (response.json() as { any: boolean }).any
+    }
+    expect(await read()).toBe(false)
+    built.db.raw.prepare('UPDATE users SET notify_webhook = ? WHERE id = ?').run('{}', id)
+    expect(await read()).toBe(false)
+    built.db.raw.prepare('UPDATE users SET notify_webhook = ? WHERE id = ?').run(JSON.stringify({ other: 'https://example.com/hook' }), id)
+    expect(await read()).toBe(true)
   })
 })
 
@@ -392,7 +408,8 @@ describe('sessions', () => {
     const registered = await register(built, '', { username: 'dora' })
     const next = await reopen()
     expect((await me(next, registered.cookie))?.username).toBe('dora')
-    await next.app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: registered.cookie } })
+    const out = await next.app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: registered.cookie } })
+    expect(out.headers['clear-site-data']).toBe('"cache"')
     expect(await me(next, registered.cookie)).toBeNull()
   })
 
@@ -614,7 +631,7 @@ describe('cross-site requests', () => {
         payload: { prompt: 'x' },
       })
     expect((await post('https://evil.example')).statusCode).toBe(403)
-    expect((await post('https://zing.atelier.test')).statusCode).toBe(201)
+    expect((await post('https://zing.atelier.test:8888')).statusCode).toBe(201)
     expect((await post('http://atelier.local:3020')).statusCode).toBe(201)
     // No browser headers at all: scripts and curl keep working.
     expect((await post()).statusCode).toBe(201)
@@ -640,7 +657,7 @@ describe('preview origins are not trusted cross-origin', () => {
       const { built } = await harness()
       return { built, cookie: await guest(built) }
     })()
-    const preview = await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { cookie, origin: 'https://page.atelier.test' } })
+    const preview = await built.app.inject({ method: 'GET', url: '/api/tasks', headers: { cookie, origin: 'https://page.atelier.test:8889' } })
     expect(preview.statusCode).toBe(200)
     expect(preview.headers['access-control-allow-origin']).toBeUndefined()
     expect(preview.headers['access-control-allow-credentials']).toBeUndefined()
@@ -649,7 +666,7 @@ describe('preview origins are not trusted cross-origin', () => {
     const direct = await built.app.inject({
       method: 'GET',
       url: '/api/tasks',
-      headers: { cookie, origin: 'https://zing.atelier.test', 'x-zing-lane': 'direct', 'x-zing-ticket': ticket },
+      headers: { cookie, origin: 'https://zing.atelier.test:8888', 'x-zing-lane': 'direct', 'x-zing-ticket': ticket },
     })
     // nginx owns CORS on the lane; the API itself stays header-free.
     expect(direct.headers['access-control-allow-origin']).toBeUndefined()
@@ -657,7 +674,7 @@ describe('preview origins are not trusted cross-origin', () => {
 
   it('answers preflights with 204 but no CORS headers of its own', async () => {
     const { built } = await harness()
-    for (const origin of ['https://page.atelier.test', 'https://zing.atelier.test']) {
+    for (const origin of ['https://page.atelier.test:8889', 'https://zing.atelier.test:8888']) {
       const res = await built.app.inject({
         method: 'OPTIONS',
         url: '/api/tasks',
@@ -727,6 +744,33 @@ describe('cookie conflict', () => {
     expect((cleared.match(/__Host-atelier\.session_token=/g) ?? []).length).toBeGreaterThan(1)
     const logout = await built.app.inject({ method: 'POST', url: '/api/auth/logout', headers: dup })
     expect(logout.statusCode, logout.body).toBe(200)
+  })
+
+  it('clears cached media when a business call finds a dead cookie', async () => {
+    const { built } = await harness()
+    const dead = await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie: 'atelier.session_token=dead' } })
+    expect(dead.statusCode, dead.body).toBe(401)
+    expect(dead.headers['clear-site-data']).toBe('"cache"')
+    const anonymous = await built.app.inject({ method: 'GET', url: '/api/agent' })
+    expect(anonymous.statusCode).toBe(401)
+    expect(anonymous.headers['clear-site-data']).toBeUndefined()
+  })
+
+  it('clears cached media on login and logout, including a dead-cookie logout', async () => {
+    const { built } = await harness()
+    const reg = await built.app.inject({ method: 'POST', url: '/api/auth/register', payload: { username: 'iris', password: 'password-123' } })
+    expect(reg.statusCode, reg.body).toBe(201)
+    expect(reg.headers['clear-site-data']).toBe('"cache"')
+    const login = await built.app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'iris', password: 'password-123' } })
+    expect(login.statusCode, login.body).toBe(200)
+    expect(login.headers['clear-site-data']).toBe('"cache"')
+    const cookie = cookiesOf(login.headers['set-cookie']) || ''
+    const logout = await built.app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie } })
+    expect(logout.statusCode, logout.body).toBe(200)
+    expect(logout.headers['clear-site-data']).toBe('"cache"')
+    const stale = await built.app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: 'atelier.session_token=dead' } })
+    expect(stale.statusCode, stale.body).toBe(401)
+    expect(stale.headers['clear-site-data']).toBe('"cache"')
   })
 
   it('keeps the new session when a stale cookie sits on another http path', async () => {
@@ -850,5 +894,14 @@ describe('duplicate session cookies', () => {
       headers: { cookie: '__Host-atelier.session_token=a', 'x-forwarded-proto': 'https' },
     })
     expect(response.statusCode).toBe(200)
+  })
+})
+
+describe('preview origin host validation', () => {
+  it('answers 400 for an unparseable Host instead of 500', async () => {
+    const { built, config } = await harness()
+    const res = await built.app.inject({ method: 'GET', url: '/api/preview-origin', headers: { 'x-api-key': config.apiKey, host: 'xn--.example' } })
+    expect(res.statusCode, res.body).toBe(400)
+    expect(res.json().error.code).toBe('invalid_host')
   })
 })

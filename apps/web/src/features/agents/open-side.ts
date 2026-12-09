@@ -24,15 +24,21 @@ export function pendingSideChat(): Promise<string> | null {
   return pending?.promise ?? null
 }
 
+/** The id once the server answered, while its page is still arriving. */
+export function pendingSideChatId(): string | null {
+  return pending?.id ?? null
+}
+
 /** The real page is up; from now on sends use its own id. */
 export function clearSideChat(id: string): void {
   if (pending?.id === id) pending = null
 }
 
 export function startSideChat(navigate: (to: string, options?: { replace?: boolean }) => void, create?: () => Promise<string>): Promise<string> {
-  // The new page restores this draft key on mount; drop the old one first.
+  // The new page restores this draft key on mount; drop every account's old one.
   try {
-    sessionStorage.removeItem('atelier.draft.new')
+    const names = Array.from({ length: sessionStorage.length }, (_, index) => sessionStorage.key(index))
+    for (const name of names) if (name?.startsWith('atelier.draft.') && name.endsWith('.new')) sessionStorage.removeItem(name)
   } catch {
     // Storage off: the composer state alone carries what was typed.
   }

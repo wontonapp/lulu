@@ -1,8 +1,9 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
 
 import type { SessionUser } from '../auth.js'
+import { authGuards } from '../route-auth.js'
 import { HttpError } from '../tasks.js'
-import { acceptBounty, cancelBounty, createBounty, deliverBounty, listBounties, takeBounty } from './bounties.js'
+import { cancelBounty, createBounty, deliverBounty, listBounties, rejectDelivery, settleBounty, takeBounty } from './bounties.js'
 import { abandonOrder, confirmOrder, continueDraft, getOrder, listOrders, openOrder, recheckDraft, updateSignature } from './orders.js'
 import { petsOf, potionsOf, viewPet, viewPotion } from './pets.js'
 import { startDraft, startDrink } from './start-generation.js'
@@ -27,17 +28,7 @@ export interface MintRouteOptions {
 export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, options) => {
   const { mint } = options
 
-  const user = (request: FastifyRequest): SessionUser => {
-    const found = options.resolveUser(request)
-    if (!found) throw new HttpError(401, 'unauthorized', '登录后才能用')
-    return found
-  }
-  const member = user
-  const admin = (request: FastifyRequest): SessionUser => {
-    const found = member(request)
-    if (found.role !== 'admin') throw new HttpError(403, 'forbidden', '管理员才行')
-    return found
-  }
+  const { user, member, admin } = authGuards(options.resolveUser)
 
   app.get<{ Querystring: { kind?: string } }>('/mint/shop', async (request) => {
     await options.defaults.ensure()
@@ -109,7 +100,11 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
 
   app.post<{ Params: { id: string } }>('/mint/orders/:id/drafts', async (request, reply) => {
     const me = member(request)
-    return reply.code(202).send(await startDraft(mint, me.id, request.params.id))
+    try {
+      return reply.code(202).send(await startDraft(mint, me.id, request.params.id))
+    } finally {
+      options.notify()
+    }
   })
 
   app.post<{ Params: { id: string; draftId: string } }>('/mint/orders/:id/drafts/:draftId/recheck', async (request) => {
@@ -160,19 +155,22 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
     const limit = Math.min(Math.max(Number(request.query.limit ?? 50) || 50, 1), 200)
     const cursor = request.query.cursor === undefined ? undefined : Number(request.query.cursor)
     if (cursor !== undefined && !Number.isInteger(cursor)) throw new HttpError(400, 'invalid_input', 'cursor 不对')
-    const rows = mint.credits.entries(me.id, limit, cursor)
-    const self = `user:${me.id}`
+    const page = mint.credits.businessEntries(me.id, limit, cursor)
     return {
-      entries: rows.map((row) => ({
+      entries: page.entries.map((row) => ({
         seq: row.seq,
-        txId: row.tx_id,
-        account: row.account_id === self ? 'tradable' : 'bound',
-        amount: row.delta,
+        txId: row.txId,
+        amount: row.amount,
+        account: row.account,
+        boundAmount: row.boundAmount,
+        tradableAmount: row.tradableAmount,
         reason: row.reason,
+        business: row.business,
+        status: row.status,
         ref: row.ref,
-        createdAt: new Date(row.created_at).toISOString(),
+        createdAt: row.createdAt,
       })),
-      nextCursor: rows.length === limit ? rows[rows.length - 1]!.seq : null,
+      nextCursor: page.nextCursor,
     }
   })
 
@@ -273,10 +271,15 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
     return { bounty }
   })
 
-  app.post<{ Params: { id: string } }>('/mint/bounties/:id/accept', async (request) => {
+  app.post<{ Params: { id: string; deliveryId: string } }>('/mint/bounties/:id/deliveries/:deliveryId/reject', async (request) => {
     const me = member(request)
-    const bounty = acceptBounty(mint, me.id, request.params.id)
-    options.analytics.track(me, 'bounty.accepted', {})
+    return { bounty: rejectDelivery(mint, me.id, request.params.id, request.params.deliveryId) }
+  })
+
+  app.post<{ Params: { id: string }; Body: { deliveryId?: unknown } }>('/mint/bounties/:id/settle', async (request) => {
+    const me = member(request)
+    const bounty = settleBounty(mint, me.id, request.params.id, request.body?.deliveryId)
+    options.analytics.track(me, 'bounty.settled', {})
     return { bounty }
   })
 

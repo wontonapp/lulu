@@ -5,7 +5,7 @@ export type ItemStatus = 'active' | 'frozen'
 export type PetStatus = 'active' | 'revoked'
 export type PotionStatus = 'unused' | 'generating' | 'used' | 'revoked'
 export type OrderStatus = 'drafting' | 'review' | 'minted' | 'abandoned'
-export type BountyStatus = 'open' | 'taken' | 'delivered' | 'paid' | 'cancelled'
+export type BountyStatus = 'open' | 'settled' | 'cancelled'
 export type LedgerType = 'mint' | 'sale' | 'drink' | 'operator_transfer' | 'list' | 'delist' | 'freeze' | 'revoke' | 'grant'
 
 /** Everything the UI may show about a design; `request` stays internal. */
@@ -21,6 +21,8 @@ export interface MintManifest {
   order?: number
   pending?: boolean
   default?: boolean
+  /** Transparent renditions of the still and state clips (platform starters). */
+  transparent?: { portrait?: { png: string; webp: string }; clips?: Record<string, { webm?: string; hevc?: string }> }
   /** State key to Chinese label for the default clips. */
   states?: Record<string, string>
   /** Character-only special action, proposed by the agent and confirmed. */
@@ -106,6 +108,8 @@ export interface OrderRow {
   voucher_held: number
   pay_with: 'credits' | 'voucher'
   attempts: number
+  extra_bound: number
+  extra_tradable: number
   status: OrderStatus
   summary: string | null
   definition_id: string | null
@@ -133,11 +137,22 @@ export interface BountyRow {
   title: string
   credits: number
   status: BountyStatus
-  taker_id: string | null
-  deliverable_ref: string | null
   deadline_at: number
+  auto_settle_at: number
+  best_delivery_id: string | null
   created_at: number
   updated_at: number
+  settled_at: number | null
+}
+
+export interface BountyDeliveryRow {
+  id: string
+  bounty_id: string
+  taker_id: string
+  deliverable_ref: string
+  delivered_at: number
+  rejected: number
+  created_at: number
 }
 
 export interface LedgerRow {

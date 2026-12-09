@@ -97,12 +97,15 @@ describe('bounties', () => {
     expect(await balance(built, aliceId)).toBe(90)
 
     expect((await call(built, 'POST', `/api/mint/bounties/${bountyId}/take`, bob)).statusCode).toBe(200)
-    expect((await call(built, 'POST', `/api/mint/bounties/${bountyId}/deliver`, bob, { deliverableRef: 'ZING-C-000001' })).statusCode).toBe(200)
-    const paid = await call(built, 'POST', `/api/mint/bounties/${bountyId}/accept`, alice)
+    const delivered = await call(built, 'POST', `/api/mint/bounties/${bountyId}/deliver`, bob, { deliverableRef: 'ZING-C-000001' })
+    expect(delivered.statusCode, delivered.body).toBe(200)
+    const body = delivered.json().bounty as { deliveries: { id: string }[] }
+    const deliveryId = body.deliveries[0]!.id
+    const paid = await call(built, 'POST', `/api/mint/bounties/${bountyId}/settle`, alice, { deliveryId })
     expect(paid.statusCode, paid.body).toBe(200)
     expect(await balance(built, bobId)).toBe(bobBefore + 10)
     expect(built.mint.credits.balance('escrow')).toBe(0)
-    expect((paid.json().bounty as Record<string, unknown>).status).toBe('paid')
+    expect((paid.json().bounty as Record<string, unknown>).status).toBe('settled')
   })
 
   it('pays a taker who never held a point', async () => {
@@ -112,8 +115,10 @@ describe('bounties', () => {
     const created = await call(built, 'POST', '/api/mint/bounties', alice, { title: '新来的', credits: 4 })
     const id = (created.json().bounty as Record<string, unknown>).id as string
     await call(built, 'POST', `/api/mint/bounties/${id}/take`, dave)
-    await call(built, 'POST', `/api/mint/bounties/${id}/deliver`, dave, { deliverableRef: 'x' })
-    const paid = await call(built, 'POST', `/api/mint/bounties/${id}/accept`, alice)
+    const delivered = await call(built, 'POST', `/api/mint/bounties/${id}/deliver`, dave, { deliverableRef: 'x' })
+    const body = delivered.json().bounty as { deliveries: { id: string }[] }
+    const deliveryId = body.deliveries[0]!.id
+    const paid = await call(built, 'POST', `/api/mint/bounties/${id}/settle`, alice, { deliveryId })
     expect(paid.statusCode, paid.body).toBe(200)
     expect(await balance(built, await userIdOf(built, 'dave'))).toBe(4)
   })

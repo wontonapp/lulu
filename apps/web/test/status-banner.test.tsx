@@ -28,6 +28,13 @@ function render(status: string, steps: Step[]): string {
 }
 
 describe('status banner after a stop', () => {
+  it('shows the stop before a lingering seen receipt', () => {
+    const markup = renderToStaticMarkup(
+      <StatusBanner status="failed" queuePosition={null} seen replaying={false} liveTask streamState="live" unfinishedSteps={0} onLive={() => undefined} onResume={() => undefined} onRestart={() => undefined} onCarryOn={() => undefined} />,
+    )
+    expect(markup).toContain('停在这里了')
+  })
+
   it('stays quiet after a completed task whose follow-up left steps unticked', () => {
     const markup = render('done', plan('done', 'pending', 'pending', 'running'))
     expect(markup).not.toContain('停下了')
@@ -44,7 +51,7 @@ describe('status banner after a stop', () => {
 
   it('falls back to the plain continue strip when a failure left no steps', () => {
     const markup = render('failed', plan('done', 'done'))
-    expect(markup).toContain('任务停在这里了')
+    expect(markup).toContain('停在这里了')
     expect(markup).toContain('接着做')
     expect(markup).toContain('重来一次')
   })
@@ -74,22 +81,8 @@ describe('status banner while the server updates', () => {
     expect(markup).toContain('不用刷新')
   })
 
-  it('keeps the same wording while reconnecting instead of showing an error', () => {
-    const markup = renderStream('reconnecting')
-    expect(markup).toContain('服务器正在更新')
-    expect(markup).toContain('自动接上')
-  })
-
-  it('says the connection dropped when the browser is offline', () => {
-    const original = navigator.onLine
-    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false })
-    try {
-      const markup = renderStream('reconnecting')
-      expect(markup).toContain('连接断了')
-      expect(markup).toContain('任务在服务器上继续跑')
-    } finally {
-      Object.defineProperty(navigator, 'onLine', { configurable: true, value: original })
-    }
+  it('leaves reconnecting to the top bar', () => {
+    expect(renderStream('reconnecting')).toBe('')
   })
 })
 })

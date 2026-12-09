@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { describeError } from '@/lib/errors'
@@ -45,7 +45,6 @@ export function SaveTemplateDialog({
           <DialogTitle className="flex items-center gap-2">
             <BookmarkPlus className="size-4" /> 存为模板
           </DialogTitle>
-          <DialogDescription>提示词会原样保存，下次在新任务页点一下就能填好。</DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
           <div className="space-y-1.5">
@@ -58,7 +57,7 @@ export function SaveTemplateDialog({
           </div>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={isPublic} onChange={(event) => setIsPublic(event.target.checked)} />
-            全员可见（管理员也可以在后台改）
+            全员可见
           </label>
         </div>
         <DialogFooter>

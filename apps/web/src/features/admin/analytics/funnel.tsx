@@ -34,21 +34,21 @@ export function AnalyticsFunnel() {
         {mode === 'preset' ? (
           <label className="space-y-1 text-xs text-muted-foreground">
             漏斗
-            <select className="block h-8 rounded-md border bg-card px-2 text-sm text-foreground" value={preset} onChange={(event) => setPreset(event.target.value)}>
+            <select className="block h-8 rounded-md border border-input bg-card dark:bg-muted px-2 text-sm text-foreground" value={preset} onChange={(event) => setPreset(event.target.value)}>
               {PRESETS.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
             </select>
           </label>
         ) : (
           <label className="space-y-1 text-xs text-muted-foreground">
             窗口
-            <select className="block h-8 rounded-md border bg-card px-2 text-sm text-foreground" value={days} onChange={(event) => setDays(Number(event.target.value))}>
+            <select className="block h-8 rounded-md border border-input bg-card dark:bg-muted px-2 text-sm text-foreground" value={days} onChange={(event) => setDays(Number(event.target.value))}>
               {[7, 14, 30, 90].map((value) => <option key={value} value={value}>{value} 天</option>)}
             </select>
           </label>
         )}
         <label className="space-y-1 text-xs text-muted-foreground">
           每一步限时
-          <select className="block h-8 rounded-md border bg-card px-2 text-sm text-foreground" value={withinHours} onChange={(event) => setWithinHours(Number(event.target.value))}>
+          <select className="block h-8 rounded-md border border-input bg-card dark:bg-muted px-2 text-sm text-foreground" value={withinHours} onChange={(event) => setWithinHours(Number(event.target.value))}>
             {[1, 6, 24, 72].map((value) => <option key={value} value={value}>{value} 小时</option>)}
           </select>
         </label>
@@ -60,7 +60,7 @@ export function AnalyticsFunnel() {
             <div key={index} className="flex items-center gap-2">
               <span className="w-4 text-xs text-muted-foreground">{index + 1}</span>
               <select
-                className="h-8 min-w-0 flex-1 rounded-md border bg-card px-2 text-sm"
+                className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card dark:bg-muted px-2 text-sm"
                 value={step}
                 onChange={(event) => setSteps(steps.map((value, at) => (at === index ? event.target.value : value)))}
               >

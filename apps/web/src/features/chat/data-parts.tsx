@@ -1,16 +1,20 @@
 import type { DataMessagePartProps } from '@assistant-ui/react'
-import { ChevronDown, CircleCheck, Download, Eye, FileArchive, FolderPlus, FileCode, FileImage, FileSpreadsheet, FileText, Globe, MessageCircleQuestion, Server } from '@/components/icons'
-import { useContext, useState } from 'react'
+import { ArrowUpRight, ChevronDown, CircleAlert, CircleCheck, Download, Eye, FileArchive, FolderPlus, FileCode, FileImage, FileSpreadsheet, FileText, Globe, ImageOff, LoaderCircle, MessageCircleQuestion, Pause, Server } from '@/components/icons'
+import { useContext, useEffect, useState } from 'react'
+import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { Markdown } from '@/features/markdown'
 
+import { ImageViewer } from './image-viewer'
 import { ErrorDetails } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { describeCategory } from '@/lib/errors'
 import { formatBytes } from '@/lib/format'
+import { api } from '@/lib/api'
 import { directDownload } from '@/lib/direct'
+import { deliverableUrl } from '@/lib/deliverable-url'
 import { previewSrc, usePreviewOrigin } from '@/lib/preview'
 import type { AnswerSource } from '@/lib/thread-messages'
 import type { TurnPart } from '@/lib/task-view'
@@ -18,6 +22,7 @@ import type { Deliverable } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 import { PlanCard } from './plan-card'
+import { OwnerAskCard } from '@/features/agents/owner-ask-card'
 import { TaskContext, useTaskContext } from './task-context'
 import { ProcessPart, ReasoningPart } from './process-group'
 
@@ -25,6 +30,11 @@ type PartOf<K extends TurnPart['kind']> = Extract<TurnPart, { kind: K }>
 
 function partData<K extends TurnPart['kind']>(props: DataMessagePartProps): PartOf<K> {
   return props.data as PartOf<K>
+}
+
+export function OwnerAskPart(props: DataMessagePartProps) {
+  const part = partData<'owner_ask'>(props)
+  return <OwnerAskCard requestId={part.requestId} />
 }
 
 export function PlanPart() {
@@ -39,7 +49,7 @@ export function StepPart(props: DataMessagePartProps) {
   return (
     <div className="mt-4 mb-1.5 flex items-center gap-2 text-xs">
       <span className="font-mono text-muted-foreground">{index >= 0 ? String(index + 1).padStart(2, '0') : '··'}</span>
-      <span className="font-medium text-foreground">{part.title}</span>
+      <span className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">{part.title}</span>
       <span className="h-px flex-1 bg-border" />
     </div>
   )
@@ -70,10 +80,14 @@ export function AskPart(props: DataMessagePartProps) {
         <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', open && 'rotate-180')} />
       </button>
       {open && (
-        <div className="mt-1 ml-7 border-l pl-3 text-sm">
-          <Markdown mode="static" className="md">
-            {part.question}
-          </Markdown>
+        <div className="mt-1 ml-7 border-l pl-3 text-sm [overflow-wrap:anywhere]">
+          {part.recommend ? (
+            <p className="whitespace-pre-wrap break-words">{part.question}</p>
+          ) : (
+            <Markdown mode="static" className="md">
+              {part.question}
+            </Markdown>
+          )}
           {answer && <p className="mt-1.5 text-xs text-muted-foreground">回答：{answer}</p>}
         </div>
       )}
@@ -105,11 +119,6 @@ function typeLabel(name: string, mime: string): string {
   return mime && mime !== 'application/octet-stream' ? (mime.split('/').pop()?.toUpperCase() ?? '文件') : '文件'
 }
 
-export function deliverableUrl(deliverable: Deliverable, token?: string): string {
-  const id = deliverable.id ?? deliverable.deliverableId ?? ''
-  return `/api/deliverables/id/${encodeURIComponent(id)}/download${token ? `?token=${encodeURIComponent(token)}` : ''}`
-}
-
 const PICTURE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif'])
 
 export function DeliverableTile({ deliverable, token, onPreview, onSave }: { deliverable: Deliverable; token?: string; onPreview?: () => void; onSave?: () => void }) {
@@ -138,8 +147,9 @@ export function DeliverableTile({ deliverable, token, onPreview, onSave }: { del
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">{deliverable.name}</span>
-          <span className="block font-mono text-[11px] text-muted-foreground">
-            {typeLabel(deliverable.name || deliverable.path, deliverable.mime)} · {formatBytes(deliverable.size)}
+          <span className="flex gap-1 font-mono text-[11px] text-muted-foreground">
+            <span className="min-w-0 truncate">{typeLabel(deliverable.name || deliverable.path, deliverable.mime)}</span>
+            <span className="shrink-0">· {formatBytes(deliverable.size)}</span>
           </span>
         </span>
         {onPreview && (
@@ -168,7 +178,7 @@ export function DeliverableTile({ deliverable, token, onPreview, onSave }: { del
               // Share links carry their own token and the viewer may not be able
               // to mint a task ticket; only plain workspace tiles use the lane.
               const target = taskId && !token ? directDownload(url, taskId) : Promise.resolve(url)
-              if (!taskId && !token) toast.error('这个交付物没有任务编号，已改走主站下载')
+              if (!taskId && !token) toast.error('这个文件没有对话编号，已改走主站下载')
               void target.then((href) => {
                 const link = document.createElement('a')
                 link.href = href
@@ -196,6 +206,42 @@ export function DeliverablePart(props: DataMessagePartProps) {
         onPreview={() => openSurface('files', part.deliverable.path)}
         {...(canSaveToProject && deliverableId ? { onSave: () => void saveToProject(deliverableId) } : {})}
       />
+    </div>
+  )
+}
+
+export function ImagePart(props: DataMessagePartProps) {
+  const part = partData<'image'>(props)
+  const [viewing, setViewing] = useState<number | null>(null)
+  const missing = Math.max(0, part.count - part.images.length)
+  const position = part.position ?? 1
+  return (
+    <div className="my-2 w-full max-w-md space-y-1.5">
+      {(part.images.length > 0 || (missing > 0 && part.status !== 'failed')) && (
+        <div className={cn('grid gap-1.5', part.count > 1 && 'grid-cols-2')}>
+          {part.images.map((image, index) => (
+            <button key={image.id} type="button" onClick={() => setViewing(index)} className="relative overflow-hidden rounded-lg border bg-muted/40">
+              <img src={deliverableUrl(image)} alt={image.name} loading="lazy" className="max-h-56 w-full object-contain" />
+              {part.images.length > 1 && <span className="absolute right-1.5 top-1.5 rounded bg-background/85 px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">{index + 1}/{part.images.length}</span>}
+            </button>
+          ))}
+          {missing > 0 && part.status !== 'failed' && Array.from({ length: missing }, (_, index) => (
+            <div key={`wait-${index}`} className="grid aspect-square place-items-center rounded-lg border border-dashed bg-muted/30">
+              <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+            </div>
+          ))}
+        </div>
+      )}
+      {viewing !== null && <ImageViewer images={part.images} start={viewing} onClose={() => setViewing(null)} />}
+      {part.status === 'failed' && (
+        <p className="flex items-start gap-1.5 text-xs">
+          <ImageOff className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+          <span className="min-w-0 [overflow-wrap:anywhere]">{part.error ?? '没画出来'}</span>
+        </p>
+      )}
+      {part.status !== 'failed' && missing > 0 && (
+        <p className="text-xs text-muted-foreground">{part.status === 'running' ? `正在画第 ${part.done + 1}/${part.count} 张` : position > 1 ? `排队第 ${position} 位` : '马上开始'}</p>
+      )}
     </div>
   )
 }
@@ -254,22 +300,37 @@ export function PreviewPart(props: DataMessagePartProps) {
   )
 }
 
+function resumeText(value: string | undefined): string {
+  const at = Date.parse(value ?? '')
+  if (!Number.isFinite(at)) return ''
+  return new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
 export function ErrorPart(props: DataMessagePartProps) {
   const part = partData<'error'>(props)
   const copy = describeCategory(part.category, part.message)
+  const quota = part.category === 'quota_exceeded'
+  const stepLimit = part.category === 'step_limit'
+  const resume = resumeText(part.resetsAt)
   return (
-    <div className="my-3 space-y-1 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2.5">
-      <p className="text-sm font-medium text-destructive">{copy.title}</p>
-      <p className="text-sm text-muted-foreground">{copy.hint}</p>
+    <div data-tone={stepLimit ? 'neutral' : quota ? 'limit' : 'danger'} className={cn('my-3 space-y-1 rounded-lg border px-3.5 py-2.5', stepLimit ? 'bg-muted/40' : 'border-destructive/30 bg-destructive/5')}>
+      <p className={cn('flex items-center gap-1.5 text-sm font-medium', stepLimit ? 'text-muted-foreground' : 'text-destructive')}>
+        {stepLimit ? <Pause className="size-4 shrink-0" /> : <CircleAlertMark />}
+        {copy.title}
+      </p>
+      <p className="text-sm text-muted-foreground">{quota ? `${resume ? `${resume} 恢复，` : ''}调高上限可以马上继续。` : copy.hint}</p>
+      {quota && (
+        <Link to="/settings/quota" className="inline-flex h-7 items-center gap-1 rounded-full border bg-card px-2.5 text-xs hover:bg-accent">
+          <ArrowUpRight className="size-3" /> 调高上限
+        </Link>
+      )}
       <ErrorDetails detail={copy.detail} />
     </div>
   )
 }
 
-const TIER_COPY: Record<string, string> = {
-  L0: '轻量环境',
-  L1: '容器',
-  L2: '虚拟机',
+function CircleAlertMark() {
+  return <CircleAlert className="size-4 shrink-0" />
 }
 
 export function SandboxPart(props: DataMessagePartProps) {
@@ -277,7 +338,7 @@ export function SandboxPart(props: DataMessagePartProps) {
   return (
     <div className="my-1 flex items-center gap-2 px-2 font-mono text-[11px] text-muted-foreground">
       <Server className="size-3" />
-      启动了{TIER_COPY[part.tier] ?? '执行环境'} {part.tier}
+      已准备好电脑环境
       {part.createMs > 0 && <span>· {part.createMs < 1000 ? `${Math.round(part.createMs)} ms` : `${(part.createMs / 1000).toFixed(1)} s`}</span>}
     </div>
   )
@@ -302,7 +363,7 @@ export function NoticePart(props: DataMessagePartProps) {
   return (
     <div className={cn('my-3 flex items-center gap-3 text-xs', part.tone === 'warn' ? 'text-warn' : 'text-muted-foreground')}>
       <span className="h-px flex-1 bg-border" />
-      {part.text}
+      <span className="max-w-[85%] min-w-0 text-center [overflow-wrap:anywhere]">{part.href ? <Link to={part.href} className="underline underline-offset-2">{part.text}</Link> : part.text}</span>
       <span className="h-px flex-1 bg-border" />
     </div>
   )
@@ -337,7 +398,9 @@ export const DATA_PARTS = {
   plan: PlanPart,
   step: StepPart,
   ask: AskPart,
+  owner_ask: OwnerAskPart,
   deliverable: DeliverablePart,
+  image: ImagePart,
   preview: PreviewPart,
   error: ErrorPart,
   sandbox: SandboxPart,

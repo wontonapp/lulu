@@ -17,10 +17,11 @@
     "packages/sandbox"
   ],
   "scripts": {
-    "check": "npm run typecheck:shared && npm run typecheck:storage && npm run typecheck:sandboxd && npm run typecheck:api && npm run typecheck:web",
+    "check": "npm run check:schema && node scripts/build-cache-check.mjs && npm run typecheck:shared && npm run typecheck:storage && npm run typecheck:sandboxd && npm run typecheck:api && npm run typecheck:web",
     "test": "npm run test --workspaces --if-present",
-    "typecheck:shared": "tsc -p packages/shared/tsconfig.json --noEmit",
-    "typecheck:storage": "tsc -p packages/storage/tsconfig.json --noEmit",
+    "check:schema": "node apps/api/scripts/schema-fingerprint.mjs",
+    "typecheck:shared": "tsc -p packages/shared/tsconfig.json --noEmit --tsBuildInfoFile node_modules/.cache/tsc/shared-check.tsbuildinfo",
+    "typecheck:storage": "tsc -p packages/storage/tsconfig.json --noEmit --tsBuildInfoFile node_modules/.cache/tsc/storage-check.tsbuildinfo",
     "typecheck:api": "tsc -p apps/api/tsconfig.json --noEmit",
     "typecheck:web": "tsc -p apps/web/tsconfig.json --noEmit",
     "build": "npm run build -w @cellar/shared && npm run build -w @atelier/storage && npm run build -w @cellar/api && npm run build -w @cellar/web",
@@ -29,13 +30,16 @@
     "dev:web": "npm run dev -w @cellar/web",
     "start": "npm run start -w @cellar/api",
     "dev:sandboxd": "npm run dev -w @atelier/sandboxd",
-    "typecheck:sandboxd": "tsc -p apps/sandboxd/tsconfig.json --noEmit",
+    "typecheck:sandboxd": "tsc -p apps/sandboxd/tsconfig.json --noEmit --tsBuildInfoFile node_modules/.cache/tsc/sandboxd-check.tsbuildinfo",
     "test:gate-pick": "node deploy/preview-gate.pick.test.mjs"
   },
   "devDependencies": {
     "typescript": "5.9.3"
   },
   "dependencies": {
+    "opencc-js": "^1.4.2",
+    "pinyin-pro": "^3.29.5",
+    "tencentcloud-sdk-nodejs-dnspod": "^4.1.357",
     "undici": "7.16.0"
   }
 }

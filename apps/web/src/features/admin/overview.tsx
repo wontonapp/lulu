@@ -6,7 +6,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { formatBytes, formatTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-import { CHART_WINDOW, machine, useHostHistory, useOverview, useSandboxes } from './data'
+import { CHART_WINDOW, machine, useCacheHit, useHostHistory, useOverview, useSandboxes } from './data'
 
 function Gauge({ label, value, max, text, sub, bar = true }: { label: string; value: number; max: number; text: string; sub?: string; bar?: boolean }) {
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0
@@ -43,7 +43,7 @@ interface CertView {
   alarm: boolean
 }
 
-function publicCert(info: { enabled: boolean; cert: string; days: number | null; notAfter: string | null } | undefined): CertView {
+function publicCert(info: { enabled: boolean; cert: string; days: number | null; notAfter: string | null; static: boolean } | undefined): CertView {
   const expiry = info?.notAfter ? `到期 ${formatTime(info.notAfter)}` : ''
   const days = info?.days ?? null
   const remain = days === null ? '' : days < 0 ? '已过期' : days === 0 ? '今天到期' : `还有 ${days} 天到期`
@@ -58,12 +58,32 @@ function publicCert(info: { enabled: boolean; cert: string; days: number | null;
       alarm,
     }
   }
-  if (info.cert === 'missing-cert') return { text: '证书未签发', tone: 'text-warn', next: '先补 DNS-01 凭据，再跑 scripts/tls-issue.sh 签一张', alarm }
-  if (info.cert === 'expired') return { text: `已过期${expiry ? ` · ${expiry}` : ''}`, tone: 'text-destructive', next: '先补凭据重签；公网可能已经打不开', alarm: true }
+  if (info.cert === 'missing-cert') {
+    return {
+      text: info.static ? '找不到证书文件' : '证书未签发',
+      tone: 'text-warn',
+      next: info.static
+        ? '检查 ATELIER_PUBLIC_CERT / ATELIER_PUBLIC_CERT_KEY 指向的证书和私钥文件，装好后再跑 scripts/up.sh'
+        : '先补 DNS-01 凭据，再跑 scripts/tls-issue.sh 签一张',
+      alarm,
+    }
+  }
+  if (info.cert === 'expired') {
+    return {
+      text: `已过期${expiry ? ` · ${expiry}` : ''}`,
+      tone: 'text-destructive',
+      next: info.static
+        ? '换掉 ATELIER_PUBLIC_CERT / ATELIER_PUBLIC_CERT_KEY 指的文件再跑 scripts/up.sh；公网可能已经打不开'
+        : '先补凭据重签；公网可能已经打不开',
+      alarm: true,
+    }
+  }
   return {
     text: `${remain || '到期日读不出来'}${expiry ? ` · ${expiry}` : ''}`,
     tone: alarm ? 'text-destructive' : info.cert === 'expiring' ? 'text-warn' : 'text-muted-foreground',
-    next: alarm ? '马上就到期：先看凭据文件，再跑 scripts/tls-issue.sh 手动重签' : '到期前 30 天 acme-renew 会自动续，不用手动签',
+    next: info.static
+      ? '静态证书不会自动续；到期前换 ATELIER_PUBLIC_CERT / ATELIER_PUBLIC_CERT_KEY 指的文件，再跑 scripts/up.sh'
+      : alarm ? '马上就到期：先看凭据文件，再跑 scripts/tls-issue.sh 手动重签' : '到期前 30 天 acme-renew 会自动续，不用手动签',
     alarm,
   }
 }
@@ -74,6 +94,7 @@ const hostChart = {
 
 export function OverviewSection() {
   const overview = useOverview()
+  const cache = useCacheHit()
   const stats = useSandboxes()
   const history = useHostHistory(overview.data)
   // Load can pass 100% (more runnable work than cores); grow the axis in round steps.
@@ -155,6 +176,11 @@ export function OverviewSection() {
           text={`${m.running} 运行`}
           sub={[m.queued ? `${m.queued} 排队` : '无排队', m.failedToday ? `今天失败 ${m.failedToday}` : '', '设计另见「设计队列」'].filter(Boolean).join(' · ')}
         />
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Gauge label="首请求缓存命中（24 小时）" value={cache.data?.first.hit ?? 0} max={100} text={cache.data ? `${cache.data.first.hit}%` : '—'} sub={cache.data ? `${cache.data.first.cached} / ${cache.data.first.input}` : '没有数据'} />
+        <Gauge label="后续请求缓存命中（24 小时）" value={cache.data?.follow.hit ?? 0} max={100} text={cache.data ? `${cache.data.follow.hit}%` : '—'} sub={cache.data ? `${cache.data.follow.cached} / ${cache.data.follow.input}` : '没有数据'} />
       </div>
 
       <div className="grid gap-3 lg:grid-cols-[1fr_320px]">

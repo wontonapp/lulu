@@ -42,5 +42,7 @@ describe('relativeInside', () => {
     )
     expect(relativeInside('/base', '/base')).toBeNull()
     expect(relativeInside('/base', '/based/x')).toBeNull()
+    expect(relativeInside('/base', '/base/..notes.txt')).toBe('..notes.txt')
+    expect(relativeInside('/base', '/base/..')).toBeNull()
   })
 })

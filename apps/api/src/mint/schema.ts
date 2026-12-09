@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 
 import { DEFAULT_TAXES } from './constants.js'
@@ -24,10 +25,10 @@ CREATE TABLE IF NOT EXISTS credit_entries (
   account_id TEXT NOT NULL REFERENCES credit_accounts(id),
   delta INTEGER NOT NULL,
   reason TEXT NOT NULL CHECK (reason IN (
-    'grant', 'checkin', 'daily_task', 'activity_reward', 'invite_reward',
+    'grant', 'checkin', 'daily_task', 'activity_reward', 'invite_reward', 'signup_bonus',
     'mint_hold', 'mint_settle', 'mint_extra', 'refund',
     'sale_buy', 'sale_income', 'platform_fee', 'operator_buy', 'operator_sell',
-    'bounty_hold', 'bounty_pay', 'bounty_refund', 'topup'
+    'bounty_hold', 'bounty_pay', 'bounty_refund', 'bounty_void', 'topup'
   )),
   ref TEXT,
   created_at INTEGER NOT NULL
@@ -141,6 +142,8 @@ CREATE TABLE IF NOT EXISTS mint_orders (
   voucher_held INTEGER NOT NULL DEFAULT 0 CHECK (voucher_held IN (0, 1)),
   pay_with TEXT NOT NULL DEFAULT 'credits' CHECK (pay_with IN ('credits', 'voucher')),
   attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  extra_bound INTEGER NOT NULL DEFAULT 0 CHECK (extra_bound >= 0),
+  extra_tradable INTEGER NOT NULL DEFAULT 0 CHECK (extra_tradable >= 0),
   status TEXT NOT NULL DEFAULT 'drafting' CHECK (status IN ('drafting', 'review', 'minted', 'abandoned')),
   definition_id TEXT,
   summary TEXT,
@@ -191,15 +194,35 @@ CREATE TABLE IF NOT EXISTS bounties (
   poster_id TEXT NOT NULL,
   title TEXT NOT NULL,
   credits INTEGER NOT NULL CHECK (credits > 0),
-  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'taken', 'delivered', 'paid', 'cancelled')),
-  taker_id TEXT,
-  deliverable_ref TEXT,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled', 'cancelled')),
   deadline_at INTEGER NOT NULL,
+  auto_settle_at INTEGER NOT NULL,
+  best_delivery_id TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  CHECK (status IN ('open', 'cancelled') OR taker_id IS NOT NULL)
+  settled_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS bounties_open ON bounties(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS bounties_settle ON bounties(status, deadline_at);
+
+CREATE TABLE IF NOT EXISTS bounty_takers (
+  bounty_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (bounty_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS bounty_deliveries (
+  id TEXT PRIMARY KEY,
+  bounty_id TEXT NOT NULL,
+  taker_id TEXT NOT NULL,
+  deliverable_ref TEXT NOT NULL,
+  delivered_at INTEGER NOT NULL,
+  rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0, 1)),
+  created_at INTEGER NOT NULL,
+  UNIQUE (bounty_id, taker_id)
+);
+CREATE INDEX IF NOT EXISTS bounty_deliveries_bounty ON bounty_deliveries(bounty_id, delivered_at);
 
 CREATE TABLE IF NOT EXISTS ledger_events (
   seq INTEGER PRIMARY KEY,
@@ -297,7 +320,6 @@ function migrate(raw: DatabaseSync): void {
       raw.exec('CREATE INDEX IF NOT EXISTS item_definitions_operator ON item_definitions(operator_id)')
     })
   }
-  // Retired platform designs leave the catalog but pets still point at the row.
   const statusSql = (raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'item_definitions'").get() as
     | { sql: string }
     | undefined)?.sql
@@ -342,8 +364,6 @@ function migrate(raw: DatabaseSync): void {
         BEGIN SELECT RAISE(ABORT, 'ledger_events is append-only'); END`)
     })
   }
-  // Drinking generation is asynchronous; the potion says so while a job runs.
-  // Older rows only allow the three settled states.
   const potion = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'potions'").get() as
     | { sql: string }
     | undefined
@@ -372,7 +392,6 @@ function migrate(raw: DatabaseSync): void {
       raw.exec('CREATE INDEX IF NOT EXISTS potions_holder ON potions(holder_id, created_at)')
     })
   }
-  // allow the four trade origins.
   const pet = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pets'").get() as
     | { sql: string }
     | undefined
@@ -417,7 +436,6 @@ function migrate(raw: DatabaseSync): void {
       raw.exec('ALTER TABLE pet_transforms_new RENAME TO pet_transforms')
     })
   }
-  // Columns added after the first release.
   for (const [table, column, ddl] of [
     ['pets', 'source', 'ALTER TABLE pets ADD COLUMN source TEXT'],
     ['potions', 'source', 'ALTER TABLE potions ADD COLUMN source TEXT'],
@@ -425,6 +443,8 @@ function migrate(raw: DatabaseSync): void {
     ['mint_orders', 'voucher_held', 'ALTER TABLE mint_orders ADD COLUMN voucher_held INTEGER NOT NULL DEFAULT 0'],
     ['mint_orders', 'pay_with', "ALTER TABLE mint_orders ADD COLUMN pay_with TEXT NOT NULL DEFAULT 'credits'"],
     ['mint_orders', 'summary', 'ALTER TABLE mint_orders ADD COLUMN summary TEXT'],
+    ['mint_orders', 'extra_bound', 'ALTER TABLE mint_orders ADD COLUMN extra_bound INTEGER NOT NULL DEFAULT 0'],
+    ['mint_orders', 'extra_tradable', 'ALTER TABLE mint_orders ADD COLUMN extra_tradable INTEGER NOT NULL DEFAULT 0'],
     ['mint_drafts', 'attempt_id', 'ALTER TABLE mint_drafts ADD COLUMN attempt_id TEXT'],
     ['mint_drafts', 'released_stage', 'ALTER TABLE mint_drafts ADD COLUMN released_stage TEXT'],
     ['item_definitions', 'author_price', 'ALTER TABLE item_definitions ADD COLUMN author_price INTEGER'],
@@ -500,10 +520,12 @@ function migrate(raw: DatabaseSync): void {
         voucher_held INTEGER NOT NULL DEFAULT 0 CHECK (voucher_held IN (0, 1)),
         pay_with TEXT NOT NULL DEFAULT 'credits' CHECK (pay_with IN ('credits', 'voucher')),
         attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        extra_bound INTEGER NOT NULL DEFAULT 0 CHECK (extra_bound >= 0),
+        extra_tradable INTEGER NOT NULL DEFAULT 0 CHECK (extra_tradable >= 0),
         status TEXT NOT NULL DEFAULT 'drafting' CHECK (status IN ('drafting', 'review', 'minted', 'abandoned')),
         definition_id TEXT, summary TEXT, deadline_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`)
-      raw.exec(`INSERT INTO mint_orders_new (id, user_id, kind, request, slots, base_pet_id, held_credits, bound_held, voucher_held, pay_with, attempts, status, definition_id, summary, deadline_at, created_at)
-        SELECT id, user_id, kind, request, slots, base_pet_id, held_credits, bound_held, voucher_held, pay_with, attempts, status, definition_id, summary, deadline_at, created_at FROM mint_orders`)
+      raw.exec(`INSERT INTO mint_orders_new (id, user_id, kind, request, slots, base_pet_id, held_credits, bound_held, voucher_held, pay_with, attempts, extra_bound, extra_tradable, status, definition_id, summary, deadline_at, created_at)
+        SELECT id, user_id, kind, request, slots, base_pet_id, held_credits, bound_held, voucher_held, pay_with, attempts, extra_bound, extra_tradable, status, definition_id, summary, deadline_at, created_at FROM mint_orders`)
       raw.exec('DROP TABLE mint_orders')
       raw.exec('ALTER TABLE mint_orders_new RENAME TO mint_orders')
       raw.exec('CREATE INDEX IF NOT EXISTS mint_orders_user ON mint_orders(user_id, created_at DESC)')
@@ -529,19 +551,79 @@ function migrate(raw: DatabaseSync): void {
     })
   }
   const bountySql = (raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bounties'").get() as { sql: string } | undefined)?.sql
-  if (bountySql && !bountySql.includes('taker_id IS NOT NULL')) {
+  const bountyDdl = `CREATE TABLE bounties_new (
+    id TEXT PRIMARY KEY, poster_id TEXT NOT NULL, title TEXT NOT NULL,
+    credits INTEGER NOT NULL CHECK (credits > 0),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled', 'cancelled')),
+    deadline_at INTEGER NOT NULL, auto_settle_at INTEGER NOT NULL, best_delivery_id TEXT,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, settled_at INTEGER)`
+  if (bountySql && !bountySql.includes('best_delivery_id')) {
+    type OldBounty = {
+      id: string; poster_id: string; title: string; credits: number; status: string
+      taker_id: string | null; deliverable_ref: string | null; deadline_at: number
+      delivered_at?: number | null; auto_confirm_at?: number | null
+      created_at: number; updated_at: number
+    }
     rebuild(raw, () => {
-      raw.exec(`CREATE TABLE bounties_new (
-        id TEXT PRIMARY KEY, poster_id TEXT NOT NULL, title TEXT NOT NULL,
-        credits INTEGER NOT NULL CHECK (credits > 0),
-        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'taken', 'delivered', 'paid', 'cancelled')),
-        taker_id TEXT, deliverable_ref TEXT, deadline_at INTEGER NOT NULL,
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-        CHECK (status IN ('open', 'cancelled') OR taker_id IS NOT NULL))`)
-      raw.exec('INSERT INTO bounties_new SELECT id, poster_id, title, credits, status, taker_id, deliverable_ref, deadline_at, created_at, updated_at FROM bounties')
+      const rows = raw.prepare('SELECT * FROM bounties').all() as unknown as OldBounty[]
+      raw.exec(bountyDdl)
+      const insert = raw.prepare('INSERT INTO bounties_new (id, poster_id, title, credits, status, deadline_at, auto_settle_at, best_delivery_id, created_at, updated_at, settled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      const DAY = 86_400_000
+      for (const row of rows) {
+        const settled = row.status === 'paid'
+        const status = row.status === 'cancelled' ? 'cancelled' : settled ? 'settled' : 'open'
+        // A delivered legacy row stops taking work at hand-over; its countdown stays the original seven days and is visible from that instant on.
+        const handedAt = row.delivered_at ?? row.updated_at
+        const deadline = row.status === 'delivered' ? Math.min(row.deadline_at, handedAt) : row.deadline_at
+        const auto = row.status === 'delivered' ? Math.max(row.auto_confirm_at ?? handedAt + 7 * DAY, handedAt + 7 * DAY) : deadline + 7 * DAY
+        let deliveryId: string | null = null
+        if (row.taker_id !== null) {
+          raw.prepare('INSERT OR IGNORE INTO bounty_takers (bounty_id, user_id, created_at) VALUES (?, ?, ?)').run(row.id, row.taker_id, row.created_at)
+        }
+        if (row.taker_id !== null && (row.deliverable_ref !== null || row.status === 'delivered' || settled)) {
+          deliveryId = randomUUID()
+          raw.prepare('INSERT INTO bounty_deliveries (id, bounty_id, taker_id, deliverable_ref, delivered_at, rejected, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)')
+              .run(deliveryId, row.id, row.taker_id, row.deliverable_ref ?? '旧的交付', handedAt, handedAt)
+        }
+        insert.run(row.id, row.poster_id, row.title, row.credits, status, deadline, auto, settled ? deliveryId : null, row.created_at, row.updated_at, settled ? row.updated_at : null)
+      }
       raw.exec('DROP TABLE bounties')
       raw.exec('ALTER TABLE bounties_new RENAME TO bounties')
       raw.exec('CREATE INDEX IF NOT EXISTS bounties_open ON bounties(status, created_at DESC)')
+      raw.exec('CREATE INDEX IF NOT EXISTS bounties_settle ON bounties(status, deadline_at)')
+    })
+  }
+  repairBountyMigratedRows(raw)
+  const creditSql = (raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'credit_entries'").get() as { sql: string } | undefined)?.sql
+  if (creditSql && (!creditSql.includes('signup_bonus') || !creditSql.includes('bounty_void'))) {
+    rebuild(raw, () => {
+      raw.exec(`CREATE TABLE credit_entries_new (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        tx_id TEXT NOT NULL,
+        account_id TEXT NOT NULL REFERENCES credit_accounts(id),
+        delta INTEGER NOT NULL,
+        reason TEXT NOT NULL CHECK (reason IN (
+          'grant', 'checkin', 'daily_task', 'activity_reward', 'invite_reward', 'signup_bonus',
+          'mint_hold', 'mint_settle', 'mint_extra', 'refund',
+          'sale_buy', 'sale_income', 'platform_fee', 'operator_buy', 'operator_sell',
+          'bounty_hold', 'bounty_pay', 'bounty_refund', 'bounty_void', 'topup'
+        )),
+        ref TEXT,
+        created_at INTEGER NOT NULL
+      )`)
+      raw.exec('INSERT INTO credit_entries_new (seq, tx_id, account_id, delta, reason, ref, created_at) SELECT seq, tx_id, account_id, delta, reason, ref, created_at FROM credit_entries')
+      raw.exec('DROP TABLE credit_entries')
+      raw.exec('ALTER TABLE credit_entries_new RENAME TO credit_entries')
+      raw.exec('CREATE INDEX IF NOT EXISTS credit_entries_account ON credit_entries(account_id)')
+      raw.exec('CREATE INDEX IF NOT EXISTS credit_entries_tx ON credit_entries(tx_id)')
+      raw.exec(`CREATE TRIGGER IF NOT EXISTS credit_entries_no_update BEFORE UPDATE ON credit_entries
+BEGIN SELECT RAISE(ABORT, 'credit_entries is append-only'); END`)
+      raw.exec(`CREATE TRIGGER IF NOT EXISTS credit_entries_no_delete BEFORE DELETE ON credit_entries
+BEGIN SELECT RAISE(ABORT, 'credit_entries is append-only'); END`)
+      raw.exec(`CREATE TRIGGER IF NOT EXISTS credit_entries_user_nonneg AFTER INSERT ON credit_entries
+WHEN (SELECT kind FROM credit_accounts WHERE id = NEW.account_id) = 'user'
+  AND (SELECT COALESCE(SUM(delta), 0) FROM credit_entries WHERE account_id = NEW.account_id) < 0
+BEGIN SELECT RAISE(ABORT, 'user balance would go negative'); END`)
     })
   }
   raw.exec('DROP TABLE IF EXISTS credit_grants')
@@ -551,6 +633,47 @@ function migrate(raw: DatabaseSync): void {
   raw.exec('DROP TRIGGER IF EXISTS voucher_entries_no_update')
   raw.exec('DROP TRIGGER IF EXISTS voucher_entries_no_delete')
   raw.exec('DROP TABLE IF EXISTS voucher_entries')
+}
+
+/** R50c wrote the old confirm deadline into both columns, so a migrated
+ * delivery kept its pre-delivery cutoff and only seconds of review time.
+ * Runs on every open; only rows still short of seven days from hand-over move. */
+export function repairBountyMigratedRows(raw: DatabaseSync): void {
+  const DAY = 86_400_000
+  const cols = raw.prepare("PRAGMA table_info('bounties')").all() as unknown as { name: string }[]
+  if (cols.some((column) => column.name === 'delivered_at' || column.name === 'auto_confirm_at')) {
+    rebuild(raw, () => {
+      raw.exec(`CREATE TABLE bounties_new (
+        id TEXT PRIMARY KEY, poster_id TEXT NOT NULL, title TEXT NOT NULL,
+        credits INTEGER NOT NULL CHECK (credits > 0),
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled', 'cancelled')),
+        deadline_at INTEGER NOT NULL, auto_settle_at INTEGER NOT NULL, best_delivery_id TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, settled_at INTEGER)`)
+      raw.exec(`INSERT INTO bounties_new (id, poster_id, title, credits, status, deadline_at, auto_settle_at, best_delivery_id, created_at, updated_at, settled_at)
+        SELECT id, poster_id, title, credits, status, deadline_at, auto_settle_at, best_delivery_id, created_at, updated_at, settled_at FROM bounties`)
+      raw.exec('DROP TABLE bounties')
+      raw.exec('ALTER TABLE bounties_new RENAME TO bounties')
+      raw.exec('CREATE INDEX IF NOT EXISTS bounties_open ON bounties(status, created_at DESC)')
+      raw.exec('CREATE INDEX IF NOT EXISTS bounties_settle ON bounties(status, deadline_at)')
+    })
+  }
+  const rows = raw.prepare(`SELECT b.id, b.deadline_at, b.auto_settle_at, MIN(d.delivered_at) AS handed_at
+    FROM bounties b JOIN bounty_deliveries d ON d.bounty_id = b.id
+    WHERE b.status = 'open' GROUP BY b.id`).all() as unknown as { id: string; deadline_at: number; auto_settle_at: number; handed_at: number }[]
+  const stale = rows.filter((row) => row.auto_settle_at - row.deadline_at < 7 * DAY)
+  if (stale.length === 0) return
+  raw.exec('BEGIN IMMEDIATE')
+  try {
+    const update = raw.prepare('UPDATE bounties SET deadline_at = ?, auto_settle_at = ? WHERE id = ? AND status = \'open\'')
+    for (const row of stale) {
+      const deadline = Math.min(row.deadline_at, row.handed_at)
+      update.run(deadline, Math.max(row.auto_settle_at, deadline + 7 * DAY), row.id)
+    }
+    raw.exec('COMMIT')
+  } catch (error) {
+    raw.exec('ROLLBACK')
+    throw error
+  }
 }
 
 export function ensureMintSchema(raw: DatabaseSync): void {

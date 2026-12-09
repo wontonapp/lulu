@@ -10,7 +10,7 @@ import { useAdminTasks } from './data'
 import { OverviewSection } from './overview'
 import { AnalyticsSection } from './analytics/analytics-page'
 import { SandboxesSection } from './sandboxes'
-import { AdminShell } from './shell'
+import { AdminShell, adminPath } from './shell'
 import { UsersSection } from './users'
 import { QueueSection } from '@/features/pets/queue-page'
 import { SchedulesSection } from './schedules'
@@ -68,11 +68,7 @@ export function AdminPage() {
   return (
     <AdminShell
       section={section}
-      onSection={(value) => {
-        if (value === 'pets') navigate('/admin/pets')
-        else if (value === 'analytics') navigate('/admin/analytics')
-        else navigate(`/admin?tab=${value}`)
-      }}
+      onSection={(value) => navigate(adminPath(value))}
     >
       {section === 'overview' && <OverviewSection />}
       {section === 'analytics' && <AnalyticsSection />}

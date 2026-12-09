@@ -151,7 +151,7 @@ describe('analytics core', () => {
     const cookie = await register(built, 'replied')
     const main = (await built.app.inject({ method: 'GET', url: '/api/agent', headers: { cookie } })).json().agent.mainChatId
     const me = (await built.app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie } })).json().user
-    built.db.addNotification({ id: 'n1', userId: me.id, kind: 'agent_check', title: 't', body: 'b' })
+    built.db.addNotification({ id: 'n1', userId: me.id, kind: 'agent_check', target: { type: 'main' }, title: 't', body: 'b' })
     await built.app.inject({ method: 'POST', url: `/api/tasks/${main}/messages`, headers: { cookie }, payload: { text: '收到' } })
     await built.analytics.drained()
     const reply = built.db.raw.prepare("SELECT props FROM analytics_events WHERE name = 'lulu.replied'").get() as { props: string } | undefined

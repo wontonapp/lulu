@@ -58,13 +58,13 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose: () => void })
           </div>
           <div className="grid grid-cols-3 gap-2">
             <label className="space-y-1 text-xs text-muted-foreground">类型
-              <select className="block h-9 w-full rounded-md border bg-card px-2 text-sm text-foreground" value={kind} onChange={(event) => setKind(event.target.value as 'experiment' | 'flag')}>
+              <select className="block h-9 w-full rounded-md border border-input bg-card dark:bg-muted px-2 text-sm text-foreground" value={kind} onChange={(event) => setKind(event.target.value as 'experiment' | 'flag')}>
                 <option value="experiment">实验</option>
                 <option value="flag">开关</option>
               </select>
             </label>
             <label className="space-y-1 text-xs text-muted-foreground">给谁
-              <select className="block h-9 w-full rounded-md border bg-card px-2 text-sm text-foreground" value={audience} onChange={(event) => setAudience(event.target.value as 'all' | 'admins')}>
+              <select className="block h-9 w-full rounded-md border border-input bg-card dark:bg-muted px-2 text-sm text-foreground" value={audience} onChange={(event) => setAudience(event.target.value as 'all' | 'admins')}>
                 <option value="all">所有人</option>
                 <option value="admins">先给管理员</option>
               </select>
@@ -85,7 +85,7 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose: () => void })
           {kind === 'experiment' && (
             <div className="grid grid-cols-3 gap-2">
               <label className="col-span-2 space-y-1 text-xs text-muted-foreground">主要指标（事件）
-                <select className="block h-9 w-full rounded-md border bg-card px-2 text-sm text-foreground" value={metricEvent} onChange={(event) => setMetricEvent(event.target.value)}>
+                <select className="block h-9 w-full rounded-md border border-input bg-card dark:bg-muted px-2 text-sm text-foreground" value={metricEvent} onChange={(event) => setMetricEvent(event.target.value)}>
                   {(catalog.data?.events ?? []).map((event) => <option key={event.name} value={event.name}>{analyticsEventLabel(event.name)}</option>)}
                 </select>
               </label>
@@ -93,7 +93,7 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose: () => void })
             </div>
           )}
           <label className="block space-y-1 text-xs text-muted-foreground">护栏指标（失败率，可不填）
-            <select className="block h-9 w-full rounded-md border bg-card px-2 text-sm text-foreground" value={guardrail} onChange={(event) => setGuardrail(event.target.value)}>
+            <select className="block h-9 w-full rounded-md border border-input bg-card dark:bg-muted px-2 text-sm text-foreground" value={guardrail} onChange={(event) => setGuardrail(event.target.value)}>
               <option value="">无</option>
               <option value="task.failed">任务失败 / 任务开始</option>
             </select>

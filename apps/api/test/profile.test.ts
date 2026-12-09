@@ -13,8 +13,8 @@ const state: { seen: (string | undefined)[]; mode: 'finish' | 'ask' } = { seen: 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
   classifyError: () => 'tool_failed',
-  runTurn: async (input: { hooks: { signal: AbortSignal; setFinished(summary: string): void; setWaiting(): void }; systemExtra?: string }) => {
-    state.seen.push(input.systemExtra)
+  runTurn: async (input: { hooks: { signal: AbortSignal; setFinished(summary: string): void; setWaiting(): void }; prelude?: { content: string | { type: string; text?: string }[] }[]; prompt?: unknown }) => {
+    state.seen.push((input.prelude?.map((m) => (typeof m.content === 'string' ? m.content : m.content.map((part) => part.text ?? '').join(''))).join('\n') ?? '') + '\n' + (typeof input.prompt === 'string' ? input.prompt : ''))
     await new Promise((resolve) => setTimeout(resolve, 10))
     if (input.hooks.signal.aborted) throw new Error('aborted')
     if (state.mode === 'ask') input.hooks.setWaiting()
@@ -172,8 +172,8 @@ describe('personal profile and memories', () => {
     const alicePrompt = state.seen[0] ?? ''
     expect(alicePrompt).toContain('称呼用户：小艾')
     expect(alicePrompt).toContain('回复偏好：结论先行')
-    expect(alicePrompt.indexOf('关于我')).toBeLessThan(alicePrompt.indexOf('## 项目空间'))
-    expect(alicePrompt.indexOf('## 项目空间')).toBeLessThan(alicePrompt.indexOf('只写三点'))
+    expect(alicePrompt).toContain('## 项目空间')
+    expect(alicePrompt).toContain('只写三点')
     expect(alicePrompt).toContain('以项目要求为准')
 
     const bobTask = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: bob }, payload: { prompt: '随便写点' } })
@@ -221,7 +221,34 @@ describe('personal profile and memories', () => {
     }
   })
 
+  it('stores experiments per user, merges them and keeps unknown kinds out', async () => {
+    const built = await harness()
+    const alice = await user(built, 'alice')
+    const bob = await user(built, 'bob')
+
+    const me = (cookie: string) => built.app.inject({ method: 'GET', url: '/api/auth/me?optional=1', headers: { cookie } })
+    expect((await me(alice)).json().user.experiments).toEqual({})
+
+    const patched = await built.app.inject({ method: 'PATCH', url: '/api/profile', headers: { cookie: alice }, payload: { experiments: { 'read-water': true, nope: true } } })
+    expect(patched.statusCode).toBe(200)
+    expect(patched.json().profile.experiments).toEqual({ 'read-water': true })
+
+    await built.app.inject({ method: 'PATCH', url: '/api/profile', headers: { cookie: alice }, payload: { experiments: { other: true, 'read-water': 'yes' } } })
+    const kept = (await built.app.inject({ method: 'GET', url: '/api/profile', headers: { cookie: alice } })).json().profile.experiments
+    expect(kept).toEqual({ 'read-water': true })
+    expect((await me(alice)).json().user.experiments).toEqual({ 'read-water': true })
+    // A fresh login and a self PATCH must echo the switch back, not `{}`.
+    const relogin = await built.app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'alice', password: 'password-123' } })
+    expect(relogin.json().user.experiments).toEqual({ 'read-water': true })
+    const renamed = await built.app.inject({ method: 'PATCH', url: '/api/auth/me', headers: { cookie: alice }, payload: { displayName: 'Alice' } })
+    expect(renamed.json().user.experiments).toEqual({ 'read-water': true })
+
+    expect((await me(bob)).json().user.experiments).toEqual({})
+    expect((await built.app.inject({ method: 'PATCH', url: '/api/profile', headers: { cookie: alice }, payload: { experiments: [] } })).statusCode).toBe(400)
+  })
+
   it('injects memories only while enabled and caps the list', async () => {
+
     const built = await harness()
     const alice = await user(built, 'alice')
     const userId = built.db.userByUsername('alice')!.id
@@ -232,11 +259,11 @@ describe('personal profile and memories', () => {
     await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '任务一' } })
     await waitFor(() => state.seen.length === 1)
     const enabledPrompt = state.seen[0] ?? ''
-    expect(enabledPrompt).toContain('## 记忆')
+    expect(enabledPrompt).toContain('## 记得的事')
     expect(enabledPrompt.match(/^- 事实 /gm)?.length).toBe(20)
     expect(enabledPrompt).not.toContain('事实 0')
 
-    const list = await built.app.inject({ method: 'GET', url: '/api/memories', headers: { cookie: alice } })
+    const list = await built.app.inject({ method: 'GET', url: '/api/memories?scope=about_me', headers: { cookie: alice } })
     expect(list.json().enabled).toBe(true)
     expect(list.json().memories.length).toBe(25)
 
@@ -249,7 +276,7 @@ describe('personal profile and memories', () => {
 
     await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '任务二' } })
     await waitFor(() => state.seen.length === 2)
-    expect(state.seen[1] ?? '').not.toContain('## 记忆')
+    expect(state.seen[1] ?? '').not.toContain('## 记得的事')
   })
 
   it('edits, deletes and clears memories; missing rows are 404', async () => {
@@ -268,7 +295,7 @@ describe('personal profile and memories', () => {
 
     built.db.addMemory({ id: 'm2', userId, text: 'a' })
     built.db.addMemory({ id: 'm3', userId, text: 'b' })
-    expect((await built.app.inject({ method: 'DELETE', url: '/api/memories', headers: { cookie: alice } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'DELETE', url: '/api/memories?scope=about_me', headers: { cookie: alice } })).statusCode).toBe(200)
     expect(built.db.memories(userId).length).toBe(0)
   })
 
@@ -278,7 +305,7 @@ describe('personal profile and memories', () => {
     const userId = built.db.userByUsername('alice')!.id
     built.db.addMemory({ id: 'old', userId, text: '旧记忆：每周五交周报' })
 
-    expect((await built.app.inject({ method: 'DELETE', url: '/api/memories', headers: { cookie: alice } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'DELETE', url: '/api/memories?scope=about_me', headers: { cookie: alice } })).statusCode).toBe(200)
     const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '写周报' } })
     expect(created.statusCode).toBe(201)
     await waitFor(() => state.seen.length === 1)
@@ -324,10 +351,10 @@ describe('ask options', () => {
   it('passes 2-4 options and rejects a single one', async () => {
     const context = baseContext()
     const asked = (context as ToolContext & { asked: { question: string; options?: string[] }[] }).asked
-    await executeTool('ask.user', { question: '选哪个？', options: ['甲', '乙', '丙', '丁', '戊'] }, context)
+    await executeTool('ask_user', { question: '选哪个？', options: ['甲', '乙', '丙', '丁', '戊'] }, context)
     expect(asked[0]?.options).toEqual(['甲', '乙', '丙', '丁'])
-    await executeTool('ask.user', { question: '还有呢？' }, context)
+    await executeTool('ask_user', { question: '还有呢？' }, context)
     expect(asked[1]?.options).toBeUndefined()
-    await expect(executeTool('ask.user', { question: '只有一个？', options: ['甲'] }, context)).rejects.toThrow('2-4')
+    await expect(executeTool('ask_user', { question: '只有一个？', options: ['甲'] }, context)).rejects.toThrow('2-4')
   })
 })

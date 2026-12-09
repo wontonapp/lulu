@@ -1,8 +1,11 @@
 import { Paw } from '@/components/icons'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useImperativeHandle, useRef, useState, type Ref } from 'react'
 
 import { AgentAvatar } from '@/features/agents/avatar'
+import { COMPOSER_INPUT, COMPOSER_TEXT, ComposerAbove } from '@/features/chat/composer-bar'
 import { cn } from '@/lib/utils'
+
+import { PersonAvatar } from './group-avatar'
 
 export interface MentionOption {
   /** `user:<id>` or `lulu:<id>`. */
@@ -11,6 +14,8 @@ export interface MentionOption {
   label: string
   image: string | null
   agent: boolean
+  /** The viewer's own Lulu: the list opens with it highlighted. */
+  mine?: boolean
 }
 
 function escapeHtml(text: string): string {
@@ -18,7 +23,8 @@ function escapeHtml(text: string): string {
 }
 
 function serialize(node: Node): string {
-  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? ''
+  // Editing turns spaces into no-break ones where a plain one would collapse.
+  if (node.nodeType === Node.TEXT_NODE) return (node.textContent ?? '').replace(/\u00a0/g, ' ')
   if (node.nodeName === 'BR') return '\n'
   const el = node as HTMLElement
   if (el.dataset?.token) return `@[${el.dataset.token}]`
@@ -30,6 +36,43 @@ function serialize(node: Node): string {
 
 function read(el: HTMLElement): string {
   return serialize(el).replace(/\n$/, '')
+}
+
+function offsetOf(root: HTMLElement, node: Node, offset: number): number {
+  const range = document.createRange()
+  range.selectNodeContents(root)
+  range.setEnd(node, offset)
+  return serialize(range.cloneContents()).length
+}
+
+function pointAt(root: HTMLElement, target: number): { node: Node; offset: number } | null {
+  let used = 0
+  const visit = (node: Node): { node: Node; offset: number } | null => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const length = node.textContent?.length ?? 0
+      if (used + length >= target) return { node, offset: target - used }
+      used += length
+      return null
+    }
+    const token = (node as HTMLElement).dataset?.token
+    if (token) {
+      const length = `@[${token}]`.length
+      if (used + length >= target) return { node: node.parentNode ?? root, offset: [...(node.parentNode ?? root).childNodes].indexOf(node as ChildNode) + 1 }
+      used += length
+      return null
+    }
+    if (node.nodeName === 'BR') {
+      if (used + 1 >= target) return { node: node.parentNode ?? root, offset: [...(node.parentNode ?? root).childNodes].indexOf(node as ChildNode) + 1 }
+      used += 1
+      return null
+    }
+    for (const child of node.childNodes) {
+      const hit = visit(child)
+      if (hit) return hit
+    }
+    return null
+  }
+  return visit(root)
 }
 
 function html(text: string, options: MentionOption[]): string {
@@ -45,29 +88,67 @@ function html(text: string, options: MentionOption[]): string {
     .join('')
 }
 
+export interface MentionHandle {
+  element: () => HTMLElement | null
+  text: () => string
+  /** Selection in serialized offsets; null when the box is not focused. */
+  selection: () => { start: number; end: number } | null
+  replace: (start: number, end: number, text: string) => void
+  select: (start: number, end: number) => void
+  focus: () => void
+}
+
 /**
  * One-line composer whose `@` picks become chips. Callers get the serialized
  * text, where a chip is `@[lulu:<id>]`; the caret never sits inside a chip.
  */
-export function MentionInput({
+export const MentionInput = function MentionInput({
   value,
   onChange,
   onSubmit,
   options,
   placeholder,
   disabled,
+  handle,
 }: {
   value: string
   onChange: (text: string) => void
-  onSubmit: () => void
+  onSubmit: (value: string) => boolean | void
   options: MentionOption[]
   placeholder: string
   disabled?: boolean
+  handle?: Ref<MentionHandle>
 }) {
   const root = useRef<HTMLDivElement>(null)
-  const last = useRef(value)
+  const last = useRef<string | null>(null)
+  const composing = useRef(false)
+  const composedAt = useRef(0)
   const [query, setQuery] = useState<{ text: string; range: Range } | null>(null)
   const [empty, setEmpty] = useState(value === '')
+  const [cursor, setCursor] = useState<string | null>(null)
+  const queryText = useRef<string | null>(null)
+  const listId = useId()
+  const pendingSelect = useRef<{ start: number; end: number } | null>(null)
+
+  useImperativeHandle(handle, () => ({
+    element: () => root.current,
+    text: () => value,
+    selection: () => {
+      const node = root.current
+      const selection = window.getSelection()
+      if (!node || !selection || selection.rangeCount === 0) return null
+      const range = selection.getRangeAt(0)
+      if (!node.contains(range.commonAncestorContainer)) return null
+      return { start: offsetOf(node, range.startContainer, range.startOffset), end: offsetOf(node, range.endContainer, range.endOffset) }
+    },
+    replace: (start, end, text) => {
+      onChange(`${value.slice(0, start)}${text}${value.slice(end)}`)
+    },
+    select: (start, end) => {
+      pendingSelect.current = { start, end }
+    },
+    focus: () => root.current?.focus(),
+  }), [value, onChange])
 
   useEffect(() => {
     const node = root.current
@@ -75,11 +156,27 @@ export function MentionInput({
     last.current = value
     node.innerHTML = html(value, options)
     setEmpty(value === '')
+    const pending = pendingSelect.current
+    // A caret placed inside an editable box focuses it, and on a phone that
+    // opens the keyboard: a box nobody is typing in is left alone.
+    if (!pending && document.activeElement !== node) return
+    pendingSelect.current = null
+    // Focusing a box the selection is not in moves the caret, so it comes first.
+    if (pending) node.focus()
     const caret = document.createRange()
     caret.selectNodeContents(node)
     caret.collapse(false)
     window.getSelection()?.removeAllRanges()
     window.getSelection()?.addRange(caret)
+    const from = pending && pointAt(node, pending.start)
+    const to = pending && pointAt(node, pending.end)
+    if (from && to) {
+      const range = document.createRange()
+      range.setStart(from.node, from.offset)
+      range.setEnd(to.node, to.offset)
+      window.getSelection()?.removeAllRanges()
+      window.getSelection()?.addRange(range)
+    }
   }, [value, options])
 
   const emit = (): void => {
@@ -91,22 +188,31 @@ export function MentionInput({
     onChange(text)
   }
 
+  const close = (): void => {
+    queryText.current = null
+    setCursor(null)
+    setQuery(null)
+  }
+
   const scan = (): void => {
     const node = root.current
     const selection = window.getSelection()
-    if (!node || !selection || selection.rangeCount === 0) return setQuery(null)
+    if (!node || !selection || selection.rangeCount === 0) return close()
     const range = selection.getRangeAt(0)
-    if (!range.collapsed || !node.contains(range.startContainer)) return setQuery(null)
+    if (!range.collapsed || !node.contains(range.startContainer)) return close()
     const before = range.cloneRange()
     before.selectNodeContents(node)
     before.setEnd(range.startContainer, range.startOffset)
     const typed = before.toString()
     // A full code is already a mention on its own; no menu for it.
-    if (/@\[(?:user|lulu):[^\]]+\]$/.test(typed)) return setQuery(null)
+    if (/@\[(?:user|lulu):[^\]]+\]$/.test(typed)) return close()
     const match = /@([^\s@]*)$/.exec(typed)
-    if (!match) return setQuery(null)
+    if (!match) return close()
+    // A new filter text restarts the highlight; key-ups and clicks keep it.
+    if (queryText.current !== match[1]) setCursor(null)
+    queryText.current = match[1]!
     const start = range.cloneRange()
-    start.setStart(range.startContainer, range.startOffset - match[1]!.length - 1)
+    start.setStart(range.startContainer, Math.max(0, range.startOffset - match[1]!.length - 1))
     setQuery({ text: match[1]!, range: start })
   }
 
@@ -118,14 +224,16 @@ export function MentionInput({
     chip.className = 'mx-0.5 inline-flex items-center rounded bg-muted px-1'
     chip.textContent = `@${option.label}`
     range.insertNode(chip)
-    const space = document.createTextNode(' ')
+    // A plain space at the end collapses, and Chrome drops it on the next
+    // keystroke, gluing the typing onto the chip and reopening the list.
+    const space = document.createTextNode('\u00a0')
     chip.after(space)
     const caret = document.createRange()
     caret.setStartAfter(space)
     caret.collapse(true)
     window.getSelection()?.removeAllRanges()
     window.getSelection()?.addRange(caret)
-    setQuery(null)
+    close()
     emit()
   }
 
@@ -154,37 +262,53 @@ export function MentionInput({
   }
 
   const used = new Set([...read(root.current ?? document.body).matchAll(/@\[([^\]]+)\]/g)].map((match) => match[1]))
-  const shown = query ? options.filter((option) => !used.has(option.token) && `${option.label}${option.token}`.toLowerCase().includes(query.text.toLowerCase())).slice(0, 8) : []
+  const shown = query ? options.filter((option) => !used.has(option.token) && `${option.label}${option.token}`.toLowerCase().includes(query.text.toLowerCase())) : []
+  const mineAt = shown.findIndex((option) => option.mine)
+  const pickedAt = shown.findIndex((option) => option.token === cursor)
+  const active = pickedAt >= 0 ? pickedAt : Math.max(mineAt, 0)
+  const optionId = (index: number): string => `${listId}-${index}`
+
+  const activeToken = shown[active]?.token
+  useEffect(() => {
+    if (activeToken !== undefined) document.getElementById(optionId(active))?.scrollIntoView?.({ block: 'nearest' })
+  }, [active, activeToken])
 
   return (
     <div className="relative">
       {query && (
-        <div className="absolute inset-x-2 bottom-full z-10 mb-1 max-h-56 overflow-y-auto rounded-lg border bg-popover p-1 shadow-md">
-          {shown.length === 0 && <p className="px-2 py-2 text-xs text-muted-foreground">没有这个人</p>}
-          {shown.map((option) => (
-            <button
+        <ComposerAbove>
+        <div id={listId} role="listbox" className="mb-1 max-h-56 overflow-y-auto rounded-lg border bg-popover p-1 shadow-md">
+          {shown.length === 0 && <p className="px-2 py-2 text-xs text-muted-foreground">没找到相关成员或噜噜</p>}
+          {shown.map((option, index) => (
+            <div
               key={option.token}
-              type="button"
-              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-muted"
+              id={optionId(index)}
+              role="option"
+              aria-selected={index === active}
+              className={cn('flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-sm', index === active && 'bg-muted')}
+              onMouseEnter={() => setCursor(option.token)}
               onMouseDown={(event) => {
                 event.preventDefault()
                 insert(option)
               }}
             >
-              <AgentAvatar src={option.image} name={option.label} className="size-6" />
+              {option.agent ? <AgentAvatar src={option.image} name={option.label} className="size-6" /> : <PersonAvatar name={option.label} userId={option.token.slice('user:'.length)} className="size-6" />}
               <span className={cn('min-w-0 flex-1 truncate', option.agent && 'flex items-center gap-1')}>
                 {option.agent && <Paw className="size-3.5 shrink-0 text-icon-lulu" />}
                 {option.label}
               </span>
-            </button>
+            </div>
           ))}
         </div>
+        </ComposerAbove>
       )}
       <div
         ref={root}
         role="textbox"
         aria-multiline="true"
         aria-label={placeholder}
+        aria-controls={query && shown.length > 0 ? listId : undefined}
+        aria-activedescendant={query && shown.length > 0 ? optionId(active) : undefined}
         contentEditable={!disabled}
         suppressContentEditableWarning
         onInput={() => {
@@ -192,20 +316,58 @@ export function MentionInput({
           tokenizeTyped()
           scan()
         }}
-        onKeyUp={scan}
+        // Escape has just closed the list; its key-up must not reopen it.
+        onKeyUp={(event) => {
+          if (event.key !== 'Escape') scan()
+        }}
         onClick={scan}
-        onBlur={() => setTimeout(() => setQuery(null), 120)}
+        onBlur={() => setTimeout(close, 120)}
+        onCompositionStart={() => {
+          composing.current = true
+        }}
+        onCompositionEnd={() => {
+          composing.current = false
+          composedAt.current = Date.now()
+          emit()
+          setTimeout(scan, 0)
+        }}
         onPaste={(event) => {
           event.preventDefault()
           const text = event.clipboardData.getData('text/plain')
           document.execCommand('insertText', false, text)
         }}
         onKeyDown={(event) => {
-          if (event.key === 'Escape') setQuery(null)
-          if (event.key === 'Enter' && !event.shiftKey) {
+          const typing = composing.current || event.nativeEvent.isComposing || event.keyCode === 229
+          if (!typing && event.key === 'Escape') close()
+          // Safari fires compositionend before the Enter that commits the word:
+          // that Enter must not pick, send or add a newline.
+          if (!typing && event.key === 'Enter' && !event.shiftKey && Date.now() - composedAt.current < 60) {
             event.preventDefault()
-            setQuery(null)
-            onSubmit()
+            return
+          }
+          if (!typing && query && shown.length > 0) {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              event.preventDefault()
+              const step = event.key === 'ArrowDown' ? 1 : -1
+              setCursor(shown[(active + step + shown.length) % shown.length]!.token)
+              return
+            }
+            if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault()
+              insert(shown[active]!)
+              return
+            }
+          }
+          if (event.key === 'Enter' && !event.shiftKey) {
+            if (typing) return
+            event.preventDefault()
+            close()
+            const current = root.current
+            if (onSubmit(current ? read(current) : value) && current) {
+              current.innerHTML = ''
+              last.current = ''
+              setEmpty(true)
+            }
             return
           }
           if (event.key !== 'Backspace' || !root.current) return
@@ -219,9 +381,9 @@ export function MentionInput({
           previous.remove()
           emit()
         }}
-        className="max-h-28 min-h-9 overflow-y-auto px-2 py-1.5 text-sm leading-6 outline-none"
+        className={cn(COMPOSER_INPUT, 'overflow-y-auto')}
       />
-      {empty && <p className="pointer-events-none absolute inset-x-2 top-1.5 text-sm text-muted-foreground">{placeholder}</p>}
+      {empty && <p className={cn(COMPOSER_TEXT, 'pointer-events-none absolute inset-0 truncate text-muted-foreground')}>{placeholder}</p>}
     </div>
   )
 }

@@ -20,7 +20,7 @@ export function followedSurface(view: TaskView): Followed | null {
     const surface = describeTool(tool.name, tool.args).surface
     if (surface && (!latest || tool.seq > latest.seq)) latest = { seq: tool.seq, surface }
     // Listing a folder is not looking at a file; keep the file before it open.
-    const path = surface === 'files' && tool.name !== 'file.list' ? tool.args.path : undefined
+    const path = surface === 'files' && tool.name !== 'file_list' ? tool.args.path : undefined
     if (typeof path === 'string' && path && (!file || tool.seq > file.seq)) file = { seq: tool.seq, path }
   }
   const finished = view.status === 'done' || view.status === 'failed' || view.status === 'cancelled'

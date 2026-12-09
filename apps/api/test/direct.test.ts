@@ -1,11 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ApiConfig } from '../src/config.js'
+import { classifySource } from '../src/source.js'
 import { DirectAccess } from '../src/direct.js'
-import { LanDns, assertLanName, lanAddress, lanNames, type DnsApi } from '../src/lan-dns.js'
+// @ts-expect-error the daemon is a plain .mjs script outside the API program
+import { assertLanName, createSync, lanAddress, lanNames } from '../../../scripts/lan-dns-daemon.mjs'
 
 // Each case builds a whole app; under a loaded shared host that passes 30 s.
 vi.setConfig({ testTimeout: 60_000 })
@@ -15,7 +17,6 @@ const baseConfig = (dir: string): ApiConfig => ({
   directEnabled: true,
   directDnsCheck: false,
   directTlsDir: dir,
-  dnsDomain: 'atelier.test',
   directAppHost: 'lan.zing.atelier.test',
   directPreviewHost: 'lan.page.atelier.test',
   directDnsServer: '119.29.29.29',
@@ -42,12 +43,14 @@ describe('direct tickets', () => {
   })
 })
 
+const dnsEnv = { DIRECT_APP_HOST: 'lan.zing.atelier.test', DIRECT_PREVIEW_HOST: 'lan.page.atelier.test' }
+
 describe('LAN DNS whitelist and sync', () => {
   it('only accepts the two LAN names and their ACME TXT', () => {
-    const config = baseConfig('')
-    for (const name of lanNames(config)) expect(assertLanName(name, config)).toBe(name)
-    expect(assertLanName('_acme-challenge.lan.zing.atelier.test', config)).toBe('_acme-challenge.lan.zing.atelier.test')
-    expect(() => assertLanName('www.atelier.test', config)).toThrow()
+    const names = lanNames(dnsEnv)
+    for (const name of names) expect(assertLanName(name, names)).toBe(name)
+    expect(assertLanName('_acme-challenge.lan.zing.atelier.test', names)).toBe('_acme-challenge.lan.zing.atelier.test')
+    expect(() => assertLanName('www.atelier.test', names)).toThrow()
   })
 
   it('creates or updates only where the value is wrong, TTL is the SDK default here', async () => {
@@ -56,34 +59,33 @@ describe('LAN DNS whitelist and sync', () => {
       'lan.zing.atelier.test': [{ id: 7, value: '10.0.0.9' }],
       'lan.page.atelier.test': [],
     }
-    const api: DnsApi = {
-      async list(name) { calls.push(`list ${name}`); return rows[name]! },
-      async create(name, value) { calls.push(`create ${name} ${value}`); rows[name]!.push({ id: 9, value }) },
-      async update(id, name, value) { calls.push(`update ${id} ${name} ${value}`); const row = rows[name]!.find((item) => item.id === id)!; row.value = value },
+    const api = {
+      async list(name: string) { calls.push(`list ${name}`); return rows[name]! },
+      async create(name: string, value: string) { calls.push(`create ${name} ${value}`); rows[name]!.push({ id: 9, value }) },
+      async update(id: number, name: string, value: string) { calls.push(`update ${id} ${name} ${value}`); const row = rows[name]!.find((item) => item.id === id)!; row.value = value },
     }
-    const dns = new LanDns(baseConfig(''), api, async (name) => (rows[name] ?? []).map((row) => row.value))
-    await dns.sync()
+    const names = lanNames(dnsEnv)
+    const sync = createSync({ names, statusPath: '', api, lookup: async (name: string) => (rows[name] ?? []).map((row) => row.value) })
+    const state = await sync()
     const ip = await lanAddress().catch(() => '')
     expect(calls).toContain('update 7 lan.zing.atelier.test ' + ip)
     expect(calls).toContain('create lan.page.atelier.test ' + ip)
     expect(calls.filter((call) => call.startsWith('create'))).toHaveLength(1)
-    expect(dns.state.kind).toBe('ok')
+    expect(state.kind).toBe('ok')
   })
 
   it('refuses a record outside the whitelist before any API call', async () => {
-    const access = new DirectAccess(baseConfig(''))
-    const config = baseConfig('')
-    void access
-    expect(() => assertLanName('mail.atelier.test', config)).toThrow()
+    const names = lanNames(dnsEnv)
+    expect(() => assertLanName('mail.atelier.test', names)).toThrow()
     const calls: string[] = []
-    const api: DnsApi = {
-      async list(name) { calls.push(name); return [] },
+    const api = {
+      async list(name: string) { calls.push(name); return [] },
       async create() {},
       async update() {},
     }
-    const dns = new LanDns(config, api, async () => ['192.0.2.10'])
-    await dns.sync()
-    expect(calls.every((name) => lanNames(config).includes(name))).toBe(true)
+    const sync = createSync({ names, statusPath: '', api, lookup: async () => ['192.0.2.10'] })
+    await sync()
+    expect(calls.every((name) => names.includes(name))).toBe(true)
   })
 })
 
@@ -116,6 +118,8 @@ describe('office gets the fast lane in startup data', () => {
         storageRoot: path.join(dir, 'storage'),
         artifactsDir: path.join(dir, 'artifacts'),
         dbPath: path.join(dir, 'test.db'),
+        defaultsDir: path.join(dir, 'defaults'),
+        defaultPotionsDir: path.join(dir, 'potions'),
         sessionSecret: 'test-session-secret',
         previewSecret: 'test-preview-secret',
         apiKey: 'test-ops-key',
@@ -148,4 +152,67 @@ describe('office gets the fast lane in startup data', () => {
       await built.app.close()
     }
   }, 120_000)
+})
+
+
+describe('direct readiness follows the DNS daemon status file', () => {
+  it('trusts a fresh ok state and refuses a failed one', async () => {
+    const { buildApp } = await import('../src/app.js')
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'direct-dns-'))
+    dirs.push(dir)
+    const tls = path.join(dir, 'tls-lan')
+    await writeFile(path.join(dir, 'admin-password'), 'admin-password-1')
+    await mkdir(tls, { recursive: true })
+    await writeFile(path.join(tls, 'fullchain.pem'), await readFile(path.join(import.meta.dirname, 'fixtures', 'lan-cert.pem')))
+    const runDir = path.join(dir, 'data', 'run')
+    await mkdir(path.join(runDir, 'lan-dns'), { recursive: true })
+    const status = path.join(runDir, 'lan-dns', 'status.json')
+    const built = await buildApp({
+      config: {
+        dataDir: path.join(dir, 'data'),
+        storageRoot: path.join(dir, 'storage'),
+        artifactsDir: path.join(dir, 'artifacts'),
+        dbPath: path.join(dir, 'test.db'),
+        defaultsDir: path.join(dir, 'defaults'),
+        defaultPotionsDir: path.join(dir, 'potions'),
+        sessionSecret: 'test-session-secret',
+        previewSecret: 'test-preview-secret',
+        apiKey: 'test-ops-key',
+        adminPasswordFile: path.join(dir, 'admin-password'),
+        execLocalFallback: false,
+        directEnabled: true,
+        directDnsCheck: true,
+        directTlsDir: tls,
+        publicEgressOverride: '8.8.8.8', edgeSecret: 'edge', testDefaults: false,
+        publicEchoUrl: 'https://zing.invalid/__zing/whoami',
+      } as never,
+      logger: false,
+    })
+    await built.app.ready()
+    try {
+      await writeFile(status, JSON.stringify({ kind: 'ok', localIp: '192.0.2.10', dns: {}, at: Date.now() }))
+      expect((await built.app.inject({ url: '/healthz' })).json().direct.dns.kind).toBe('ok')
+      await writeFile(status, JSON.stringify({ kind: 'failed', localIp: '', dns: {}, at: Date.now(), category: 'auth', reason: 'DNS 密钥无效或权限不够' }))
+      const health = (await built.app.inject({ url: '/healthz' })).json()
+      expect(health.direct.dns).toMatchObject({ kind: 'failed', category: 'auth' })
+    } finally {
+      await built.app.close()
+    }
+  }, 120_000)
+})
+
+describe('source classification defaults closed', () => {
+  const headers = (extra: Record<string, string>) => ({ 'x-zing-source': 'relay', 'x-real-ip': '8.8.8.8', ...extra })
+
+  it('treats a missing or wrong edge secret as public even with office-looking headers', () => {
+    expect(classifySource(headers({}), false, '8.8.8.8', false)).toBe('public')
+    expect(classifySource(headers({ 'x-zing-edge': 'wrong' }), false, '8.8.8.8', false)).toBe('public')
+  })
+
+  it('only calls the office when the trusted edge relays the box egress address', () => {
+    expect(classifySource(headers({}), true, '8.8.8.8', false)).toBe('office')
+    expect(classifySource(headers({ 'x-real-ip': '203.0.113.9' }), true, '8.8.8.8', false)).toBe('public')
+    expect(classifySource({ 'x-zing-source': 'relay' }, true, '8.8.8.8', false)).toBe('public')
+    expect(classifySource({ 'x-zing-source': 'lan' }, true, '8.8.8.8', false)).toBe('lan')
+  })
 })

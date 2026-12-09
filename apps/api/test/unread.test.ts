@@ -5,10 +5,11 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
+import { Db, SCHEMA_VERSION } from '../src/db.js'
 
 const closers: (() => Promise<void>)[] = []
 
-async function harness(): Promise<{ built: BuiltApp; admin: string }> {
+async function harness(): Promise<{ built: BuiltApp; admin: string; dbPath: string }> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'atelier-unread-'))
   const passwordFile = path.join(dir, 'admin-password')
   await writeFile(passwordFile, 'admin-password-1')
@@ -33,7 +34,7 @@ async function harness(): Promise<{ built: BuiltApp; admin: string }> {
     await rm(dir, { recursive: true, force: true })
   })
   const login = await built.app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'admin', password: 'admin-password-1' } })
-  return { built, admin: cookieOf(login.headers['set-cookie']) }
+  return { built, admin: cookieOf(login.headers['set-cookie']), dbPath: path.join(dir, 'test.db') }
 }
 
 function cookieOf(header: string | string[] | undefined): string {
@@ -56,15 +57,13 @@ async function friend(built: BuiltApp, from: { cookie: string; id: string }, to:
   expect((await built.app.inject({ method: 'POST', url: `/api/contacts/requests/${from.id}/accept`, headers: { cookie: to.cookie } })).statusCode).toBe(200)
 }
 
-function setRead(built: BuiltApp, userId: string, taskId: string, at: number): void {
-  built.db.raw
-    .prepare('INSERT INTO task_reads (user_id, task_id, read_at) VALUES (?, ?, ?) ON CONFLICT(user_id, task_id) DO UPDATE SET read_at = excluded.read_at')
-    .run(userId, taskId, at)
+function setReadSeq(built: BuiltApp, userId: string, taskId: string, seq: number): void {
+  built.db.markTaskRead(userId, taskId, seq)
 }
 
-/** Adds a message at an explicit clock so the boundary is unambiguous. */
-function say(built: BuiltApp, taskId: string, input: { id: string; role: 'user' | 'assistant'; senderId?: string; roundId?: string; at: number }): void {
-  built.db.addMessage({ id: input.id, taskId, role: input.role, text: input.id, seq: built.db.nextMessageSeq(taskId), ...(input.senderId ? { senderId: input.senderId } : {}), ...(input.roundId ? { roundId: input.roundId } : {}) })
+/** Adds a message at an explicit clock so same-millisecond cases are controlled. */
+function say(built: BuiltApp, taskId: string, input: { id: string; role: 'user' | 'assistant'; senderId?: string; roundId?: string; at: number; text?: string }): void {
+  built.db.addMessage({ id: input.id, taskId, role: input.role, text: input.text ?? input.id, seq: built.db.nextMessageSeq(taskId), ...(input.senderId ? { senderId: input.senderId } : {}), ...(input.roundId ? { roundId: input.roundId } : {}) })
   built.db.raw.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(input.at, input.id)
 }
 
@@ -85,159 +84,271 @@ afterEach(async () => {
   for (const close of closers.splice(0)) await close()
 })
 
-describe('unread boundary', () => {
-  it('group view counts others since the boundary and survives opening', async () => {
+describe('schema upgrade', () => {
+  it('adds read_seq to a database written by the old version', async () => {
+    const { built, dbPath } = await harness()
+    built.db.raw.exec('DROP INDEX messages_uploads_created; DROP INDEX deliverables_created; PRAGMA user_version = 25')
+    const reopened = new Db(dbPath)
+    const cols = reopened.raw.prepare('PRAGMA table_info(task_reads)').all() as unknown as { name: string }[]
+    expect(cols.some((col) => col.name === 'read_seq')).toBe(true)
+    const indexes = reopened.raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as unknown as { name: string }[]
+    expect(indexes.map((row) => row.name)).toEqual(expect.arrayContaining(['messages_uploads_created', 'deliverables_created']))
+    expect((reopened.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION)
+    reopened.close()
+  })
+})
+
+describe('read confirmation', () => {
+  it('reads the view without marking it read', async () => {
     const { built, admin } = await harness()
     const { a, b, groupId, taskId } = await groupOf(built, admin)
-    const now = Date.now()
-    const boundary = now - 60_000
-    setRead(built, a.id, taskId, boundary)
-    for (let index = 0; index < 5; index += 1) say(built, taskId, { id: `b-${index}`, role: 'user', senderId: b.id, at: boundary + 1_000 + index })
+    setReadSeq(built, a.id, taskId, 0)
+    for (let index = 0; index < 3; index += 1) say(built, taskId, { id: `b-${index}`, role: 'user', senderId: b.id, at: 1_000 + index })
 
-    // Peeking reports the boundary without moving it.
-    for (let peek = 0; peek < 2; peek += 1) {
-      const peep = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}?peek=1`, headers: { cookie: a.cookie } })
-      expect((peep.json() as { group: { readAt: number; unread: number } }).group).toMatchObject({ readAt: boundary, unread: 5 })
+    for (let peek = 0; peek < 3; peek += 1) {
+      const view = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
+      expect((view.json() as { group: { readSeq: number; unread: number } }).group).toMatchObject({ readSeq: 0, unread: 3 })
     }
-    const first = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
-    expect(first.statusCode).toBe(200)
-    const view = first.json() as { group: { readAt: number; unread: number; firstUnreadId: string | null; messages: { id: string }[] } }
-    expect(view.group.readAt).toBe(boundary)
-    expect(view.group.unread).toBe(5)
-    expect(view.group.firstUnreadId).toBe('b-0')
-
-    // My own line does not count, even after the boundary.
-    say(built, taskId, { id: 'mine', role: 'user', senderId: a.id, at: boundary + 2_000 })
-    const again = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}?since=${boundary}`, headers: { cookie: a.cookie } })
-    expect((again.json() as { group: { unread: number; firstUnreadId: string | null } }).group).toMatchObject({ unread: 5, firstUnreadId: 'b-0' })
-
-    // Opening marks read; the passed boundary still finds the old split.
-    const plain = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
-    expect((plain.json() as { group: { unread: number } }).group.unread).toBe(0)
-    const kept = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}?since=${boundary}`, headers: { cookie: a.cookie } })
-    expect((kept.json() as { group: { unread: number } }).group.unread).toBe(5)
+    // The client's confirmation is the only thing that moves the cursor.
+    const confirmed = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/read`, headers: { cookie: a.cookie }, payload: { seq: 2 } })
+    expect((confirmed.json() as { readSeq: number }).readSeq).toBe(2)
+    const next = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
+    expect((next.json() as { group: { unread: number } }).group.unread).toBe(1)
   })
 
-  it('group messages page back to a first unread that fell out of the window', async () => {
+  it('never moves the cursor backwards', async () => {
     const { built, admin } = await harness()
     const { a, b, groupId, taskId } = await groupOf(built, admin)
-    const boundary = Date.now() - 60_000
-    setRead(built, a.id, taskId, boundary)
-    say(built, taskId, { id: 'first-unread', role: 'user', senderId: b.id, at: boundary + 1 })
-    for (let index = 0; index < 250; index += 1) say(built, taskId, { id: `later-${index}`, role: 'assistant', senderId: b.id, at: boundary + 10 + index })
-
-    const view = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}?since=${boundary}`, headers: { cookie: a.cookie } })
-    const body = view.json() as { group: { unread: number; firstUnreadId: string | null; messages: { id: string; seq: number }[] } }
-    expect(body.group.unread).toBe(251)
-    expect(body.group.messages).toHaveLength(200)
-    expect(body.group.messages.some((row) => row.id === 'first-unread')).toBe(false)
-
-    const oldest = body.group.messages[0]!.seq
-    const page = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}/messages?before=${oldest}&limit=200`, headers: { cookie: a.cookie } })
-    const older = page.json() as { messages: { id: string }[] }
-    expect(older.messages.some((row) => row.id === 'first-unread')).toBe(true)
+    for (let index = 0; index < 4; index += 1) say(built, taskId, { id: `m-${index}`, role: 'user', senderId: b.id, at: 1_000 + index })
+    await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/read`, headers: { cookie: a.cookie }, payload: { seq: 4 } })
+    const older = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/read`, headers: { cookie: a.cookie }, payload: { seq: 2 } })
+    expect((older.json() as { readSeq: number }).readSeq).toBe(4)
+    const view = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
+    expect((view.json() as { group: { unread: number } }).group.unread).toBe(0)
   })
 
-  it('dm view counts the peer and the peer agent, not my side', async () => {
+  it('separates same-millisecond messages by seq', async () => {
+    const { built, admin } = await harness()
+    const { a, b, groupId, taskId } = await groupOf(built, admin)
+    for (let index = 0; index < 3; index += 1) say(built, taskId, { id: `same-${index}`, role: 'user', senderId: b.id, at: 5_000 })
+    await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/read`, headers: { cookie: a.cookie }, payload: { seq: 1 } })
+    const view = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
+    const body = view.json() as { group: { unread: number; firstUnreadId: string | null } }
+    expect(body.group.unread).toBe(2)
+    expect(body.group.firstUnreadId).toBe('same-1')
+  })
+
+  it('counts the peer and peer lulu in a dm, not mine or notices', async () => {
     const { built, admin } = await harness()
     const a = await user(built, admin, 'alice')
     const b = await user(built, admin, 'bob')
     await friend(built, a, b)
     const opened = await built.app.inject({ method: 'POST', url: `/api/contacts/${b.id}/dm`, headers: { cookie: a.cookie } })
     const taskId = (opened.json() as { taskId: string }).taskId
-    const boundary = Date.now() - 60_000
-    setRead(built, a.id, taskId, boundary)
-    for (let index = 0; index < 4; index += 1) say(built, taskId, { id: `b-${index}`, role: 'user', senderId: b.id, at: boundary + 1_000 + index })
-    say(built, taskId, { id: 'b-agent', role: 'assistant', senderId: b.id, at: boundary + 2_000 })
-    say(built, taskId, { id: 'a-agent', role: 'assistant', senderId: a.id, at: boundary + 3_000 })
-
-    const first = await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}`, headers: { cookie: a.cookie } })
-    const view = first.json() as { dm: { readAt: number; unread: number; firstUnreadId: string | null } }
-    expect(view.dm.readAt).toBe(boundary)
-    expect(view.dm.unread).toBe(5)
-    expect(view.dm.firstUnreadId).toBe('b-0')
-
-    const kept = await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}?since=${boundary}`, headers: { cookie: a.cookie } })
-    expect((kept.json() as { dm: { unread: number; firstUnreadId: string | null } }).dm).toMatchObject({ unread: 5, firstUnreadId: 'b-0' })
+    say(built, taskId, { id: 'b-say', role: 'user', senderId: b.id, at: 1 })
+    say(built, taskId, { id: 'b-lulu', role: 'assistant', senderId: b.id, at: 2 })
+    say(built, taskId, { id: 'a-say', role: 'user', senderId: a.id, at: 3 })
+    say(built, taskId, { id: 'a-lulu', role: 'assistant', senderId: a.id, at: 4 })
+    say(built, taskId, { id: 'notice', role: 'assistant', at: 5 })
+    const view = await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}`, headers: { cookie: a.cookie } })
+    const body = view.json() as { dm: { unread: number; firstUnreadId: string | null } }
+    expect(body.dm.unread).toBe(2)
+    expect(body.dm.firstUnreadId).toBe('b-say')
   })
 
-  it('dm messages page back to the first unread', async () => {
+  it('counts other people and other lulus in a group, not mine, mine lulu or system', async () => {
+    const { built, admin } = await harness()
+    const { a, b, groupId, taskId } = await groupOf(built, admin)
+    const c = await built.db.raw.prepare('SELECT id FROM users WHERE username = ?').get('carol') as { id: string }
+    say(built, taskId, { id: 'b-say', role: 'user', senderId: b.id, at: 1 })
+    say(built, taskId, { id: 'b-lulu', role: 'assistant', senderId: b.id, at: 2 })
+    say(built, taskId, { id: 'a-say', role: 'user', senderId: a.id, at: 3 })
+    say(built, taskId, { id: 'a-lulu', role: 'assistant', senderId: a.id, at: 4 })
+    say(built, taskId, { id: 'system', role: 'assistant', at: 5 })
+    say(built, taskId, { id: 'c-lulu', role: 'assistant', senderId: c.id, at: 6 })
+    const view = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
+    const body = view.json() as { group: { unread: number; firstUnreadId: string | null } }
+    expect(body.group.unread).toBe(4)
+    expect(body.group.firstUnreadId).toBe('b-say')
+  })
+})
+
+describe('unread follows what the conversation renders', () => {
+  it('skips empty assistant drafts and system lines in a dm', async () => {
     const { built, admin } = await harness()
     const a = await user(built, admin, 'alice')
     const b = await user(built, admin, 'bob')
     await friend(built, a, b)
-    const opened = await built.app.inject({ method: 'POST', url: `/api/contacts/${b.id}/dm`, headers: { cookie: a.cookie } })
-    const taskId = (opened.json() as { taskId: string }).taskId
-    const boundary = Date.now() - 60_000
-    setRead(built, a.id, taskId, boundary)
-    say(built, taskId, { id: 'first-unread', role: 'user', senderId: b.id, at: boundary + 1 })
-    for (let index = 0; index < 240; index += 1) say(built, taskId, { id: `later-${index}`, role: 'assistant', senderId: b.id, at: boundary + 10 + index })
-
-    const view = await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}?since=${boundary}`, headers: { cookie: a.cookie } })
-    const body = view.json() as { dm: { unread: number; messages: { id: string; seq: number }[] } }
-    expect(body.dm.unread).toBe(241)
-    expect(body.dm.messages).toHaveLength(200)
-    const page = await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}/messages?before=${body.dm.messages[0]!.seq}&limit=200`, headers: { cookie: a.cookie } })
-    expect((page.json() as { messages: { id: string }[] }).messages.some((row) => row.id === 'first-unread')).toBe(true)
+    const taskId = (await built.app.inject({ method: 'POST', url: `/api/contacts/${b.id}/dm`, headers: { cookie: a.cookie } })).json().taskId as string
+    say(built, taskId, { id: 'empty', role: 'assistant', senderId: b.id, at: 1, text: '  ' })
+    say(built, taskId, { id: 'newline', role: 'assistant', senderId: b.id, at: 1, text: '\n\t\r' })
+    say(built, taskId, { id: 'notice', role: 'assistant', at: 2, text: '停一下' })
+    say(built, taskId, { id: 'real', role: 'user', senderId: b.id, at: 3 })
+    const view = (await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}`, headers: { cookie: a.cookie } })).json() as { dm: { unread: number; firstUnreadId: string | null } }
+    expect(view.dm).toMatchObject({ unread: 1, firstUnreadId: 'real' })
+    const list = (await built.app.inject({ method: 'GET', url: '/api/dms', headers: { cookie: a.cookie } })).json() as { dms: { taskId: string; unread: number }[] }
+    expect(list.dms.find((row) => row.taskId === taskId)?.unread).toBe(1)
   })
 
-  it('main chat counts assistant replies only and keeps the open boundary', async () => {
+  it('skips empty assistant drafts and system lines in a group', async () => {
+    const { built, admin } = await harness()
+    const { a, b, groupId, taskId } = await groupOf(built, admin)
+    say(built, taskId, { id: 'empty', role: 'assistant', senderId: b.id, at: 1, text: ' ' })
+    say(built, taskId, { id: 'newline', role: 'assistant', senderId: b.id, at: 1, text: '\n\t\r' })
+    say(built, taskId, { id: 'notice', role: 'assistant', at: 2, text: '停下' })
+    say(built, taskId, { id: 'real', role: 'user', senderId: b.id, at: 3 })
+    const view = (await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })).json() as { group: { unread: number; firstUnreadId: string | null } }
+    expect(view.group).toMatchObject({ unread: 1, firstUnreadId: 'real' })
+    const list = (await built.app.inject({ method: 'GET', url: '/api/groups', headers: { cookie: a.cookie } })).json() as { groups: { id: string; unread: number }[] }
+    expect(list.groups.find((row) => row.id === groupId)?.unread).toBe(1)
+  })
+
+  it('skips empty, system and round-less rows in main', async () => {
     const { built, admin } = await harness()
     const me = await user(built, admin, 'alice')
     const taskId = built.db.ensureMainTask(me.id).id
-    const boundary = Date.now() - 60_000
-    setRead(built, me.id, taskId, boundary)
+    built.db.createRound('reply', taskId)
+    built.db.createNoticeRound('notice', taskId, 'other')
+    say(built, taskId, { id: 'empty', role: 'assistant', roundId: 'reply', at: 1, text: '' })
+    say(built, taskId, { id: 'newline', role: 'assistant', roundId: 'reply', at: 1, text: '\n\t' })
+    say(built, taskId, { id: 'orphan', role: 'assistant', at: 2 })
+    built.db.raw.exec('PRAGMA foreign_keys = OFF')
+    say(built, taskId, { id: 'dangling', role: 'assistant', roundId: 'missing-round', at: 2 })
+    built.db.raw.exec('PRAGMA foreign_keys = ON')
+    say(built, taskId, { id: 'notice', role: 'assistant', roundId: 'notice', at: 2 })
+    say(built, taskId, { id: 'real', role: 'assistant', roundId: 'reply', at: 3 })
+    const view = (await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: me.cookie } })).json() as { unread: number; firstUnreadId: string | null; firstUnreadRoundId: string | null }
+    expect(view).toMatchObject({ unread: 1, firstUnreadId: 'real', firstUnreadRoundId: 'reply' })
+  })
+
+  it('counts a user message with only an attachment', async () => {
+    const { built, admin } = await harness()
+    const a = await user(built, admin, 'alice')
+    const b = await user(built, admin, 'bob')
+    await friend(built, a, b)
+    const taskId = (await built.app.inject({ method: 'POST', url: `/api/contacts/${b.id}/dm`, headers: { cookie: a.cookie } })).json().taskId as string
+    built.db.addMessage({ id: 'file-only', taskId, role: 'user', text: '', attachments: ['file'], seq: built.db.nextMessageSeq(taskId), senderId: b.id })
+    const view = (await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}`, headers: { cookie: a.cookie } })).json() as { dm: { unread: number; firstUnreadId: string | null } }
+    expect(view.dm).toMatchObject({ unread: 1, firstUnreadId: 'file-only' })
+  })
+
+  it('replying in a dm advances the sender read cursor', async () => {
+    const { built, admin } = await harness()
+    const a = await user(built, admin, 'alice')
+    const b = await user(built, admin, 'bob')
+    await friend(built, a, b)
+    const taskId = (await built.app.inject({ method: 'POST', url: `/api/contacts/${b.id}/dm`, headers: { cookie: a.cookie } })).json().taskId as string
+    say(built, taskId, { id: 'incoming', role: 'user', senderId: b.id, at: 1 })
+    expect((await built.app.inject({ method: 'POST', url: `/api/dms/${taskId}/messages`, headers: { cookie: a.cookie }, payload: { text: '收到' } })).statusCode).toBe(202)
+    const view = (await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}`, headers: { cookie: a.cookie } })).json() as { dm: { unread: number } }
+    expect(view.dm.unread).toBe(0)
+    const list = (await built.app.inject({ method: 'GET', url: '/api/dms', headers: { cookie: a.cookie } })).json() as { dms: { taskId: string; unread: number }[] }
+    expect(list.dms.find((row) => row.taskId === taskId)?.unread).toBe(0)
+    const theirView = (await built.app.inject({ method: 'GET', url: `/api/dms/${taskId}`, headers: { cookie: b.cookie } })).json() as { dm: { unread: number; firstUnreadId: string | null } }
+    expect(theirView.dm.unread).toBe(1)
+    expect(theirView.dm.firstUnreadId).not.toBe('incoming')
+  })
+})
+
+describe('notifications', () => {
+  it('fills an empty task title and drops the redundant done line', async () => {
+    const { built, admin } = await harness()
+    const me = await user(built, admin, 'alice')
+    const taskId = 'empty-task'
+    built.db.createTask({ id: taskId, userId: me.id, kind: 'side', title: '', prompt: '把周报整理一下\n第二行', status: 'done' })
+    built.notifier.notifyTask(built.db.task(taskId)!, 'done')
+    const feed = await built.app.inject({ method: 'GET', url: '/api/notifications', headers: { cookie: me.cookie } })
+    const row = (feed.json() as { notifications: { title: string; body: string }[] }).notifications[0]!
+    expect(row.title.endsWith('查看结果') || row.title.endsWith('把周报整理一下')).toBe(true)
+    expect(row.title.endsWith('：')).toBe(false)
+    expect(row.body).toBe('')
+  })
+
+  it('names the peer on a dm notification', async () => {
+    const { built, admin } = await harness()
+    const me = await user(built, admin, 'alice')
+    const peer = await user(built, admin, 'bob')
+    built.db.addNotification({ id: 'n1', userId: me.id, kind: 'dm_message', target: { type: 'dm', taskId: 't1' }, title: '来消息了', body: 'hi', actorId: peer.id })
+    const feed = await built.app.inject({ method: 'GET', url: '/api/notifications', headers: { cookie: me.cookie } })
+    const row = (feed.json() as { notifications: { agentName: string }[] }).notifications.find((one) => one.agentName)!
+    expect(row.agentName).toBe('bob')
+  })
+})
+
+describe('system notices', () => {
+  it('lists and counts what no conversation shows, however many messages came after', async () => {
+    const { built, admin } = await harness()
+    const me = await user(built, admin, 'alice')
+    built.db.addNotification({ id: 'trade', userId: me.id, kind: 'mint_trade', target: { type: 'transfers' }, title: '想和你交换', body: '' })
+    built.db.addNotification({ id: 'removed', userId: me.id, kind: 'group_removed', target: { type: 'messages' }, title: '你被移出了群', body: '', groupId: 'g1' })
+    built.db.addNotification({ id: 'ask', userId: me.id, kind: 'dm_ask_human', target: { type: 'dm', taskId: 't1' }, title: '想找你本人', body: '', dmId: 'd1', taskId: 't1' })
+    const talk = ['dm_message', 'group_message', 'task_done', 'task_failed', 'task_waiting_user', 'schedule_done', 'schedule_failed', 'agent_check']
+    for (let index = 0; index < 60; index += 1) {
+      const kind = talk[index % talk.length]!
+      const target = kind === 'dm_message' ? { type: 'dm' as const, taskId: `task-${index}` } : kind === 'group_message' ? { type: 'group' as const, groupId: 'g1' } : kind === 'agent_check' ? { type: 'main' as const } : { type: 'task' as const, taskId: `task-${index}` }
+      built.db.addNotification({ id: `talk-${index}`, userId: me.id, kind, target, title: '有新消息', body: '', taskId: `task-${index}` })
+    }
+    const feed = (await built.app.inject({ method: 'GET', url: '/api/notifications?scope=system&limit=50', headers: { cookie: me.cookie } })).json() as { unread: number; notifications: { id: string }[] }
+    expect(feed.notifications.map((row) => row.id).sort()).toEqual(['ask', 'removed', 'trade'])
+    expect(feed.unread).toBe(3)
+    const everything = (await built.app.inject({ method: 'GET', url: '/api/notifications?limit=200', headers: { cookie: me.cookie } })).json() as { unread: number }
+    expect(everything.unread).toBe(63)
+  })
+
+  it('marks every system notice read and leaves conversations their own', async () => {
+    const { built, admin } = await harness()
+    const me = await user(built, admin, 'alice')
+    built.db.addNotification({ id: 'trade', userId: me.id, kind: 'mint_trade', target: { type: 'transfers' }, title: '想和你交换', body: '' })
+    built.db.addNotification({ id: 'paused', userId: me.id, kind: 'usage_paused', target: { type: 'quota' }, title: '额度用完了', body: '', taskId: 't1' })
+    built.db.addNotification({ id: 'dm', userId: me.id, kind: 'dm_message', target: { type: 'dm', taskId: 't2' }, title: '来消息了', body: '', dmId: 'd1', taskId: 't2' })
+    const done = (await built.app.inject({ method: 'POST', url: '/api/notifications/read', headers: { cookie: me.cookie }, payload: { scope: 'system' } })).json() as { unread: number }
+    expect(done.unread).toBe(0)
+    const everything = (await built.app.inject({ method: 'GET', url: '/api/notifications', headers: { cookie: me.cookie } })).json() as { unread: number; notifications: { id: string; read: boolean }[] }
+    expect(everything.unread).toBe(1)
+    expect(everything.notifications.find((row) => row.id === 'dm')?.read).toBe(false)
+  })
+})
+
+describe('task unread output', () => {
+  it('counts lulu replies, skips notices and failed rounds without output', async () => {
+    const { built, admin } = await harness()
+    const me = await user(built, admin, 'alice')
+    const taskId = built.db.ensureMainTask(me.id).id
+    built.db.createRound('notice', taskId)
+    built.db.raw.prepare("UPDATE rounds SET ref_task_id = 'other' WHERE id = 'notice'").run()
+    say(built, taskId, { id: 'notice-say', role: 'assistant', roundId: 'notice', at: 1 })
+    built.db.createRound('failed', taskId)
+    built.db.raw.prepare("UPDATE rounds SET status = 'failed' WHERE id = 'failed'").run()
+    built.db.createRound('reply', taskId)
+    built.db.addBubble({ id: 'reply-bubble', roundId: 'reply', taskId, type: 'text', text: '好了' })
+    say(built, taskId, { id: 'reply-say', role: 'assistant', roundId: 'reply', at: 2 })
+    const view = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: me.cookie } })
+    const body = view.json() as { unread: number; firstUnreadRoundId: string | null }
+    expect(body.unread).toBe(1)
+    expect(body.firstUnreadRoundId).toBe('reply')
+    // Confirm by message seq; the second view is clear.
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/read`, headers: { cookie: me.cookie }, payload: { seq: 2 } })
+    const next = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: me.cookie } })
+    expect((next.json() as { unread: number }).unread).toBe(0)
+  })
+
+  it('pages history with an id tiebreak when rounds share a millisecond', async () => {
+    const { built, admin } = await harness()
+    const me = await user(built, admin, 'alice')
+    const taskId = built.db.ensureMainTask(me.id).id
     for (let index = 0; index < 5; index += 1) {
-      built.db.createRound(`round-${index}`, taskId)
-      built.db.raw.prepare('UPDATE rounds SET started_at = ? WHERE id = ?').run(boundary + 1_000 + index, `round-${index}`)
-      built.db.addBubble({ id: `bubble-${index}`, roundId: `round-${index}`, taskId, type: 'text', text: `回复 ${index}` })
-      say(built, taskId, { id: `a-${index}`, role: 'assistant', roundId: `round-${index}`, at: boundary + 1_000 + index })
+      built.db.createRound(`r-${index}`, taskId)
+      built.db.raw.prepare('UPDATE rounds SET started_at = ? WHERE id = ?').run(9_000, `r-${index}`)
+      built.db.addBubble({ id: `b-${index}`, roundId: `r-${index}`, taskId, type: 'text', text: `${index}` })
     }
-    for (let index = 0; index < 2; index += 1) say(built, taskId, { id: `mine-${index}`, role: 'user', senderId: me.id, at: boundary + 2_000 + index })
-
-    const first = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie: me.cookie } })
-    const detail = first.json() as { readAt: number; unread: number; firstUnreadRoundId: string | null; messages: { id: string }[] }
-    expect(detail.readAt).toBe(boundary)
-    expect(detail.unread).toBe(5)
-    expect(detail.firstUnreadRoundId).toBe('round-0')
-    expect(detail.messages.some((row) => row.id === 'mine-0')).toBe(true)
-
-    const kept = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}?since=${boundary}`, headers: { cookie: me.cookie } })
-    expect((kept.json() as { unread: number; firstUnreadRoundId: string | null }).unread).toBe(5)
-    expect((kept.json() as { firstUnreadRoundId: string | null }).firstUnreadRoundId).toBe('round-0')
-  })
-
-  it('task history pages back to the first unread round', async () => {
-    const { built, admin } = await harness()
-    const me = await user(built, admin, 'alice')
-    const taskId = built.db.ensureMainTask(me.id).id
-    const boundary = Date.now() - 60_000
-    setRead(built, me.id, taskId, boundary)
-    built.db.createRound('first-unread', taskId)
-    built.db.raw.prepare('UPDATE rounds SET started_at = ? WHERE id = ?').run(boundary + 1, 'first-unread')
-    built.db.addBubble({ id: 'first-bubble', roundId: 'first-unread', taskId, type: 'text', text: '第一条' })
-    say(built, taskId, { id: 'first-message', role: 'assistant', roundId: 'first-unread', at: boundary + 1 })
-    for (let index = 0; index < 150; index += 1) {
-      built.db.createRound(`later-${index}`, taskId)
-      built.db.raw.prepare('UPDATE rounds SET started_at = ? WHERE id = ?').run(boundary + 10 + index, `later-${index}`)
-      say(built, taskId, { id: `later-${index}`, role: 'assistant', roundId: `later-${index}`, at: boundary + 10 + index })
-    }
-
-    const view = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}?since=${boundary}`, headers: { cookie: me.cookie } })
-    expect((view.json() as { firstUnreadRoundId: string | null }).firstUnreadRoundId).toBe('first-unread')
-
-    const page = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/history?limit=100`, headers: { cookie: me.cookie } })
-    const rounds = (page.json() as { rounds: { round: { id: string; startedAt: string } }[] }).rounds
-    expect(rounds.some((row) => row.round.id === 'first-unread')).toBe(false)
-    let cursor = Date.parse(rounds[0]!.round.startedAt)
-    let found = false
-    for (let page = 0; page < 4 && !found; page += 1) {
-      const older = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/history?limit=100&before=${cursor}`, headers: { cookie: me.cookie } })
-      const olderRounds = (older.json() as { rounds: { round: { id: string; startedAt: string } }[] }).rounds
-      found = olderRounds.some((row) => row.round.id === 'first-unread')
-      if (olderRounds.length === 0) break
-      cursor = Date.parse(olderRounds[olderRounds.length - 1]!.round.startedAt)
-    }
-    expect(found).toBe(true)
+    const first = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/history?limit=2`, headers: { cookie: me.cookie } })
+    const page = first.json() as { rounds: { round: { id: string } }[] }
+    expect(page.rounds).toHaveLength(2)
+    const cursor = page.rounds[1]!.round.id
+    const next = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/history?limit=2&before=9000&beforeId=${cursor}`, headers: { cookie: me.cookie } })
+    const ids = (next.json() as { rounds: { round: { id: string } }[] }).rounds.map((row) => row.round.id)
+    expect(ids).toHaveLength(2)
+    expect(ids).not.toContain(page.rounds[0]!.round.id)
+    expect(ids).not.toContain(cursor)
   })
 })

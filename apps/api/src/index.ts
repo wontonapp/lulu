@@ -7,7 +7,8 @@ import { localNetsAllowed } from './webhook.js'
 const config = loadConfig()
 for (const dir of [config.dataDir, config.storageRoot, config.artifactsDir]) mkdirSync(dir, { recursive: true, mode: 0o777 })
 
-const { app, db, tasks, scheduler, notifier, exec, genScheduler, agentCheck, wechat } = await buildApp({ config })
+const { app, announceRestart, db, tasks, scheduler, notifier, exec, genScheduler, heartbeat, wechat, deliveryWorker, channels } = await buildApp({ config })
+app.log.info({ reasoning: config.modelReasoning }, 'model reasoning')
 
 const localNets = localNetsAllowed(config.webhookAllowedNets)
 if (localNets.length > 0) {
@@ -20,7 +21,7 @@ const fetchNets = localNetsAllowed(config.fetchAllowedNets)
 if (fetchNets.length > 0) {
   app.log.warn(
     { nets: fetchNets },
-    '[fetch] WARNING: FETCH_ALLOWED_NETS lets web.fetch reach these networks and hand the body to the model',
+    '[fetch] WARNING: FETCH_ALLOWED_NETS lets web_fetch reach these networks and hand the body to the model',
   )
 }
 
@@ -63,8 +64,8 @@ async function shutdown(signal: string): Promise<void> {
   }
   stopping = true
   scheduler.stop()
-  agentCheck.stop()
-  wechat.stop()
+  heartbeat.stop()
+  void wechat.stop().catch(() => undefined)
   tasks.beginDrain()
   const timeoutSec = Math.round(config.drainTimeoutMs / 1_000)
   app.log.info({ signal, timeoutSec }, 'draining; no new tasks will start')
@@ -87,7 +88,12 @@ async function shutdown(signal: string): Promise<void> {
     setTimeout(settle.resolve, 2_000)
     await settle.promise
   }
+  const drain = Promise.withResolvers<void>()
+  const drainTimer = setTimeout(drain.resolve, 15_000)
+  await Promise.race([deliveryWorker.settle(), drain.promise])
+  clearTimeout(drainTimer)
   app.log.info('drain complete; closing')
+  await announceRestart()
   const closing = app.close()
   app.server.closeAllConnections()
   await closing
@@ -101,8 +107,11 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
 
 try {
   await app.listen({ host: config.host, port: config.port })
-  wechat.start()
-  scheduler.start()
+  heartbeat.start()
+  void wechat.start().catch((error) => app.log.warn({ error }, 'wechat start failed'))
+  void channels.start().catch((error) => app.log.warn({ error }, 'channels start failed'))
+  deliveryWorker.start()
+  if (scheduler.hasRecentActivity() || scheduler.hasActiveSchedules()) scheduler.start()
   genScheduler.start()
   app.log.info({ port: config.port, model: config.modelName }, 'atelier api listening')
 } catch (error) {

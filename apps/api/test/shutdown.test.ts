@@ -44,7 +44,7 @@ afterAll(async () => {
 })
 
 describe('shutdown', () => {
-  it('gives up after two seconds when an event write hangs', async () => {
+  it('gives up after three seconds when an event write hangs', async () => {
     const { built, cookie } = await harness()
     const taskId = await task(built, cookie)
     const append = vi.spyOn(built.tasks.deps.log, 'append').mockImplementation(() => new Promise(() => undefined))
@@ -52,7 +52,7 @@ describe('shutdown', () => {
     const started = Date.now()
     const pending = await built.tasks.shutdown()
     expect(pending).toBeGreaterThan(0)
-    expect(Date.now() - started).toBeLessThan(7_000)
+    expect(Date.now() - started).toBeLessThan(4_500)
     append.mockRestore()
   })
 

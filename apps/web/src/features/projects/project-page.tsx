@@ -1,10 +1,12 @@
-import { ArrowLeft, Download, File, Pencil, FileImage, Plus, Send, Settings, Trash, Upload, Users } from '@/components/icons'
+import { Download, File, Pencil, FileImage, Plus, Send, Settings, Trash, Upload, Users } from '@/components/icons'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 
 import { ErrorState } from '@/components/error-state'
 import { StatusLabel } from '@/components/status'
+import { BackButton } from '@/components/page-header'
+import { LinkStatus } from '@/components/network-status'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -14,6 +16,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { AgentRail } from '@/features/agents/agent-rail'
+import { PAGE_AREA } from '@/features/shell/frame'
 import {
   useCreateTask,
   useDeleteProject,
@@ -27,6 +30,7 @@ import { api, isApiError } from '@/lib/api'
 import { describeError } from '@/lib/errors'
 import { formatBytes, formatDuration, formatRelative } from '@/lib/format'
 import { taskTitle, type ProjectFile } from '@/lib/types'
+import { useUpdateHold } from '@/lib/use-update-hold'
 import { cn } from '@/lib/utils'
 
 import { ProjectIcon, PROJECT_COLORS, PROJECT_ICONS, TONE_DOTS } from './project-icon'
@@ -211,6 +215,7 @@ export function ProjectPage() {
   const projectQuery = useProject(projectId || null)
   const tasks = useProjectTasks(projectId || null)
   const files = useProjectFiles(projectId)
+  useUpdateHold(files.upload.isPending)
   const members = useProjectMembers(projectId)
   const update = useUpdateProject(projectId)
   const remove = useDeleteProject()
@@ -311,18 +316,16 @@ export function ProjectPage() {
   const body = (
     <div className="mx-auto w-full max-w-5xl min-w-0 space-y-4 overflow-x-hidden px-4 py-5 pb-16">
       <header className="flex items-start gap-3">
-        <Link to="/projects" state={{ tab: 'me' }} className="mt-1 rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground md:hidden" aria-label="返回">
-          <ArrowLeft className="size-5" />
-        </Link>
+        <BackButton className="mt-1" />
         <ProjectIcon icon={project.icon} color={project.color} className="size-12 rounded-xl [&_svg]:size-6" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h1 className="truncate text-xl font-semibold">{project.name}</h1>
             <span className="shrink-0 rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground">
-              {project.role === 'owner' ? '创建者' : project.role === 'read' ? '只读成员' : '可编辑'}
+              {project.role === 'owner' ? '创建者' : project.role === 'read' ? '仅查看成员' : '可编辑'}
             </span>
           </div>
-          <p className="mt-0.5 text-sm text-muted-foreground">{project.description || '还没有说明。'}</p>
+          {project.description && <p className="mt-0.5 text-sm text-muted-foreground">{project.description}</p>}
           <p className="mt-1 text-[11px] text-muted-foreground">
             {project.owner ? `创建者 ${project.owner.displayName || project.owner.username} · ` : ''}
             {memberList.length} 位成员 · {taskRows.length} 个任务
@@ -348,6 +351,8 @@ export function ProjectPage() {
             <TooltipContent>删除项目</TooltipContent>
           </Tooltip>
         )}
+        {/* Its 44px tap target, centred on the 36px buttons beside it. */}
+        <LinkStatus className="-my-1 md:my-0" />
       </header>
 
       <Card className="min-w-0 gap-4 py-4">
@@ -447,12 +452,12 @@ export function ProjectPage() {
           <CardContent className="space-y-2 px-4">
             {canEdit && (
               <div className="flex gap-1.5">
-                <Input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="同事的用户名" className="h-8" onKeyDown={(event) => event.key === 'Enter' && void addMember()} />
+                <Input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="对方的用户名" className="h-8" onKeyDown={(event) => event.key === 'Enter' && void addMember()} />
                 <Select value={newAccess} onValueChange={(value) => setNewAccess(value as 'edit' | 'read')}>
                   <SelectTrigger size="sm" className="w-24"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="edit">可编辑</SelectItem>
-                    <SelectItem value="read">只读</SelectItem>
+                    <SelectItem value="read">仅查看</SelectItem>
                   </SelectContent>
                 </Select>
                 <Button size="icon" className="size-8" onClick={() => void addMember()} aria-label="加入成员">
@@ -472,7 +477,7 @@ export function ProjectPage() {
                         <SelectTrigger size="sm" className="h-9 w-24 text-xs md:h-7 md:w-22"><SelectValue /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="edit">可编辑</SelectItem>
-                          <SelectItem value="read">只读</SelectItem>
+                          <SelectItem value="read">仅查看</SelectItem>
                         </SelectContent>
                       </Select>
                       <Button variant="ghost" size="icon" className="size-9 text-muted-foreground md:size-7" onClick={() => members.remove.mutate(member.id, { onError: failToast })} aria-label="移除">
@@ -480,7 +485,7 @@ export function ProjectPage() {
                       </Button>
                     </>
                   ) : (
-                    <span className="text-[11px] text-muted-foreground">{member.access === 'read' ? '只读' : '可编辑'}</span>
+                    <span className="text-[11px] text-muted-foreground">{member.access === 'read' ? '仅查看' : '可编辑'}</span>
                   )}
                 </div>
               ))}
@@ -499,7 +504,7 @@ export function ProjectPage() {
             {taskRows.map((task) => (
               <Link key={task.id} to={`/t/${task.id}`} className="block rounded-md px-2 py-2 hover:bg-muted">
                 <div className="flex items-center gap-2">
-                  <StatusLabel status={task.status} />
+                  <StatusLabel status={task.status} errorCategory={typeof task.error === 'object' ? task.error?.category : null} />
                   <span className="min-w-0 flex-1 truncate text-sm">{taskTitle(task)}</span>
                   <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
                     {formatDuration((task.finishedAt ? Date.parse(task.finishedAt) : now) - Date.parse(task.createdAt))}
@@ -528,10 +533,12 @@ export function ProjectPage() {
       <aside className="hidden w-64 shrink-0 border-r md:block">
         <AgentRail />
       </aside>
-      <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-background">
-        {running && <div className="h-0.5 w-full animate-pulse bg-seal" />}
-        {body}
-      </main>
+      <div {...PAGE_AREA} className="relative flex min-w-0 flex-1">
+        <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-background">
+          {running && <div className="h-0.5 w-full animate-pulse bg-seal" />}
+          {body}
+        </main>
+      </div>
       <ProjectSettings open={settings} onOpenChange={setSettings} projectId={project.id} />
       <FilePreview projectId={project.id} file={preview} onClose={() => setPreview(null)} />
       <RenameFileDialog projectId={project.id} file={renaming} onClose={() => setRenaming(null)} />

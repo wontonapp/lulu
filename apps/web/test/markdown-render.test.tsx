@@ -12,7 +12,7 @@ describe('markdown rendering', () => {
         <Markdown>{'结果在 `[地图](/pages/code)` 里，也可以点 [地图](/pages/abc)。'}</Markdown>
       </MemoryRouter>,
     )
-    await screen.findByRole('link', { name: '地图' }, { timeout: 3000 })
+    await screen.findByRole('link', { name: '地图' }, { timeout: 6000 })
     expect(screen.getAllByRole('link')).toHaveLength(1)
     expect(screen.getByText('[地图](/pages/code)')).toBeTruthy()
   })

@@ -20,9 +20,9 @@ const store = {
 
 it('trusts hints and explicit marks, not the tool name', () => {
   const tools = exposeConnectorTools(store, 'u')
-  expect(tools.map((tool) => [tool.name.split('/')[1], tool.mutating])).toEqual([
-    ['readHint', false],
+  expect(tools.map((tool) => [tool.name.replace(/^connector_[0-9a-f]{8}_/, '').replace(/_[0-9a-f]{10}$/, ''), tool.mutating])).toEqual([
     ['markRead', false],
+    ['readHint', false],
     ['sendStuff', true],
     ['writeHint', true],
   ])
@@ -32,6 +32,6 @@ it('rechecks at execution time when a mutating tool slipped through', async () =
   const hooks = { taskId: 't', userId: 'u', emit: async () => undefined, signal: new AbortController().signal, readOnly: false }
   const toolset = buildConnectorTools({} as ConnectorService, store, hooks)
   hooks.readOnly = true
-  const write = toolset['connector:c1/writeHint']!
+  const write = toolset[Object.keys(toolset).find((name) => name.includes('_writeHint_'))!]!
   await expect(write.execute?.({}, { toolCallId: 'x' } as never)).rejects.toMatchObject({ category: 'connect_failed' })
 })

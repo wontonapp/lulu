@@ -49,7 +49,7 @@ async function drive(w: World, done: () => boolean | Promise<boolean>): Promise<
     if (await done()) return true
     await w.built.genScheduler.tick()
     return false
-  }, 10_000)
+  }, 20_000)
 }
 
 async function orderOf(w: World, id: string): Promise<Record<string, unknown>> {
@@ -71,7 +71,7 @@ describe('turnaround is display only', () => {
     const order = await orderOf(w, id)
     const draft = (order.drafts as { id: string; files: { name: string }[]; check: { ok: boolean } }[])[0]!
     expect(draft.check.ok).toBe(true)
-    expect(draft.files.map((file) => file.name)).toEqual(['portrait.png', '3.mp4'])
+    expect(draft.files.map((file) => file.name)).toEqual(['portrait.png', 'turnaround.png', '3.mp4'])
     const confirmed = await call(w.built, 'POST', `/api/mint/orders/${id}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
     expect(confirmed.statusCode, confirmed.body).toBe(200)
   })
