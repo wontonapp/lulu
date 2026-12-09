@@ -1,0 +1,22 @@
+name: 缺陷
+description: 行为不对、报错或回归
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际行为、预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+    validations:
+      required: true
+  - type: input
+    id: ledger
+    attributes:
+      label: 台账
+      placeholder: Lxxx
