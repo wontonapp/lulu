@@ -60,7 +60,7 @@ jobs:
           for out in api web sandboxd packages deploy; do echo "$out=${!out}" >>"$GITHUB_OUTPUT"; done
 
   typecheck-shared:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.packages == 'true'
     name: typecheck · shared
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -76,7 +76,7 @@ jobs:
       - run: npm run typecheck:shared
 
   typecheck-storage:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.packages == 'true'
     name: typecheck · storage
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -92,7 +92,7 @@ jobs:
       - run: npm run typecheck:storage
 
   typecheck-sandboxd:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
     name: typecheck · sandboxd
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -108,7 +108,7 @@ jobs:
       - run: npm run typecheck:sandboxd
 
   typecheck-api:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: typecheck · api
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -124,7 +124,7 @@ jobs:
       - run: npm run typecheck:api
 
   typecheck-web:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.web == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.web == 'true'
     name: typecheck · web
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -140,7 +140,7 @@ jobs:
       - run: npm run typecheck:web
 
   test-api-1:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 1/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -164,7 +164,7 @@ jobs:
         working-directory: apps/api
 
   test-api-2:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 2/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -185,7 +185,7 @@ jobs:
         working-directory: apps/api
 
   test-api-3:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 3/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -206,7 +206,7 @@ jobs:
         working-directory: apps/api
 
   test-api-4:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 4/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -227,7 +227,7 @@ jobs:
         working-directory: apps/api
 
   test-web:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.web == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.web == 'true'
     name: test web
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -244,7 +244,7 @@ jobs:
         working-directory: apps/web
 
   test-shared-storage:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.packages == 'true' || needs.changes.outputs.api == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.packages == 'true' || needs.changes.outputs.api == 'true'
     name: test shared + storage
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -261,7 +261,7 @@ jobs:
       - run: npm test -w @atelier/storage
 
   test-sandboxd:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
     name: test sandboxd
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -319,7 +319,7 @@ jobs:
           SANDBOX_RUNTIME_L2: runsc
 
   deploy:
-    if: github.event_name == 'merge_group' || needs.changes.outputs.deploy == 'true'
+    if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.deploy == 'true'
     name: deploy config
     runs-on: ubuntu-latest
     timeout-minutes: 10
