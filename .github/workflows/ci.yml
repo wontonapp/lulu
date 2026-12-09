@@ -40,26 +40,39 @@ jobs:
       - name: changed paths
         id: diff
         env:
+          EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
-          [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] || BASE_SHA=$(git rev-parse HEAD^)
-          files=$(git diff --name-only "$BASE_SHA" HEAD)
           api=false; web=false; sandboxd=false; packages=false; deploy=false; all=false
-          while IFS= read -r f; do
-            case "$f" in
-              apps/api/*) api=true ;;
-              apps/web/*) web=true ;;
-              apps/sandboxd/*|sandbox/*) sandboxd=true ;;
-              packages/shared/*) packages=true; api=true; web=true; sandboxd=true ;;
-              packages/storage/*) packages=true; api=true; sandboxd=true ;;
-              deploy/*|scripts/*) deploy=true ;;
-              package.json|package-lock.json|tsconfig.base.json|.dockerignore|.github/*) all=true ;;
-            esac
-          done <<<"$files"
+          if [ "$EVENT" = merge_group ] || [ "$EVENT" = push ]; then
+            api=true; web=true; sandboxd=true; packages=true; deploy=true
+          else
+            [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] || BASE_SHA=$(git rev-parse HEAD^)
+            files=$(git diff --name-only "$BASE_SHA" HEAD)
+            while IFS= read -r f; do
+              case "$f" in
+                apps/api/*) api=true ;;
+                apps/web/public/help/*) api=true; web=true ;;
+                apps/web/*) web=true ;;
+                apps/sandboxd/*) sandboxd=true ;;
+                packages/shared/*) packages=true; api=true; web=true; sandboxd=true ;;
+                packages/storage/*) packages=true; api=true; sandboxd=true ;;
+                packages/sandbox/*) packages=true; sandboxd=true ;;
+                deploy/claude/*|deploy/zing/*) web=true; deploy=true ;;
+                deploy/preview-sources.json) api=true; web=true; deploy=true ;;
+                deploy/Caddyfile) web=true; deploy=true ;;
+                deploy/*) api=true; deploy=true ;;
+                scripts/*|package.json|package-lock.json|tsconfig*.json|.dockerignore|.github/*) all=true ;;
+                docs/*|*.md|LICENSE) ;;
+                *) all=true ;;
+              esac
+            done <<<"$files"
+          fi
           [ "$all" = true ] && api=true web=true sandboxd=true packages=true deploy=true
           for out in api web sandboxd packages deploy; do echo "$out=${!out}" >>"$GITHUB_OUTPUT"; done
 
   typecheck-shared:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.packages == 'true'
     name: typecheck · shared
     runs-on: ubuntu-latest
@@ -76,6 +89,7 @@ jobs:
       - run: npm run typecheck:shared
 
   typecheck-storage:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.packages == 'true'
     name: typecheck · storage
     runs-on: ubuntu-latest
@@ -92,6 +106,7 @@ jobs:
       - run: npm run typecheck:storage
 
   typecheck-sandboxd:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
     name: typecheck · sandboxd
     runs-on: ubuntu-latest
@@ -108,6 +123,7 @@ jobs:
       - run: npm run typecheck:sandboxd
 
   typecheck-api:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: typecheck · api
     runs-on: ubuntu-latest
@@ -124,6 +140,7 @@ jobs:
       - run: npm run typecheck:api
 
   typecheck-web:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.web == 'true'
     name: typecheck · web
     runs-on: ubuntu-latest
@@ -140,6 +157,7 @@ jobs:
       - run: npm run typecheck:web
 
   test-api-1:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 1/4
     runs-on: ubuntu-latest
@@ -164,6 +182,7 @@ jobs:
         working-directory: apps/api
 
   test-api-2:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 2/4
     runs-on: ubuntu-latest
@@ -185,6 +204,7 @@ jobs:
         working-directory: apps/api
 
   test-api-3:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 3/4
     runs-on: ubuntu-latest
@@ -206,6 +226,7 @@ jobs:
         working-directory: apps/api
 
   test-api-4:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 4/4
     runs-on: ubuntu-latest
@@ -227,6 +248,7 @@ jobs:
         working-directory: apps/api
 
   test-web:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.web == 'true'
     name: test web
     runs-on: ubuntu-latest
@@ -244,6 +266,7 @@ jobs:
         working-directory: apps/web
 
   test-shared-storage:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.packages == 'true' || needs.changes.outputs.api == 'true'
     name: test shared + storage
     runs-on: ubuntu-latest
@@ -261,6 +284,7 @@ jobs:
       - run: npm test -w @atelier/storage
 
   test-sandboxd:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
     name: test sandboxd
     runs-on: ubuntu-latest
@@ -319,6 +343,7 @@ jobs:
           SANDBOX_RUNTIME_L2: runsc
 
   deploy:
+    needs: changes
     if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.deploy == 'true'
     name: deploy config
     runs-on: ubuntu-latest
@@ -417,6 +442,7 @@ jobs:
     steps:
       - name: every required job passed
         env:
+          EVENT: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           TYPECHECK_SHARED: ${{ needs.typecheck-shared.result }}
           TYPECHECK_STORAGE: ${{ needs.typecheck-storage.result }}
@@ -450,7 +476,10 @@ jobs:
             "deploy:$DEPLOY"; do
             name=${entry%%:*}
             result=${entry#*:}
-            if [ "$result" != success ] && [ "$result" != skipped ]; then
+            if [ "$EVENT" = pull_request ] && [ "$result" = skipped ]; then
+              continue
+            fi
+            if [ "$result" != success ]; then
               echo "$name: ${result:-empty}"
               fail=1
             fi
