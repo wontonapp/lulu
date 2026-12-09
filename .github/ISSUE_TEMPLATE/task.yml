@@ -1,0 +1,22 @@
+name: 需求
+description: 要新增或修改的能力
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 要什么
+      description: 操作、结果和边界
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: 为什么
+    validations:
+      required: true
+  - type: input
+    id: ledger
+    attributes:
+      label: 台账
+      placeholder: Lxxx

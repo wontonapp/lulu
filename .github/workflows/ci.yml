@@ -3,6 +3,8 @@ name: ci
 on:
   pull_request:
   merge_group:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -27,31 +29,38 @@ jobs:
     outputs:
       api: ${{ steps.diff.outputs.api }}
       web: ${{ steps.diff.outputs.web }}
+      sandboxd: ${{ steps.diff.outputs.sandboxd }}
+      packages: ${{ steps.diff.outputs.packages }}
+      deploy: ${{ steps.diff.outputs.deploy }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: image inputs
+      - name: changed paths
         id: diff
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
-          files=$(git diff --name-only "$BASE_SHA"...HEAD)
-          api=false
-          web=false
+          [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] || BASE_SHA=$(git rev-parse HEAD^)
+          files=$(git diff --name-only "$BASE_SHA" HEAD)
+          api=false; web=false; sandboxd=false; packages=false; deploy=false; all=false
           while IFS= read -r f; do
             case "$f" in
-              apps/api/*|packages/shared/*|packages/storage/*|apps/web/public/help/*|deploy/preview-sources.json|package.json|package-lock.json|tsconfig.base.json|.dockerignore) api=true ;;
-            esac
-            case "$f" in
-              apps/web/*|packages/shared/*|deploy/Caddyfile|package.json|package-lock.json|tsconfig.base.json|.dockerignore) web=true ;;
+              apps/api/*) api=true ;;
+              apps/web/*) web=true ;;
+              apps/sandboxd/*|sandbox/*) sandboxd=true ;;
+              packages/shared/*) packages=true; api=true; web=true; sandboxd=true ;;
+              packages/storage/*) packages=true; api=true; sandboxd=true ;;
+              deploy/*|scripts/*) deploy=true ;;
+              package.json|package-lock.json|tsconfig.base.json|.dockerignore|.github/*) all=true ;;
             esac
           done <<<"$files"
-          echo "api=$api" >>"$GITHUB_OUTPUT"
-          echo "web=$web" >>"$GITHUB_OUTPUT"
+          [ "$all" = true ] && api=true web=true sandboxd=true packages=true deploy=true
+          for out in api web sandboxd packages deploy; do echo "$out=${!out}" >>"$GITHUB_OUTPUT"; done
 
   typecheck-shared:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.packages == 'true'
     name: typecheck · shared
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -67,6 +76,7 @@ jobs:
       - run: npm run typecheck:shared
 
   typecheck-storage:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.packages == 'true'
     name: typecheck · storage
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -82,6 +92,7 @@ jobs:
       - run: npm run typecheck:storage
 
   typecheck-sandboxd:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
     name: typecheck · sandboxd
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -97,6 +108,7 @@ jobs:
       - run: npm run typecheck:sandboxd
 
   typecheck-api:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: typecheck · api
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -112,6 +124,7 @@ jobs:
       - run: npm run typecheck:api
 
   typecheck-web:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.web == 'true'
     name: typecheck · web
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -127,6 +140,7 @@ jobs:
       - run: npm run typecheck:web
 
   test-api-1:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 1/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -150,6 +164,7 @@ jobs:
         working-directory: apps/api
 
   test-api-2:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 2/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -170,6 +185,7 @@ jobs:
         working-directory: apps/api
 
   test-api-3:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 3/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -190,6 +206,7 @@ jobs:
         working-directory: apps/api
 
   test-api-4:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.api == 'true' || needs.changes.outputs.packages == 'true'
     name: test api · 4/4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -210,6 +227,7 @@ jobs:
         working-directory: apps/api
 
   test-web:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.web == 'true'
     name: test web
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -226,6 +244,7 @@ jobs:
         working-directory: apps/web
 
   test-shared-storage:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.packages == 'true' || needs.changes.outputs.api == 'true'
     name: test shared + storage
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -242,6 +261,7 @@ jobs:
       - run: npm test -w @atelier/storage
 
   test-sandboxd:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.sandboxd == 'true' || needs.changes.outputs.packages == 'true'
     name: test sandboxd
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -299,6 +319,7 @@ jobs:
           SANDBOX_RUNTIME_L2: runsc
 
   deploy:
+    if: github.event_name == 'merge_group' || needs.changes.outputs.deploy == 'true'
     name: deploy config
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -429,7 +450,7 @@ jobs:
             "deploy:$DEPLOY"; do
             name=${entry%%:*}
             result=${entry#*:}
-            if [ "$result" != success ]; then
+            if [ "$result" != success ] && [ "$result" != skipped ]; then
               echo "$name: ${result:-empty}"
               fail=1
             fi
