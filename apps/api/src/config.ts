@@ -548,3 +548,5 @@ export function taskWallMs(config: ApiConfig): number {
   return Math.max(1_000, Math.min(config.toolTimeoutMs, config.modelTimeoutMs - 15_000))
 }
 
+
+// CI 分流探针
