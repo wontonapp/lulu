@@ -3,7 +3,7 @@ import type { MintMedia } from '../gen/media.js'
 import { HttpError } from '../tasks.js'
 import { Credits, boundAccount, userAccount } from './credits.js'
 import type { MintContext } from './context.js'
-import { expireBounties } from './bounties.js'
+import { expireBountiesForMint } from '../bounties/service.js'
 import { Ledger } from './ledger.js'
 import { expireStale } from './orders.js'
 import type { MintPipeline } from './pipeline.js'
@@ -96,7 +96,7 @@ export class Mint implements MintContext {
   /** Called by the app's existing sweep interval. */
   sweep(): number {
     const at = this.now()
-    return expireStale(this, at) + expireBounties(this, at)
+    return expireStale(this, at) + expireBountiesForMint(this, at)
   }
 
   /** No route yet; payments are out of scope. Always issuance money. */

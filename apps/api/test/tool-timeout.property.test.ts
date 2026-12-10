@@ -23,7 +23,7 @@ type Executable = { execute(args: Record<string, unknown>, options: { toolCallId
 
 function tool(limit: number): Executable {
   const ctx = { taskId: 't', userId: 'u', signal: new AbortController().signal, config: { toolTimeoutMs: limit } } as unknown as ToolContext
-  return (buildTools(ctx, async () => undefined, ctx.signal) as unknown as Record<string, Executable>)['shell.run']!
+  return (buildTools(ctx, async () => undefined, ctx.signal) as unknown as Record<string, Executable>)['shell_run']!
 }
 
 describe('the requested timeout is a floor', () => {

@@ -14,33 +14,33 @@ if (!Number.isInteger(which) || which < 1 || which > 6) {
 
 const prompts = {
   1: `做一次真实调研并交付报告。
-1) 用 web.search 搜「家用 NAS 品牌 对比 2025」和「家用 NAS 市场 品牌」，至少两轮；
-2) 用 web.fetch 打开 2-3 个结果核实，不要编造；
+1) 用 web_search 搜「家用 NAS 品牌 对比 2025」和「家用 NAS 市场 品牌」，至少两轮；
+2) 用 web_fetch 打开 2-3 个结果核实，不要编造；
 3) 写 report.md：主要品牌、定位、价格区间、优缺点对比表，结尾列参考链接；不确定的标「未核实」；
-4) 必须调用 deliver 交付 report.md，成功后 task.finish。
-用 plan.update 先列 4 步，做完一步打勾。`,
+4) 必须调用 deliver 交付 report.md，成功后 task_finish。
+用 plan_update 先列 4 步，做完一步打勾。`,
   2: `做一个番茄钟网页并发布预览。
 要求：25 分钟倒计时、开始/暂停/重置、到点用 Web Audio 响铃、深色现代界面、手机竖屏好看、断网也能显示界面。
-1) file.write 写 public/index.html（单文件内联 CSS/JS）；
+1) file_write 写 public/index.html（单文件内联 CSS/JS）；
 2) preview.publish 发布 public/index.html；
 3) 写 README.md 说明用法；
-4) 必须调用 deliver 交付 README.md，成功后 task.finish。把预览链接写进 README。`,
-  3: `做一个数据分析并交付图片和结论。数据在 uploads/sales-示例.csv（列：地区、季度、销量、均价），文件可能刚上传，没有就等 10 秒再 file.list 看看。
-1) 在 L1 用 python.run 装 pandas、matplotlib（缺才装）；
+4) 必须调用 deliver 交付 README.md，成功后 task_finish。把预览链接写进 README。`,
+  3: `做一个数据分析并交付图片和结论。数据在 uploads/sales-示例.csv（列：地区、季度、销量、均价），文件可能刚上传，没有就等 10 秒再 file_list 看看。
+1) 在 L1 用 python_run 装 pandas、matplotlib（缺才装）；
 2) 读 CSV，画两张图存到 charts/：各地区两季销量对比柱状图、均价走势折线图；
 3) 写 conclusions.md，给三个带具体数字的结论；如做 index.html，图片用相对路径 charts/…；
-4) 必须逐个调用 deliver 交付两张图和 conclusions.md；deliver 成功后才 task.finish。`,
+4) 必须逐个调用 deliver 交付两张图和 conclusions.md；deliver 成功后才 task_finish。`,
   6: `做一个房贷计算网页并发布预览。
 要求：商贷金额、年利率、年限三个输入，等额本息/等额本金切换，显示月供、总利息、还款明细前 12 期和一张月供构成图；深色现代界面，手机竖屏好看。
-1) file.write 写 public/index.html（单文件内联 CSS/JS，图表用 canvas 手绘）；
+1) file_write 写 public/index.html（单文件内联 CSS/JS，图表用 canvas 手绘）；
 2) preview.publish 发布 public/index.html；
 3) 写 README.md 说明算法和用法；
-4) 必须 deliver README.md，成功后 task.finish。把预览链接写进 README。`,
+4) 必须 deliver README.md，成功后 task_finish。把预览链接写进 README。`,
   4: `打开公开网页截图并总结。
-1) browser.open https://example.com，browser.text 读正文，browser.screenshot 截一张；
-2) browser.open https://www.iana.org/help/example-domains，同样读正文并截图；
+1) browser_open https://example.com，browser_text 读正文，browser_screenshot 截一张；
+2) browser_open https://www.iana.org/help/example-domains，同样读正文并截图；
 3) 写 summary.md 总结两个页面的用途和差异；
-4) 必须逐个 deliver summary.md 和截图，成功后 task.finish。`,
+4) 必须逐个 deliver summary.md 和截图，成功后 task_finish。`,
 }
 
 await mkdir(shots, { recursive: true })
@@ -70,8 +70,8 @@ await shotsFor(page, `s${which}-0-login`)
 try {
   if (which === 5) {
     report.scenario = 'concurrent'
-    const first = await createTask(sessions.li, '用 python.run 生成 5000 行随机销售数据写到 big.csv，再按地区汇总，写 summary.md 并 deliver。')
-    const second = await createTask(sessions.wang, '用 shell.run 在 files/ 下生成 3000 个小文件，统计数量写 count.md 并 deliver。')
+    const first = await createTask(sessions.li, '用 python_run 生成 5000 行随机销售数据写到 big.csv，再按地区汇总，写 summary.md 并 deliver。')
+    const second = await createTask(sessions.wang, '用 shell_run 在 files/ 下生成 3000 个小文件，统计数量写 count.md 并 deliver。')
     report.tasks = [first.id, second.id]
     await sleep(5_000)
     const adminContext = await browser.newContext({ viewport: { width: 1440, height: 900 } })

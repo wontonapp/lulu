@@ -109,13 +109,13 @@ describe('attachments through outside links', () => {
     const { paths, userId, taskId } = await workspace()
     await symlink(path.join(import.meta.dirname, 'fixtures', 'iphone-photo.heic'), path.join(paths.task(userId, taskId), 'uploads', '花束.heic'))
     const content = await messageContent(paths, userId, taskId, row('看看这束花', ['uploads/花束.heic']))
-    expect(content).toContain('附件 uploads/花束.heic 指向任务目录外面（符号链接），没传给模型。')
+    expect(content).toContain('附件 uploads/花束.heic 指向文件夹外面（符号链接），没传给模型。')
   })
 
   it('notes a linked Office file instead of converting it', async () => {
     const { paths, userId, taskId } = await workspace()
     await symlink(path.join(import.meta.dirname, 'fixtures', 'office.xlsx'), path.join(paths.task(userId, taskId), 'uploads', '进货单.xlsx'))
     const content = await messageContent(paths, userId, taskId, row('整理一下', ['uploads/进货单.xlsx']))
-    expect(content).toContain('附件 uploads/进货单.xlsx 指向任务目录外面（符号链接），没传给模型。')
+    expect(content).toContain('附件 uploads/进货单.xlsx 指向文件夹外面（符号链接），没传给模型。')
   })
 })

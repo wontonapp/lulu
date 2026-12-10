@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DueTimer } from '../due-timer.js'
 import type { Db } from '../db.js'
+import type { GenBackendConfig, ImageBackendConfig } from '../config.js'
 import type { CheckResult } from '../mint/pipeline.js'
 import { MAX_ACTION_SEC, MIN_ACTION_SEC } from '../mint/constants.js'
 import type { ImageBackend, ImageResult } from './image.js'
@@ -11,7 +12,7 @@ import { checkFrames, type FrameVerdict } from './frame-check.js'
 import { makeLoop, makeOnce } from './loop.js'
 import type { GenFile, MintMedia } from './media.js'
 import { finalPrompt, type MotionTail } from './prompt.js'
-import type { BackendPool, ImagePool } from './pool.js'
+import type { HealthPool } from './pool.js'
 import type { PollResult, VideoBackend } from './types.js'
 import { BackendError, GpuBusyError, JOB_TIMEOUT_BASE_MS, JOB_TIMEOUT_PER_SEC_MS, MAX_JOB_ATTEMPTS, TransportError } from './types.js'
 
@@ -44,6 +45,8 @@ export interface PlanAction {
   hasTail?: boolean
   /** The design brief names a nose (pig and the like); the portrait audit may allow a snout. */
   hasNose?: boolean
+  /** User-designed character: keep its body, limbs, mouth and tail in audits and clips. */
+  allowBody?: true
   /** Character state key when this clip fills an item state. */
   state?: string
   /** Plan index that must finish first; unlike refFrom it does not change the reference. */
@@ -73,6 +76,8 @@ export interface AttemptRow {
   ordinal: number
   run: number
   charged: number
+  charged_bound: number
+  charged_tradable: number
   plan: string
   planned: number
   state: 'running' | 'assembling' | 'done' | 'failed'
@@ -161,11 +166,12 @@ type AnyBackend = VideoBackend | ImageBackend
  */
 export class GenScheduler {
   readonly db: Db
-  readonly pool: BackendPool
-  readonly imagePool: ImagePool
+  readonly pool: HealthPool<GenBackendConfig, VideoBackend>
+  readonly imagePool: HealthPool<ImageBackendConfig, ImageBackend>
   readonly media: MintMedia
   readonly #now: () => number
   #busy = false
+  #probing: Promise<void> | undefined
   #started = false
   readonly #wake = new DueTimer(() => {
     void this.tick().finally(() => this.#arm())
@@ -186,7 +192,7 @@ export class GenScheduler {
   readonly #inflight = new Set<string>()
   readonly #frameGate: boolean
 
-  constructor(input: { db: Db; pool: BackendPool; imagePool: ImagePool; media: MintMedia; frameGate?: boolean; now?: () => number }) {
+  constructor(input: { db: Db; pool: HealthPool<GenBackendConfig, VideoBackend>; imagePool: HealthPool<ImageBackendConfig, ImageBackend>; media: MintMedia; frameGate?: boolean; now?: () => number }) {
     this.db = input.db
     this.pool = input.pool
     this.imagePool = input.imagePool
@@ -224,6 +230,7 @@ export class GenScheduler {
   }
 
   #changed(): void {
+    if (!this.db.open) return
     for (const listener of this.listeners) listener()
     if (this.#started && !this.#busy) this.#wake.in(0)
     if (!this.onChange) return
@@ -282,12 +289,14 @@ export class GenScheduler {
     return this.media.file(fileId)?.path
   }
 
-  createAttempt(input: { orderId?: string | null; potionId?: string | null; userId: string; ordinal: number; plan: AttemptPlan }): AttemptRow {
+  createAttempt(input: { orderId?: string | null; potionId?: string | null; userId: string; ordinal: number; plan: AttemptPlan; charged?: { bound: number; tradable: number } }): AttemptRow {
     const id = randomUUID()
     this.#tx(() => {
       this.db.raw
-        .prepare('INSERT INTO mint_attempts (id, order_id, potion_id, user_id, ordinal, run, plan, state, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)')
-        .run(id, input.orderId ?? null, input.potionId ?? null, input.userId, input.ordinal, JSON.stringify(input.plan), 'running', this.now())
+        .prepare('INSERT INTO mint_attempts (id, order_id, potion_id, user_id, ordinal, run, charged, charged_bound, charged_tradable, plan, state, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)')
+        .run(id, input.orderId ?? null, input.potionId ?? null, input.userId, input.ordinal,
+          (input.charged?.bound ?? 0) + (input.charged?.tradable ?? 0) > 0 ? 1 : 0,
+          input.charged?.bound ?? 0, input.charged?.tradable ?? 0, JSON.stringify(input.plan), 'running', this.now())
       const plan = input.plan
       for (let index = 0; index < plan.actions.length; index += 1) this.#insert(input.userId, this.attempt(id)!, plan, index)
     })
@@ -320,7 +329,7 @@ export class GenScheduler {
         action.name,
         action.motion,
         action.durationSec,
-        action.kind === 'image' ? action.motion : finalPrompt(action.motion, tail),
+        action.kind === 'image' ? action.motion : finalPrompt(action.motion, tail, action.allowBody === true),
         String(randomInt(1, 2_147_483_647)),
         plan.portraitFile,
         action.kind ?? 'video',
@@ -405,14 +414,15 @@ export class GenScheduler {
     else this.#wake.cancel()
   }
 
-  /** Waits for a running tick to finish so an in-flight store is not cut off. */
-  async drain(ms: number): Promise<void> {
+  /** Waits for a running tick to finish; false means the deadline cut it off. */
+  async drain(ms: number): Promise<boolean> {
     const until = Date.now() + ms
     while ((this.#busy || this.#tasks.size > 0) && Date.now() < until) {
       const { promise, resolve } = Promise.withResolvers<void>()
       setTimeout(resolve, 50)
       await promise
     }
+    return !this.#busy && this.#tasks.size === 0
   }
 
   recover(): void {
@@ -461,12 +471,15 @@ export class GenScheduler {
     return id === null ? undefined : (this.pool.get(id) ?? this.imagePool.get(id))
   }
 
-  /** Admin reconnect: drop every cache and probe once, then wake the streams. */
-  async probeNow(): Promise<void> {
-    this.pool.invalidateAll()
-    this.imagePool.invalidateAll()
-    await Promise.all([this.pool.probe(), this.imagePool.probe()])
-    this.#changed()
+  /** Admin reconnect: probe every backend now, then wake the streams. */
+  probeNow(): Promise<void> {
+    this.#probing ??= (async () => {
+      await Promise.all([this.pool.probe(true), this.imagePool.probe(true)])
+      this.#changed()
+    })().finally(() => {
+      this.#probing = undefined
+    })
+    return this.#probing
   }
 
   /** Every configured backend with its health and last contact, for admins. */

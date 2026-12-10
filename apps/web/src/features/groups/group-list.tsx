@@ -16,7 +16,7 @@ export function GroupRows({ onPick, className, limit, variant = 'rail' }: { onPi
   const avatar = list ? 'size-9' : 'size-7'
   return (
     <div className={className}>
-      {invites.length === 0 && joined.length === 0 && <p className={cn('text-xs text-muted-foreground', list ? 'py-3 text-center' : 'px-2 py-1')}>还没有群。</p>}
+      {invites.length === 0 && joined.length === 0 && <p className={cn('text-xs text-muted-foreground', list ? 'py-3 text-center' : 'px-2 py-1')}>还没有群聊。</p>}
       {invites.map((invite) => (
         <Link key={invite.id} to={`/group/${invite.id}`} onClick={onPick} className={row}>
           <GroupMosaic images={invite.images} name={invite.name} className={avatar} />
@@ -32,7 +32,7 @@ export function GroupRows({ onPick, className, limit, variant = 'rail' }: { onPi
           <GroupMosaic images={group.images} name={group.name} className={avatar} />
           <span className={cn('min-w-0 flex-1 truncate', list && 'font-medium')}>{group.name}</span>
           {group.typing.length > 0 && <span className="shrink-0 text-[10px] text-seal">输入中</span>}
-          {group.unread > 0 && <span className="grid h-4 min-w-4 shrink-0 place-items-center rounded-full bg-unread px-1 text-[10px] text-white">{group.unread}</span>}
+          {group.unread > 0 && <span className="grid h-4 min-w-4 shrink-0 place-items-center rounded-full bg-unread px-1 text-[10px] text-unread-foreground">{group.unread}</span>}
         </Link>
       ))}
     </div>

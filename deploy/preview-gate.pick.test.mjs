@@ -60,7 +60,7 @@ const env = {
   GATE_PUBLIC_PORT: '0',
   GATE_PATH_HOSTS: '127.0.0.1',
   GATE_FRAME_ANCESTORS: 'http://127.0.0.1:3020',
-  GATE_PICK_FILE: path.join(root, 'deploy', 'zing', 'pick.js'),
+  GATE_PICK_FILE: path.join(root, 'deploy', 'claude', 'pick.js'),
   ARTIFACT_ROOT: artifacts,
   PREVIEW_MAP: path.join(dir, 'map.json'),
   PREVIEW_SECRET: secret,
@@ -104,14 +104,14 @@ async function check(label, run, assert) {
 
 try {
   await check('archive html gets the picker', () => get('t1/page.html'), (r) =>
-    r.status === 200 && r.headers['x-preview-pick'] === '1' && r.body.includes('localStorage') && r.body.includes('src="/__zing/pick.js"') && r.body.includes('src="/__zing/zing.js"') && r.body.indexOf('__zing/pick.js') < r.body.indexOf('</head>') && r.body.includes('立即') === false)
-  await check('csp page still gets it', () => get('t1/csp.html'), (r) => r.status === 200 && r.body.includes('__zing/pick.js') && r.body.includes('__zing/zing.js') && r.body.includes("script-src 'self'"))
-  await check('gzip upstream is decoded and injected', () => get('t2/gz'), (r) => r.status === 200 && !r.headers['content-encoding'] && r.body.includes('压缩') && r.body.includes('__zing/pick.js') && r.body.includes('__zing/zing.js'))
+    r.status === 200 && r.headers['x-preview-pick'] === '1' && r.body.includes('localStorage') && r.body.includes('src="/__zing/pick.js"') && r.body.includes('src="/__claude.js"') && r.body.indexOf('__zing/pick.js') < r.body.indexOf('</head>') && r.body.includes('立即') === false)
+  await check('csp page still gets it', () => get('t1/csp.html'), (r) => r.status === 200 && r.body.includes('__zing/pick.js') && r.body.includes('__claude.js') && r.body.includes("script-src 'self'"))
+  await check('gzip upstream is decoded and injected', () => get('t2/gz'), (r) => r.status === 200 && !r.headers['content-encoding'] && r.body.includes('压缩') && r.body.includes('__zing/pick.js') && r.body.includes('__claude.js'))
   await check('oversized html streams through untouched', () => get('t2/big'), (r) => r.status === 200 && r.body.endsWith('END</body></html>') && !r.headers['x-preview-pick'] && r.body.length > 16 * 1024 * 1024)
   await check('non-html upstream passes through', () => get('t2/plain'), (r) => r.status === 200 && r.body === 'upstream text')
   await check('binary archive passes through', () => get('t1/data.txt'), (r) => r.status === 200 && r.body === 'plain text' && !r.headers['x-preview-pick'])
   await check('picker script is served', () => raw('/__zing/pick.js'), (r) => r.status === 200 && r.headers['content-type']?.includes('javascript') && r.body.includes('zing:picked'))
-  await check('page runtime is served', () => raw('/__zing/zing.js'), (r) => r.status === 200 && r.headers['content-type']?.includes('javascript') && r.body.includes('window.zing'))
+  await check('page runtime is served', () => raw('/__claude.js'), (r) => r.status === 200 && r.headers['content-type']?.includes('javascript') && r.body.includes('window.claude'))
   await check('bad grant is refused', () => raw(`/p/t1/${exp}.bad.${user}/page.html`), (r) => r.status === 403)
 } finally {
   gate.kill()

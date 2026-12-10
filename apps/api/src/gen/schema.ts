@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS mint_attempts (
   run INTEGER NOT NULL DEFAULT 1,
   /** The paid extra point this attempt burned, so an audit refund can give it back. */
   charged INTEGER NOT NULL DEFAULT 0,
+  charged_bound INTEGER NOT NULL DEFAULT 0,
+  charged_tradable INTEGER NOT NULL DEFAULT 0,
   plan TEXT NOT NULL,
   planned INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL DEFAULT 'running' CHECK (state IN ('running', 'assembling', 'done', 'failed')),
@@ -124,6 +126,8 @@ export function ensureGenSchema(raw: DatabaseSync): void {
   const cols = raw.prepare("PRAGMA table_info('mint_attempts')").all() as unknown as { name: string }[]
   if (!cols.some((col) => col.name === 'planned')) raw.exec('ALTER TABLE mint_attempts ADD COLUMN planned INTEGER NOT NULL DEFAULT 0')
   if (!cols.some((col) => col.name === 'charged')) raw.exec('ALTER TABLE mint_attempts ADD COLUMN charged INTEGER NOT NULL DEFAULT 0')
+  if (!cols.some((col) => col.name === 'charged_bound')) raw.exec('ALTER TABLE mint_attempts ADD COLUMN charged_bound INTEGER NOT NULL DEFAULT 0')
+  if (!cols.some((col) => col.name === 'charged_tradable')) raw.exec('ALTER TABLE mint_attempts ADD COLUMN charged_tradable INTEGER NOT NULL DEFAULT 0')
   const fileCols = raw.prepare("PRAGMA table_info('gen_files')").all() as unknown as { name: string }[]
   if (!fileCols.some((col) => col.name === 'pet_id')) raw.exec('ALTER TABLE gen_files ADD COLUMN pet_id TEXT')
   // After the column exists: on an old DB the DDL's index would run too early.

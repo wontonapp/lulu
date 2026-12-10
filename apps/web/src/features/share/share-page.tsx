@@ -1,13 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
-import { ArrowLeft, Eye } from '@/components/icons'
+import { Eye } from '@/components/icons'
 import { useState } from 'react'
-import { Link, useParams } from 'react-router'
+import { useParams } from 'react-router'
+import { Bubble, BUBBLE_MINE } from '@/features/chat/bubble'
 import { Markdown } from '@/features/markdown'
 
 import { Wordmark } from '@/components/brand'
 import { ErrorState } from '@/components/error-state'
 import { StatusLabel } from '@/components/status'
-import { Button } from '@/components/ui/button'
+import { BackButton, TopBar } from '@/components/page-header'
 import { Skeleton } from '@/components/ui/skeleton'
 import { DeliverableTile } from '@/features/chat/data-parts'
 import { PlanCard } from '@/features/chat/plan-card'
@@ -16,6 +17,7 @@ import { formatTime } from '@/lib/format'
 import { taskTitle, type Deliverable, type Message, type Task } from '@/lib/types'
 
 import { canPreview, DeliverablePreview } from './deliverable-preview'
+import { cn } from '@/lib/utils'
 
 interface SharedTask {
   task: Task
@@ -42,20 +44,13 @@ export function SharePage() {
 
   return (
     <div className="min-h-dvh">
-      <header className="sticky top-0 z-10 border-b bg-background/85 backdrop-blur">
-        <div className="mx-auto flex h-12 max-w-3xl items-center gap-3 px-4">
-          <Wordmark />
-          <span className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-            <Eye className="size-3" /> 只读
-          </span>
-          <span className="flex-1" />
-          <Button variant="ghost" size="sm" asChild>
-            <Link to="/">
-              <ArrowLeft /> 我的工作台
-            </Link>
-          </Button>
-        </div>
-      </header>
+      <TopBar>
+        <BackButton />
+        <Wordmark />
+        <span className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground">
+          <Eye className="size-3" /> 仅查看
+        </span>
+      </TopBar>
       <main className="mx-auto max-w-3xl px-4 py-8">
         {shared.isPending && (
           <div className="space-y-4">
@@ -68,7 +63,7 @@ export function SharePage() {
           <ErrorState
             error={shared.error}
             {...(shared.error && 'code' in shared.error && shared.error.code === 'not_found'
-              ? { copy: { code: 'not_found', title: '分享链接无效', hint: '链接可能已被取消，或者地址不完整。', detail: undefined } }
+              ? { copy: { code: 'not_found', title: '分享链接无效', hint: '链接可能已被关闭，或者地址不完整。', detail: undefined } }
               : {})}
             onRetry={() => void shared.refetch()}
           />
@@ -78,14 +73,14 @@ export function SharePage() {
             <div className="space-y-2">
               <h1 className="text-2xl font-semibold tracking-tight">{taskTitle(shared.data.task)}</h1>
               <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-                <StatusLabel status={shared.data.task.status} />
-                {ownerName(shared.data.owner) && <span>{ownerName(shared.data.owner)} 的任务</span>}
+                <StatusLabel status={shared.data.task.status} errorCategory={typeof shared.data.task.error === 'object' ? shared.data.task.error?.category : null} />
+                {ownerName(shared.data.owner) && <span>{ownerName(shared.data.owner)} 的对话</span>}
                 <span>{formatTime(shared.data.task.createdAt)}</span>
               </div>
             </div>
             {(shared.data.deliverables?.length ?? 0) > 0 && (
               <section className="space-y-2">
-                <h2 className="text-sm font-medium">交付物</h2>
+                <h2 className="text-sm font-medium">文件</h2>
                 <div className="grid gap-2 sm:grid-cols-2">
                   {shared.data.deliverables!.map((d) => (
                     <DeliverableTile key={d.id ?? d.path} deliverable={d} token={token} {...(canPreview(d) ? { onPreview: () => setPreviewing(d) } : {})} />
@@ -101,7 +96,7 @@ export function SharePage() {
               {(shared.data.messages ?? []).map((message) =>
                 message.role === 'user' ? (
                   <div key={message.id} className="flex justify-end">
-                    <div className="max-w-[85%] rounded-xl rounded-br-[4px] bg-secondary px-3.5 py-2 text-[0.94rem] whitespace-pre-wrap">{message.text}</div>
+                    <Bubble className={cn(BUBBLE_MINE, 'max-w-[85%] whitespace-pre-wrap')}>{message.text}</Bubble>
                   </div>
                 ) : (
                   <div key={message.id}>
@@ -111,7 +106,7 @@ export function SharePage() {
                   </div>
                 ),
               )}
-              {(shared.data.messages ?? []).length === 0 && <p className="text-sm text-muted-foreground">这个任务还没有对话内容。</p>}
+              {(shared.data.messages ?? []).length === 0 && <p className="text-sm text-muted-foreground">这个对话还没有内容。</p>}
             </section>
           </article>
         )}

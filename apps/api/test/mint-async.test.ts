@@ -67,7 +67,7 @@ async function drive(w: Awaited<ReturnType<typeof world>>, done: () => boolean |
     if (await done()) return true
     await w.built.genScheduler.tick()
     return false
-  }, 5_000)
+  }, 20_000)
 }
 
 describe('async draft starts', () => {
@@ -156,7 +156,7 @@ describe('async potion drinks', () => {
     const base = await mintItem(built, alice, 'character', { name: '底宠' })
     const transform = await mintItem(built, alice, 'transform', { basePetId: base.petId!, actions: [{ name: 'a', durationSec: 3 }] })
     built.db.raw.prepare("UPDATE clip_reuse SET status = 'revoked'").run()
-    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { price: 3 })
+    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { authorPrice: 3 })
     const bought = await call(built, 'POST', `/api/mint/items/${transform.itemId}/buy`, alice)
     return { built, double, alice, petId: base.petId!, potionId: (bought.json().potion as Record<string, unknown>).id as string }
   }

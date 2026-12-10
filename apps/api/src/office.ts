@@ -38,7 +38,7 @@ export async function sniffOffice(file: string): Promise<'ok' | 'bad' | 'unknown
   return 'bad'
 }
 
-/** Convert an Office/PDF file to plain text through sandboxd's isolated converter. */
-export async function officeText(file: string, url: string, key: string): Promise<string> {
-  return withOffice(() => convertOfficeText(url, key, file))
+/** Convert an Office/PDF file to plain text through the Gotenberg converter. */
+export async function officeText(file: string, url: string): Promise<string> {
+  return withOffice(() => convertOfficeText(url, file))
 }

@@ -1,7 +1,7 @@
 import { MessagesSquare } from '@/components/icons'
 import type { ReactNode } from 'react'
 
-import { MobileTabs } from '@/features/agents/shell'
+import { useOverlayHistory } from '@/lib/overlay-history'
 import { cn } from '@/lib/utils'
 
 /**
@@ -13,26 +13,27 @@ export function WorkspaceMobile({
   computer,
   tab,
   onTab,
-  active,
 }: {
   chat: ReactNode
   computer: ReactNode
   tab: 'tasks' | 'chat' | 'computer' | 'pets'
   onTab: (tab: 'tasks' | 'chat' | 'computer' | 'pets') => void
-  active: 'chat' | 'me'
 }) {
+  // The computer view covers the chat like a page, so it takes a history entry.
+  const overlay = useOverlayHistory(tab === 'computer', () => onTab('chat'))
   return (
     <div className="flex h-dvh flex-col">
-      <div className="min-h-0 flex-1 overflow-hidden">
-        <div className={cn('h-full overflow-hidden', tab !== 'chat' && 'hidden')}>{chat}</div>
-        <div className={cn('h-full overflow-hidden', tab !== 'computer' && 'hidden')}>{computer}</div>
+      <div className="min-h-0 flex-1">
+        <div className={cn('h-full', tab !== 'chat' && 'hidden')}>{chat}</div>
+        {/* The computer is a tool of the screen's size that scrolls inside itself, not with the page. */}
+        <div className={cn('h-[100dvh] overflow-hidden', tab !== 'computer' && 'hidden')}>{computer}</div>
       </div>
-      <MobileTabs active={active} />
       {tab === 'computer' && (
         <button
           type="button"
           className="fixed right-3 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] z-20 flex h-9 items-center gap-1.5 rounded-full border bg-card px-3 text-xs shadow-sm"
-          onClick={() => onTab('chat')}
+          onClick={overlay.close}
+          data-back
         >
           <MessagesSquare className="size-3.5" /> 回对话
         </button>

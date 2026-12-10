@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 
 
-import { ANALYTICS_EVENTS } from '@cellar/shared'
+import { ANALYTICS_EVENTS, type VariantResult } from '@cellar/shared'
 
 import type { Db } from '../db.js'
 import { HttpError } from '../tasks.js'
@@ -42,20 +42,6 @@ interface VariantRow {
 interface CacheEntry {
   experiment: ExperimentRow
   variants: VariantRow[]
-}
-
-export interface VariantResult {
-  name: string
-  weight: number
-  exposed: number
-  converters: number
-  rate: number
-  rateCi95: [number, number]
-  lift: number | null
-  ci95: [number, number]
-  pValue: number
-  winProbability: number
-  guardrails: { key: string; value: number; ratio: number }[]
 }
 
 export interface ExperimentResults {

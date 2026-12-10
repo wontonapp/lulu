@@ -33,7 +33,7 @@ describe('transforms', () => {
     const detail = (await call(built, 'GET', `/api/mint/items/${transform.itemId}`, alice)).json().item as Record<string, unknown>
     expect(detail).toMatchObject({ kind: 'transform', issued: 1, showcasePet: baseId, platformFee: 1 })
 
-    const listed = await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { price: 6 })
+    const listed = await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { authorPrice: 6 })
     expect(listed.statusCode, listed.body).toBe(200)
     const bought = await call(built, 'POST', `/api/mint/items/${transform.itemId}/buy`, alice)
     expect(bought.statusCode, bought.body).toBe(201)
@@ -108,7 +108,7 @@ describe('transforms', () => {
     await grant(built, adminCookie, aliceId, 300)
     const base = await mintItem(built, alice, 'character', { name: '底宠' })
     const transform = await mintItem(built, alice, 'transform', { basePetId: base.petId!, actions: [{ name: 'a', durationSec: 3 }] })
-    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { price: 4 })
+    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { authorPrice: 4 })
     const bought = await call(built, 'POST', `/api/mint/items/${transform.itemId}/buy`, alice)
     const pet = await mintItem(built, alice, 'character', { name: '另一个' })
     const potionId = (bought.json().potion as Record<string, unknown>).id as string
@@ -121,7 +121,7 @@ describe('transforms', () => {
     const { built, alice } = await setup([false, false])
     const base = await mintItem(built, alice, 'character', { name: '底宠' })
     const transform = await mintItem(built, alice, 'transform', { basePetId: base.petId!, actions: [{ name: 'a', durationSec: 3 }] })
-    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { price: 4 })
+    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { authorPrice: 4 })
     const bought = await call(built, 'POST', `/api/mint/items/${transform.itemId}/buy`, alice)
     const potionId = (bought.json().potion as Record<string, unknown>).id as string
     built.db.raw.prepare("UPDATE clip_reuse SET status = 'revoked'").run()
@@ -136,7 +136,7 @@ describe('transforms', () => {
     const { built, adminCookie, alice } = await setup([true])
     const base = await mintItem(built, alice, 'character', { name: '底宠' })
     const transform = await mintItem(built, alice, 'transform', { basePetId: base.petId!, actions: [{ name: 'a', durationSec: 3 }] })
-    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { price: 4 })
+    await call(built, 'POST', `/api/mint/items/${transform.itemId}/list`, alice, { authorPrice: 4 })
     const bought = await call(built, 'POST', `/api/mint/items/${transform.itemId}/buy`, alice)
     const pet = await mintItem(built, alice, 'character', { name: '另一个' })
     const potionId = (bought.json().potion as Record<string, unknown>).id as string

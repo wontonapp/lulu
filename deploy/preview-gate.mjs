@@ -60,19 +60,16 @@ const CFG = {
   root: path.resolve(process.env.ARTIFACT_ROOT ?? path.join(projectRoot, 'data', 'artifacts')),
   mapFile: path.resolve(process.env.PREVIEW_MAP ?? path.join(projectRoot, 'data', 'previews.json')),
   keyFile: path.resolve(process.env.PREVIEW_SECRET_FILE ?? path.join(projectRoot, 'secrets', 'preview.key')),
-  pickFile: path.resolve(process.env.GATE_PICK_FILE ?? path.join(projectRoot, 'deploy', 'zing', 'pick.js')),
-  zingFile: path.resolve(process.env.GATE_ZING_FILE ?? path.join(projectRoot, 'deploy', 'zing', 'zing.js')),
+  pickFile: path.resolve(process.env.GATE_PICK_FILE ?? path.join(projectRoot, 'deploy', 'claude', 'pick.js')),
+  claudeFile: path.resolve(process.env.GATE_CLAUDE_FILE ?? path.join(projectRoot, 'deploy', 'claude', 'claude.js')),
+  blobRoot: path.resolve(process.env.ARTIFACT_BLOB_ROOT ?? path.join(process.env.ARTIFACT_ROOT ?? path.join(projectRoot, 'data', 'artifacts'), 'blobs')),
   ttl: int(process.env.PREVIEW_TTL, 3600),
   clockSkew: int(process.env.PREVIEW_CLOCK_SKEW, 60),
   upstreamTimeout: int(process.env.PREVIEW_UPSTREAM_TIMEOUT_MS, 10_000),
 };
 
-const COOKIE = 'atelier_preview';
-// The main app's cookies are host-only on the app name; a preview on the same
-// host (IP:3025) must not shadow them, so its upstream may not set them.
-const APP_COOKIES = new Set(['atelier.session_token', '__host-atelier.session_token']);
 const PICK_PATH = '/__zing/pick.js';
-const ZING_PATH = '/__zing/zing.js';
+const CLAUDE_PATH = '/__claude.js';
 const PICK_TAG = `<script src="${PICK_PATH}" defer data-parents="`;
 const HTML_CAP = 16 * 1024 * 1024;
 const parentsAttr = () => CFG.frameAncestors.join(' ').replaceAll('&', '&amp;').replaceAll('"', '&quot;');
@@ -84,7 +81,7 @@ const STORAGE_SHIM = `<script>(function(){try{window.localStorage.length}catch(e
 
 /** Injects the storage shim, picker and page runtime; oversized documents stay untouched. */
 function injectScripts(html) {
-  const tags = `${STORAGE_SHIM}${PICK_TAG}${parentsAttr()}"></script><script src="${ZING_PATH}" defer></script>`;
+  const tags = `${STORAGE_SHIM}${PICK_TAG}${parentsAttr()}"></script><script src="${CLAUDE_PATH}"></script>`;
   if (html.length > HTML_CAP) return html;
   const head = /<head(?:\s[^>]*)?>/i.exec(html);
   if (head) {
@@ -123,13 +120,16 @@ const MIME = {
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.zip': 'application/zip',
   '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
 };
-const FRAME_CSP = `frame-ancestors ${CFG.frameAncestors.join(' ')}`;
+// Every document gets an opaque origin, including binary/error/redirect responses.
+const FRAME_CSP = `sandbox; default-src 'none'; frame-ancestors ${CFG.frameAncestors.join(' ')}`;
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
+  // Pages are opaque origins; their own fetches of page files and assets carry `origin: null`.
+  'Access-Control-Allow-Origin': '*',
 };
-// Content types that can execute script get the full sandbox policy; the rest
-// only need framing control (nosniff keeps the browser from upgrading them).
+// Scriptable documents get the usable preview policy; every other document
+// still gets the opaque-origin sandbox above.
 const SCRIPTABLE = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/xml', 'text/xml']);
 const scriptable = (type) => SCRIPTABLE.has(type.split(';')[0].trim().toLowerCase());
 const cspFor = (type, origins) => (scriptable(type) ? previewCsp(CFG.frameAncestors, origins) : FRAME_CSP);
@@ -246,11 +246,17 @@ async function serveUpstream(req, res, target, normPath, search, origins) {
       timeout: CFG.upstreamTimeout,
     },
     (upRes) => {
-      const headers = { ...SECURITY_HEADERS };
+      const headers = {};
       for (const [k, v] of Object.entries(upRes.headers)) {
-        if (['connection', 'transfer-encoding', 'keep-alive', 'content-security-policy', 'x-frame-options'].includes(k)) continue;
+        if ([
+          'connection', 'transfer-encoding', 'keep-alive', 'content-security-policy', 'x-frame-options',
+          'set-cookie', 'x-preview-cookie', 'access-control-allow-credentials',
+          'x-content-type-options', 'referrer-policy', 'access-control-allow-origin',
+        ].includes(k)) continue;
         headers[k] = v;
       }
+      // Upstream may only add headers; the gate's values win and never duplicate.
+      Object.assign(headers, SECURITY_HEADERS);
       const type = String(upRes.headers['content-type'] ?? '');
       headers['Content-Security-Policy'] = cspFor(type, origins);
       const isHtml = type.toLowerCase().includes('text/html');
@@ -364,6 +370,29 @@ async function serveDisk(req, res, taskId, root, normPath, origins) {
   createReadStream(real).on('error', () => res.destroy()).pipe(res);
 }
 
+/** `/_blob/<id>`: a page asset, served from the content-addressed store beside the task archives. */
+async function serveBlob(req, res, id) {
+  if (!/^[a-f0-9]{32}$/.test(id)) return deny(res, 404, 'blob', 'no such asset\n');
+  const file = path.join(CFG.blobRoot, id.slice(0, 2), id);
+  const st = await stat(file).catch(() => null);
+  if (!st?.isFile()) return deny(res, 404, 'blob', 'no such asset\n');
+  const meta = await readFile(`${file}.json`, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null);
+  const type = typeof meta?.type === 'string' ? meta.type : 'application/octet-stream';
+  const headers = {
+    ...SECURITY_HEADERS,
+    // An asset is shown through <img>/url(), never run: no scripts even for SVG.
+    'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+    'Content-Type': type,
+    'Content-Length': st.size,
+    'Cache-Control': 'private, max-age=300',
+    'Last-Modified': st.mtime.toUTCString(),
+  };
+  if (typeof meta?.name === 'string') headers['Content-Disposition'] = `inline; filename*=UTF-8''${encodeURIComponent(meta.name)}`;
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') return res.end();
+  createReadStream(file).on('error', () => res.destroy()).pipe(res);
+}
+
 function log(entry) {
   process.stdout.write(`${JSON.stringify({ t: new Date().toISOString(), ...entry })}\n`);
 }
@@ -381,16 +410,23 @@ async function handle(req, res) {
       }
     }
 
-    if (req.url === PICK_PATH || req.url === ZING_PATH) {
-      const file = req.url === PICK_PATH ? CFG.pickFile : CFG.zingFile;
+    if (req.url === PICK_PATH || req.url === CLAUDE_PATH) {
+      const file = req.url === PICK_PATH ? CFG.pickFile : CFG.claudeFile;
       const body = await readFile(file).catch(() => null);
-      if (!body) return deny(res, 404, req.url === PICK_PATH ? 'pick' : 'zing', 'script missing\n');
+      if (!body) return deny(res, 404, req.url === PICK_PATH ? 'pick' : 'claude', 'script missing\n');
       return send(res, 200, body, {
         'Content-Type': 'text/javascript; charset=utf-8',
         'Content-Length': body.length,
         'Cache-Control': 'public, max-age=300',
         'Access-Control-Allow-Origin': '*',
       });
+    }
+
+    const blob = /^\/_blob\/([^/]+)$/.exec(new URL(req.url ?? '/', 'http://preview.invalid').pathname);
+    if (blob) {
+      if (!CFG.pathHosts.includes(host)) return deny(res, 404, 'host', 'unknown preview host\n');
+      if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 405, 'method', 'method not allowed\n', { Allow: 'GET, HEAD' });
+      return serveBlob(req, res, blob[1]);
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {

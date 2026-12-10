@@ -3,8 +3,10 @@ import { useState } from 'react'
 import { Link, useParams } from 'react-router'
 
 import { Mark } from '@/components/brand'
+import { BackButton } from '@/components/page-header'
 import { Button } from '@/components/ui/button'
 
+import { useMe } from '@/features/auth/session'
 import { PageShell } from '@/features/pages/page-shell'
 import { useSharedPage } from '@/features/pages/data'
 import { PageLoading } from '@/components/step-eyes'
@@ -13,6 +15,7 @@ import { PageLoading } from '@/components/step-eyes'
 export function SharePage() {
   const { token } = useParams()
   const shared = useSharedPage(token)
+  const me = useMe()
   const [permissions, setPermissions] = useState(false)
 
   if (shared.isPending) {
@@ -26,12 +29,15 @@ export function SharePage() {
 
   if (shared.isError || shared.data?.closed) {
     return (
-      <div className="flex min-h-dvh flex-col items-center justify-center gap-3 px-6 text-center">
-        <LinkOff className="size-8 text-muted-foreground" />
-        <p className="text-sm font-medium">这个分享已关闭</p>
-        <Link to="/" className="text-xs text-muted-foreground underline-offset-4 hover:underline">
-          去噜噜
-        </Link>
+      <div className="flex min-h-dvh flex-col">
+        <Header />
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+          <LinkOff className="size-8 text-muted-foreground" />
+          <p className="text-sm font-medium">已停止分享</p>
+          <Link to="/" className="text-xs text-muted-foreground underline-offset-4 hover:underline">
+            去噜噜
+          </Link>
+        </div>
       </div>
     )
   }
@@ -41,13 +47,16 @@ export function SharePage() {
     <div className="flex min-h-dvh flex-col">
       <Header title={page.title} author={page.author} onPermissions={() => setPermissions(true)} />
       <PageShell
-        bare
         permissionsOpen={permissions}
         onPermissionsOpenChange={setPermissions}
         pageId={page.id}
+        version={page.version}
         url={url}
         title={page.title}
         capabilities={page.capabilities}
+        viewer={page.viewer}
+        me={{ id: me.data?.id ?? '', name: me.data?.displayName || me.data?.username || '' }}
+        onArtifact={() => void shared.refetch()}
         onUrlStale={() => void shared.refetch()}
       />
     </div>
@@ -56,7 +65,8 @@ export function SharePage() {
 
 function Header({ title, author, onPermissions }: { title?: string; author?: string; onPermissions?: () => void }) {
   return (
-    <header className="flex h-12 shrink-0 items-center gap-2 border-b bg-card px-3">
+    <header className="flex h-(--bar) shrink-0 items-center gap-2 pr-3 pl-1.5">
+      <BackButton />
       <Globe className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
         <div className="truncate text-sm font-medium">{title ?? '网页'}</div>
@@ -67,9 +77,9 @@ function Header({ title, author, onPermissions }: { title?: string; author?: str
           <ShieldQuestionMark className="size-3.5" /> 权限
         </Button>
       )}
-      <Link to="/" className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+      <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
         <Mark className="size-5 rounded-md" /> 噜噜
-      </Link>
+      </span>
     </header>
   )
 }

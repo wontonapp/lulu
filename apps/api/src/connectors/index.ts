@@ -5,6 +5,7 @@ import { OfficialAdapter } from './adapters/official.js'
 import { SkillsAdapter } from './adapters/skills.js'
 import { PluginsAdapter } from './adapters/plugins.js'
 import { SourceHttp } from './adapters/http.js'
+import { SkillRepoAdapter } from './adapters/skill-repo.js'
 import type { SourceAdapter, SyncState } from './adapters/types.js'
 import { ConnectorError, type IndexItem, type InstallSpec } from './types.js'
 
@@ -32,9 +33,11 @@ export interface MarketPage {
   items: IndexItem[]
   nextCursor: string | null
   syncing: boolean
+  /** Per-source live-search failures for cold caches. */
+  errors?: Record<string, string>
 }
 
-export type IndexConfig = { pushProxy: string }
+export type IndexConfig = { proxy?: string; allowPrivate?: boolean }
 
 /**
  * Shared market cache. Sync is request-driven: a search only starts a pull
@@ -44,16 +47,19 @@ export class ConnectorIndex {
   readonly #db: DatabaseSync
   readonly #adapters: Map<string, SourceAdapter>
   readonly #running = new Set<string>()
+  readonly #liveSearches = new Map<string, Promise<{ items: IndexItem[]; error: string | null }>>()
   readonly #http: SourceHttp
   #closed = false
 
   constructor(db: DatabaseSync, config: IndexConfig) {
     this.#db = db
-    this.#http = new SourceHttp(config.pushProxy)
+    this.#http = new SourceHttp(config)
     this.#adapters = new Map<string, SourceAdapter>([
       ['mcp-official', new OfficialAdapter(this.#http)],
       ['mcp-github', new GithubAdapter(this.#http)],
       ['skill-anthropic', new SkillsAdapter(this.#http)],
+      ['skill-community', new SkillRepoAdapter(this.#http, { id: 'skill-community', repo: 'beginwithu/agent-skills', manifest: '.claude-plugin/marketplace.json', license: 'MIT' })],
+      ['skill-superpowers', new SkillRepoAdapter(this.#http, { id: 'skill-superpowers', repo: 'obra/superpowers', license: 'MIT' })],
       ['plugin-claude', new PluginsAdapter(this.#http, { id: 'plugin-claude', repo: 'anthropics/claude-plugins-official', listing: '.claude-plugin/marketplace.json' })],
       ['plugin-codex', new PluginsAdapter(this.#http, { id: 'plugin-codex', repo: 'openai/plugins', listing: '.agents/plugins/marketplace.json' })],
     ])
@@ -80,6 +86,8 @@ export class ConnectorIndex {
     if (source && wanted.length === 0) throw new ConnectorError('connect_failed', `没有这个来源：${source}`)
     let syncing = false
     for (const adapter of wanted) if (this.#maybeSync(adapter)) syncing = true
+    // A finished live search does not mean the background pull is done.
+    const pulling = syncing
 
     const filters: string[] = []
     const params: (string | number)[] = []
@@ -101,13 +109,27 @@ export class ConnectorIndex {
     let rows = this.#db
       .prepare(`SELECT * FROM connector_index ${where} ORDER BY source, ref LIMIT ?`)
       .all(...params, limit + 1) as unknown as Row[]
+    const errors: Record<string, string> = {}
     if (rows.length === 0 && !cursor && text.length >= 3) {
       const signal = AbortSignal.timeout(20_000)
       for (const adapter of wanted) {
         if (!adapter.search) continue
         try {
-          this.#write(adapter.id, await adapter.search(text, signal))
-          syncing = false
+          const key = `${adapter.id}:${text.toLowerCase()}`
+          let live = this.#liveSearches.get(key)
+          if (!live) {
+            const { promise, resolve } = Promise.withResolvers<{ items: IndexItem[]; error: string | null }>()
+            this.#liveSearches.set(key, promise)
+            live = promise
+            void Promise.resolve()
+              .then(() => adapter.search!(text, signal))
+              .then((items) => resolve({ items, error: null }))
+              .catch((error: unknown) => resolve({ items: [], error: error instanceof Error ? error.message : String(error) }))
+              .finally(() => this.#liveSearches.delete(key))
+          }
+          const liveResult = await live
+          if (liveResult.error) errors[adapter.id] = liveResult.error.slice(0, 300)
+          this.#write(adapter.id, liveResult.items)
         } catch {
           // A failed live search still returns the (possibly empty) local page.
         }
@@ -122,7 +144,8 @@ export class ConnectorIndex {
     return {
       items: page.map((row) => this.#view(row)),
       nextCursor: more && last ? encodeCursor(last.source, last.ref) : null,
-      syncing,
+      syncing: syncing || pulling,
+      ...(Object.keys(errors).length > 0 ? { errors } : {}),
     }
   }
 
@@ -200,6 +223,7 @@ export class ConnectorIndex {
   }
 
   #write(source: string, entries: IndexItem[]): void {
+    const https = (value: string): string => (/^https:\/\//.test(value) ? value : '')
     if (this.#closed) return
     const upsert = this.#db.prepare(
       `INSERT INTO connector_index
@@ -216,22 +240,27 @@ export class ConnectorIndex {
         drop.run(source, entry.ref)
         continue
       }
-      upsert.run(
-        source,
-        entry.ref,
-        entry.title,
-        entry.subtitle,
-        entry.description,
-        entry.publisher,
-        entry.verified ? 1 : 0,
-        entry.license,
-        entry.repoUrl,
-        entry.docsUrl,
-        entry.iconUrl,
-        entry.version,
-        JSON.stringify(entry.payload),
-        Date.now(),
-      )
+      try {
+        if (entry.ref === '' || Buffer.byteLength(entry.ref) > 256) continue
+        upsert.run(
+          source,
+          entry.ref,
+          entry.title.slice(0, 160),
+          entry.subtitle.slice(0, 240),
+          entry.description.slice(0, 2_000),
+          entry.publisher,
+          entry.verified ? 1 : 0,
+          entry.license,
+          https(entry.repoUrl),
+          https(entry.docsUrl),
+          https(entry.iconUrl),
+          entry.version,
+          JSON.stringify(entry.payload).slice(0, 64 * 1024),
+          Date.now(),
+        )
+      } catch {
+        continue
+      }
     }
   }
 

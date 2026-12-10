@@ -1,0 +1,391 @@
+[
+ {
+  "id": "ad-creative",
+  "keywords": [
+   "广告",
+   "投放"
+  ],
+  "line": "写广告文案和投放素材：搜索广告标题、Meta、LinkedIn、TikTok 的变体，卡平台字数和政策。长文用 article-writing。"
+ },
+ {
+  "id": "agent-designer",
+  "keywords": [
+   "agent"
+  ],
+  "line": "设计多 Agent 系统（主管、蜂群、流水线）和工具 schema，从运行日志找瓶颈。"
+ },
+ {
+  "id": "ai-seo",
+  "keywords": [
+   "AI 搜索",
+   "引用"
+  ],
+  "line": "想让 AI 搜索（ChatGPT、Perplexity、AI 摘要）引用和推荐你的内容，或问 llms.txt 有没有用。传统 SEO 用 programmatic-seo。"
+ },
+ {
+  "id": "analytics",
+  "keywords": [
+   "埋点",
+   "统计"
+  ],
+  "line": "搭或审数据分析：埋点方案、事件命名、指标口径、GA4、GTM、Mixpanel、PostHog、UTM。"
+ },
+ {
+  "id": "api-design",
+  "keywords": [
+   "接口",
+   "REST"
+  ],
+  "line": "设计或评审 REST 接口：资源命名、状态码、分页、过滤、错误体、版本和限流。"
+ },
+ {
+  "id": "article-writing",
+  "keywords": [
+   "文章",
+   "公众号"
+  ],
+  "line": "写长文：公众号文章、博客、指南、教程、newsletter，要有自己的口吻和结构。短文案用 copywriting。"
+ },
+ {
+  "id": "cold-email",
+  "keywords": [
+   "开发信"
+  ],
+  "line": "给没订阅过的陌生人写开发信、外联邮件和跟进序列，控制长度和进垃圾箱的风险。"
+ },
+ {
+  "id": "copy-editing",
+  "keywords": [
+   "润色"
+  ],
+  "line": "改和润色已有文案：缩短、修病句、去 AI 腔、统一口吻。从零写用 copywriting。"
+ },
+ {
+  "id": "copywriting",
+  "keywords": [
+   "文案",
+   "广告语",
+   "投放"
+  ],
+  "line": "写投放和页面上的短句、短文案：标题、标语、行动按钮、落地页、价格页、关于页。长文用 article-writing。"
+ },
+ {
+  "id": "customer-research",
+  "keywords": [
+   "访谈",
+   "问卷"
+  ],
+  "line": "整理用户访谈、问卷、评价和反馈，提炼画像和需求，判断能得出什么结论。"
+ },
+ {
+  "id": "database-designer",
+  "keywords": [
+   "数据库",
+   "表结构"
+  ],
+  "line": "设计数据库结构：表、关系、索引、范式、SQL 还是 NoSQL、迁移方案。"
+ },
+ {
+  "id": "deep-research",
+  "keywords": [
+   "调研"
+  ],
+  "line": "对一个题目做深度调研，跨多个网页找资料，出带行内引用和把握程度的报告。"
+ },
+ {
+  "id": "demo-video",
+  "keywords": [
+   "演示视频"
+  ],
+  "line": "用截图或场景描述做产品演示视频、走查、功能展示或 GIF。代码渲染动画用 remotion-video-creation。"
+ },
+ {
+  "id": "design-qa",
+  "keywords": [
+   "界面检查"
+  ],
+  "line": "上线前检查界面成品：点了没反应的控件、占位文字、焦点环、空状态、窄屏溢出。"
+ },
+ {
+  "id": "docker-compose-patterns",
+  "keywords": [
+   "compose"
+  ],
+  "line": "写、改、排查 Docker Compose：多服务编排、加数据库、连网络和卷、本地开发栈。"
+ },
+ {
+  "id": "email-sequence",
+  "keywords": [
+   "培育邮件"
+  ],
+  "line": "写培育、引导、欢迎、召回邮件序列，排时间和触发条件。一次性外联用 cold-email。"
+ },
+ {
+  "id": "email-template-builder",
+  "keywords": [
+   "邮件模板"
+  ],
+  "line": "做事务性邮件模板：注册成功、找回密码这类，接 Resend、Postmark、SES，含预览、多语言、深色模式。"
+ },
+ {
+  "id": "experiment-designer",
+  "keywords": [
+   "AB 实验"
+  ],
+  "line": "设计 A/B 实验和产品试验：假设、样本量、优先级、怎么读结果。"
+ },
+ {
+  "id": "helm-charts",
+  "keywords": [
+   "helm",
+   "k8s"
+  ],
+  "line": "写和管理 Kubernetes 的 Helm chart：模板、values、发布、仓库。"
+ },
+ {
+  "id": "latex-posters",
+  "keywords": [
+   "学术海报",
+   "LaTeX"
+  ],
+  "line": "用 LaTeX 排学术海报（beamerposter、tikzposter），多栏、插图、编译和 PDF 预检。pptx 海报用 pptx-posters。"
+ },
+ {
+  "id": "local-seo-manager",
+  "keywords": [
+   "本地商家",
+   "地图"
+  ],
+  "line": "本地商家的 Google 商家资料、地图排名、服务区域页、评价回复、NAP 一致性。"
+ },
+ {
+  "id": "market-research",
+  "keywords": [
+   "市场调研",
+   "竞品"
+  ],
+  "line": "做市场调研和竞品对比、行业扫描、投资尽调，要出处，结论服务决策。单篇资料总结用 research-summarizer。"
+ },
+ {
+  "id": "programmatic-seo",
+  "keywords": [
+   "批量落地页"
+  ],
+  "line": "用模板加数据批量生成 SEO 落地页，比如各城市、各集成、对比页，防薄内容惩罚。"
+ },
+ {
+  "id": "remotion-video-creation",
+  "keywords": [
+   "Remotion",
+   "React 视频"
+  ],
+  "line": "用 React 和 Remotion 做视频：动画、音频、字幕、图表、转场。"
+ },
+ {
+  "id": "pdf",
+  "keywords": [
+   "PDF"
+  ],
+  "line": "Use this skill whenever the user wants to do anything with PDF files: reading or extracting text/tables, combining or merging, splitting, rotating pages, adding watermarks, filling forms, encrypting."
+ },
+ {
+  "id": "fal-video-generation",
+  "keywords": [
+   "fal",
+   "空镜"
+  ],
+  "line": "Video Generation, Animation, Audio & 3D. Generate video clips or b-roll with hosted models; not code-rendered animation."
+ },
+ {
+  "id": "pptx",
+  "keywords": [
+   "PPT",
+   "幻灯片",
+   "演示"
+  ],
+  "line": "做或改 PowerPoint 演示文稿（PPT）：新建幻灯片、套模板、加备注、拆分合并、提取文字；开会、会上放映也用它。做网页版幻灯片用 frontend-slides；学术海报用 pptx-posters。"
+ },
+ {
+  "id": "pptx-posters",
+  "keywords": [
+   "海报",
+   "打印"
+  ],
+  "line": "做或审学术会议海报，最终要能打印的 pptx 文件，管页边距、字体、可访问性和出处。普通演示稿用 pptx；LaTeX 海报用 latex-posters。"
+ },
+ {
+  "id": "docx",
+  "keywords": [
+   "Word",
+   "文档"
+  ],
+  "line": "做或改 Word 文档（doc、docx）：新建、改格式、批注、提取内容。报告要排版打印可以用 docx 再导出；PDF 操作见 pdf。"
+ },
+ {
+  "id": "canvas-design",
+  "keywords": [
+   "视觉设计",
+   "配色"
+  ],
+  "line": "做视觉设计稿：配色、版式、海报和封面构图、字体搭配，给网页或印刷前的成品视觉。"
+ },
+ {
+  "id": "frontend-design",
+  "keywords": [
+   "网页设计",
+   "落地页"
+  ],
+  "line": "做网页或界面的视觉与交互：落地页、产品页、组件样式、响应式布局。做演示稿用 frontend-slides。"
+ },
+ {
+  "id": "frontend-slides",
+  "keywords": [
+   "网页版幻灯片",
+   "演示"
+  ],
+  "line": "用网页做产品介绍或演示稿，可以左右滑动、发链接、全屏放映。要 pptx 文件用 pptx。"
+ },
+ {
+  "id": "baoyu-cover-image",
+  "keywords": [
+   "封面图"
+  ],
+  "line": "给文章或视频做一张封面图：定风格、配色、画幅，16:9、2.35:1 和方图都行。普通配图用 baoyu-article-illustrator。"
+ },
+ {
+  "id": "baoyu-article-illustrator",
+  "keywords": [
+   "配图",
+   "插图"
+  ],
+  "line": "给文章正文配插图，按段落内容出图。封面用 baoyu-cover-image；信息图用 baoyu-infographic。"
+ },
+ {
+  "id": "baoyu-diagram",
+  "keywords": [
+   "示意图",
+   "流程图"
+  ],
+  "line": "画技术或概念示意图：系统结构、流程图、数据流、组件关系、网络拓扑。数据信息图用 baoyu-infographic。"
+ },
+ {
+  "id": "baoyu-infographic",
+  "keywords": [
+   "信息图"
+  ],
+  "line": "做信息图：把一段资料变成一页带图标、数字和分区的长图或横图。普通插图用 baoyu-article-illustrator。"
+ },
+ {
+  "id": "baoyu-slide-deck",
+  "keywords": [
+   "图片演示稿",
+   "演示"
+  ],
+  "line": "用图片拼出一套演示稿，适合发布会和宣传，不太讲究可编辑。要改文字的用 pptx。"
+ },
+ {
+  "id": "baoyu-translate",
+  "keywords": [
+   "翻译",
+   "翻成"
+  ],
+  "line": "把一段中文或外文翻译（翻成）成另一种语言，保留原格式和术语。只中英互换的短句随手翻也行。"
+ },
+ {
+  "id": "baoyu-markdown-to-html",
+  "keywords": [
+   "Markdown",
+   "网页"
+  ],
+  "line": "把 Markdown 排成好看的网页 HTML，带样式和目录。长文写作先用 article-writing。"
+ },
+ {
+  "id": "scientific-writing",
+  "keywords": [
+   "论文",
+   "科研写作"
+  ],
+  "line": "写或改科研论文和报告：方法、结果、讨论、参考文献、投稿材料，管证据出处和格式规范。"
+ },
+ {
+  "id": "scientific-slides",
+  "keywords": [
+   "答辩",
+   "科研幻灯片",
+   "演示"
+  ],
+  "line": "做科研报告或答辩用的幻灯片，管结构、版式和讲述节奏。学术海报用 pptx-posters。"
+ },
+ {
+  "id": "doc-coauthoring",
+  "keywords": [
+   "一起写文档"
+  ],
+  "line": "和用户一起起草文档：先问清结构，再一段段写、一轮轮改。一次成稿的短文用 article-writing。"
+ },
+ {
+  "id": "product-discovery",
+  "keywords": [
+   "验证点子"
+  ],
+  "line": "验证产品点子值不值得做：列假设、安排验证、找问题与方案的匹配。具体实验设计用 experiment-designer。"
+ },
+ {
+  "id": "pr-writer",
+  "keywords": [
+   "PR",
+   "变更说明"
+  ],
+  "line": "写 GitHub Pull Request 标题和说明，按改动生成规范的变更、验证和风险描述。"
+ },
+ {
+  "id": "debugging-and-error-recovery",
+  "keywords": [
+   "排错",
+   "报错"
+  ],
+  "line": "排查报错和失败：复现、二分、读日志、定位根因、写恢复步骤。写方案用 writing-plans。"
+ },
+ {
+  "id": "writing-plans",
+  "keywords": [
+   "计划",
+   "方案"
+  ],
+  "line": "动手写代码前，把多步任务的方案写成计划：步骤、风险、验收。写 PR 说明用 pr-writer。"
+ },
+ {
+  "id": "research-summarizer",
+  "keywords": [
+   "总结",
+   "摘要"
+  ],
+  "line": "把论文、长文、报告总结成摘要，或对比多份资料、把引用抽出来。深度调研用 deep-research。"
+ },
+ {
+  "id": "xlsx",
+  "keywords": [
+   "Excel",
+   "表格",
+   "数据表"
+  ],
+  "line": "做或改 Excel 表格（xlsx、csv）：新建、公式、透视、清洗重复行、加统计列。"
+ },
+ {
+  "id": "manim-video",
+  "keywords": [
+   "讲解动画",
+   "Manim"
+  ],
+  "line": "用 Manim 做讲解动画：数学、图表、系统示意、原理拆解。真人出镜脚本用 demo-video。"
+ },
+ {
+  "id": "copywriting-zh",
+  "keywords": [
+   "短文案",
+   "标语",
+   "投放"
+  ],
+  "line": "写标题、标语和行动按钮，按落地页分区给。长文用 article-writing。"
+ }
+]

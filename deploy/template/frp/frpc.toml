@@ -1,31 +1,41 @@
 # frpc for the Zing relay. Rendered by frp's env templating; the real values
 # live in ATELIER_FRP_ENV (600) and are only passed with
-# --env-file. Both listeners on the box are loopback-only (see edge/nginx.conf).
+# --env-file; the two remote ports come from ATELIER_FRP_*PORT via the renderer.
+# Both listeners on the box are loopback-only (see edge/nginx.conf).
 serverAddr = "{{ .Envs.FRP_SERVER_ADDR }}"
 serverPort = {{ .Envs.FRP_SERVER_PORT }}
 loginFailExit = false
-# frps must present a certificate for FRP_SERVER_NAME; the CA file is provided
-# by the relay operator (see frp.env.example). Do not fall back to plain TLS.
-transport.tls.trustedCaFile = "/etc/frp/frps-ca.pem"
+# TLS stays on. With FRP_CA=1 the frps chain is verified against the operator
+# CA; without it traffic is still encrypted but certificate checks are skipped,
+# so frps can keep its default self-signed certificate.
+transport.tls.enable = true
+{{- if .Envs.FRP_SERVER_NAME }}
 transport.tls.serverName = "{{ .Envs.FRP_SERVER_NAME }}"
+{{- end }}
+{{- if eq .Envs.FRP_CA "1" }}
+transport.tls.trustedCaFile = "/etc/frp/frps-ca.pem"
+{{- end }}
 auth.method = "token"
 auth.token = "{{ .Envs.FRP_TOKEN }}"
 
-# frps asks for PROXY protocol v2 so nginx can recover the visitor IP.
+# One TCP proxy carries every SNI name; TLS terminates on our edge so the
+# operator needs no frps vhost port. The remote ports are rendered from
+# ATELIER_FRP_*PORT by scripts/render-deploy.mjs.
 [[proxies]]
-name = "zing-https"
-type = "https"
-customDomains = ["@@APP_HOST@@", "@@APP_SHORT_HOST@@", "@@PREVIEW_HOST@@"]
+name = "zing-tls"
+type = "tcp"
 localIP = "127.0.0.1"
 localPort = 3443
+remotePort = @@FRP_TLS_REMOTE_PORT@@
 [proxies.transport]
 proxyProtocolVersion = "v2"
 
+# Preview is the same host on another public port; SNI cannot separate it.
 [[proxies]]
-name = "zing-http"
-type = "http"
-customDomains = ["@@APP_HOST@@", "@@APP_SHORT_HOST@@", "@@PREVIEW_HOST@@"]
+name = "zing-preview-tls"
+type = "tcp"
 localIP = "127.0.0.1"
-localPort = 3080
+localPort = 3444
+remotePort = @@FRP_PREVIEW_REMOTE_PORT@@
 [proxies.transport]
 proxyProtocolVersion = "v2"

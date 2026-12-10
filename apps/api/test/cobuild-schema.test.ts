@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
+import { ensureCobuildSchema } from '../src/cobuild/schema.js'
 import { Db } from '../src/db.js'
 
 let dir: string
@@ -91,5 +92,17 @@ describe('cobuild schema', () => {
   it('keeps system kinds unique', () => {
     user('official1', 'official_lulu')
     expect(() => user('official2', 'official_lulu')).toThrow(/UNIQUE/)
+  })
+
+  it('adds the new columns to an old cobuild database without losing rows', () => {
+    build('old')
+    db.raw.exec('ALTER TABLE cobuilds DROP COLUMN hall_next')
+    db.raw.exec('ALTER TABLE cobuild_submissions DROP COLUMN check_detail')
+    ensureCobuildSchema(db.raw)
+    expect((db.raw.prepare('SELECT title FROM cobuilds WHERE id = ?').get('old') as { title: string }).title).toBe('old')
+    const buildCols = db.raw.prepare('PRAGMA table_info(cobuilds)').all() as unknown as { name: string }[]
+    const submissionCols = db.raw.prepare('PRAGMA table_info(cobuild_submissions)').all() as unknown as { name: string }[]
+    expect(buildCols.some((col) => col.name === 'hall_next')).toBe(true)
+    expect(submissionCols.some((col) => col.name === 'check_detail')).toBe(true)
   })
 })

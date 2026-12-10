@@ -3,7 +3,7 @@ import type { LanguageModelV4 } from '@ai-sdk/provider'
 import { request } from 'undici'
 
 import type { ApiConfig } from './config.js'
-import type { ModelService, ResolvedModel } from './models/service.js'
+import { gatewayFetch, type ModelService, type ResolvedModel } from './models/service.js'
 import { ModelError } from './models/types.js'
 
 /**
@@ -13,6 +13,12 @@ import { ModelError } from './models/types.js'
 
 const TIMEOUT_MS = 20_000
 
+export interface MagpieRegion {
+  id: string
+  name: string
+  chat?: string
+}
+
 export interface MagpiePreset {
   id: string
   name: string
@@ -20,6 +26,8 @@ export interface MagpiePreset {
   kind: 'vendor' | 'partner' | 'relay' | 'local' | 'remote' | string
   note?: string
   chat?: string
+  regions?: MagpieRegion[]
+  zone?: string
 }
 
 export interface MagpieModel {
@@ -35,6 +43,7 @@ export interface MagpieProvider {
   name: string
   preset?: string
   chat?: string
+  zone?: string
   models?: MagpieModel[]
 }
 
@@ -69,6 +78,11 @@ export function magpieOrigin(baseUrl: string): string {
   return baseUrl.trim().replace(/\/+$/, '').replace(/\/v1$/, '')
 }
 
+/** Presets whose Chat endpoint accepts Anthropic-style cache marks. */
+export function explicitCacheModel(model: string): boolean {
+  return /(?:^|[\s/._-])(anthropic|claude|openrouter)(?=$|[\s/._-])/i.test(model)
+}
+
 function errorOf(body: unknown): { code: string; message: string } {
   const error = body !== null && typeof body === 'object' && 'error' in body ? body.error : undefined
   if (typeof error === 'string') return { code: '', message: error }
@@ -92,6 +106,7 @@ export class MagpieClient {
   // undici's request, not fetch: fetch sends Sec-Fetch-Mode, and the
   // management API refuses anything carrying a browser's headers.
   async #call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    if (this.#adminKey === '') throw new ModelError('model_service_down', '未启用自备模型网关')
     let status: number
     let text: string
     try {
@@ -145,15 +160,19 @@ export class MagpieClient {
     chat?: string
     key: string
     models?: string[]
+    zone?: string
+    proxy?: string
     isNew?: boolean
   }): Promise<MagpieProvider | undefined> {
     const body = await this.#call<{ providers?: MagpieProvider[] }>('POST', '/provider/save', {
       id: input.id,
       name: input.name,
       ...(input.preset ? { preset: input.preset } : {}),
+      ...(input.zone ? { zone: input.zone } : {}),
       ...(input.chat ? { chat: input.chat } : {}),
       key: input.key,
       ...(input.models ? { models: input.models } : {}),
+      ...(input.proxy ? { proxy: input.proxy } : {}),
       ...(input.isNew ? { new: true } : {}),
     })
     return (body.providers ?? []).find((row) => row.id === input.id)
@@ -173,17 +192,21 @@ export class MagpieClient {
     await this.#call('POST', '/provider/delete', { id })
   }
 
-  async gatewayKeys(): Promise<GatewayKey[]> {
-    const body = await this.#call<{ keys?: GatewayKey[] }>('GET', '/gateway-keys')
-    return body.keys ?? []
+  /** Keys and the masked provider keys, by `provider/<hash>`. */
+  async gatewayKeys(): Promise<{ keys: GatewayKey[]; accountNames: Record<string, string> }> {
+    const body = await this.#call<{ keys?: GatewayKey[]; accountNames?: Record<string, string> }>('GET', '/gateway-keys')
+    return { keys: body.keys ?? [], accountNames: body.accountNames ?? {} }
   }
 
   /** The secret is in the answer only once; the gateway keeps a mask. */
   async addGatewayKey(name: string): Promise<{ id: string; secret: string }> {
     const body = await this.#call<{ secret?: string; keys?: GatewayKey[] }>('POST', '/gateway-keys/add-key', { name })
     const secret = body.secret
-    const key = (body.keys ?? []).find((row) => row.name === name)
-    if (!secret || !key) throw new MagpieError(200, 'bad_body', 'add-key returned no secret')
+    // A reset volume leaves same-named keys: the new one is the tail the mask shows.
+    const key = (body.keys ?? []).filter((row) => row.name === name).at(-1)
+    if (!secret || !key || (key.masked !== undefined && !key.masked.endsWith(secret.slice(-6)))) {
+      throw new MagpieError(200, 'bad_body', 'add-key returned no matching secret')
+    }
     return { id: key.id, secret }
   }
 
@@ -216,6 +239,8 @@ export interface ChatTarget {
   contextWindow: number
   maxOutput: number
   languageModel: LanguageModelV4
+  /** Explicit `cache_control` marks: only for Anthropic-flavoured endpoints. */
+  cacheControl: 'explicit' | 'none'
 }
 
 /** Design and audit stay on the platform model even when the user picked one. */
@@ -225,8 +250,9 @@ const PLATFORM_ONLY: ModelPurpose[] = ['mint']
  * The single place a model is chosen. Every call site goes through it, so a
  * change of gateway or naming never touches them.
  */
-export function modelFor(input: { config: ApiConfig; models?: ModelService }, userId: string | undefined, purpose: ModelPurpose): ChatTarget {
+export function modelFor(input: { config: ApiConfig; models?: ModelService }, userId: string | undefined, purpose: ModelPurpose, model?: string): ChatTarget {
   const own = userId !== undefined && !PLATFORM_ONLY.includes(purpose) ? (input.models?.resolve(userId) ?? null) : null
+  if (own === null && model) return targetOf({ config: input.config }, { source: 'own', platform: true, baseUrl: input.config.modelBaseUrl, key: input.config.modelApiKey, model, contextWindow: input.config.modelContextWindow, maxOutput: input.config.modelMaxOutputTokens, fetch })
   return targetOf({ config: input.config }, own)
 }
 
@@ -236,13 +262,17 @@ export function targetOf(input: { config: ApiConfig }, resolved: ResolvedModel |
     baseUrl: resolved?.baseUrl ?? input.config.modelBaseUrl,
     apiKey: resolved?.key ?? input.config.modelApiKey,
     name: resolved ? 'own' : 'magpie',
-    ...(resolved ? { fetch: resolved.fetch } : {}),
+    fetch: resolved ? resolved.fetch : gatewayFetch,
   }).chatModel(resolved?.model ?? input.config.modelName)
+  const model = resolved?.model ?? input.config.modelName
+  const explicit = explicitCacheModel(model)
   return {
     source: resolved ? (resolved.platform ? 'platform' : 'own') : 'platform',
-    model: resolved?.model ?? input.config.modelName,
+    model,
     contextWindow: resolved?.contextWindow ?? input.config.modelContextWindow,
     maxOutput: resolved?.maxOutput ?? input.config.modelMaxOutputTokens,
+    // The SDK-level contract against the container still has to run; keep it off until then.
+    cacheControl: explicit && process.env.R77_EXPLICIT_CACHE === '1' ? 'explicit' : 'none',
     languageModel,
   }
 }

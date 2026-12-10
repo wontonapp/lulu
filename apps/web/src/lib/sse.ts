@@ -60,7 +60,6 @@ function parseBlock(block: string): SseFrame | null {
   return frame
 }
 
-/** Incremental parser: feed decoded chunks, receive frames on blank lines. */
 export function createSseParser(onFrame: (frame: SseFrame) => void): SseParser {
   let buffer = ''
   let started = false
@@ -97,22 +96,33 @@ export function createSseParser(onFrame: (frame: SseFrame) => void): SseParser {
   }
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+const browserOffline = (): boolean =>
+  typeof window !== 'undefined' && typeof navigator !== 'undefined' && !navigator.onLine
+
+/**
+ * Every wait ends on abort, an explicit wake, or the browser coming back
+ * online: callers that never pass `onConnection` still reconnect at once
+ * instead of sitting out the backoff.
+ */
+function sleep(ms: number | null, signal: AbortSignal, register?: (wake: () => void) => void): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
   return new Promise<void>((resolve) => {
     const done = (): void => {
       clearTimeout(timer)
       signal.removeEventListener('abort', done)
+      if (typeof window !== 'undefined') window.removeEventListener('online', done)
       resolve()
     }
-    const timer = setTimeout(done, ms)
+    const timer = ms === null ? undefined : setTimeout(done, ms)
+    register?.(done)
     signal.addEventListener('abort', done, { once: true })
+    if (typeof window !== 'undefined') window.addEventListener('online', done, { once: true })
   })
 }
 
-
-
 /** A stalled connection must show "连接断了" within this window, before mobile carriers give up. */
 export const SSE_IDLE_MS = 18_000
+
 export interface SseStreamOptions {
   url: string
   signal: AbortSignal
@@ -121,8 +131,7 @@ export interface SseStreamOptions {
   onFrame: (frame: SseFrame) => boolean | void
   onOpen?: () => void
   onError?: (error: unknown, attempt: number) => void
-  /** Hands the caller a way to drop this connection early; no error is reported then. */
-  onConnection?: (close: () => void) => void
+  onConnection?: (close: (immediate?: boolean) => void) => void
   fetchImpl?: typeof fetch
   baseDelayMs?: number
   maxDelayMs?: number
@@ -132,9 +141,10 @@ export interface SseStreamOptions {
    * leaves the stream open and silent forever.
    */
   idleMs?: number
+  /** 0-this many ms of random delay after a deliberate local nudge. */
+  nudgeDelayMs?: number
 }
 
-/** Opens an SSE stream, resuming by `Last-Event-ID` and retrying with jittered backoff. */
 export async function streamSse(options: SseStreamOptions): Promise<void> {
   const {
     url,
@@ -146,6 +156,7 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
     baseDelayMs = 500,
     maxDelayMs = 8000,
     idleMs = SSE_IDLE_MS,
+    nudgeDelayMs = 0,
   } = options
 
   let lastEventId = options.lastEventId ?? null
@@ -153,16 +164,42 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
   let terminal = false
   let retryFloor = 0
 
+  let phase: 'connecting' | 'open' | 'sleep' = 'connecting'
+  let active: AbortController | null = null
+  let wakeSleep: (() => void) | null = null
+  let immediate = false
+  let nudged = false
+  const nudge = (now = false): void => {
+    // A handshake is already under way; online+visible often arrive together.
+    if (now && phase === 'connecting') return
+    if (now && phase === 'sleep') {
+      wakeSleep?.()
+      return
+    }
+    nudged = true
+    if (now) immediate = true
+    active?.abort()
+  }
+
   while (!signal.aborted && !terminal) {
+    immediate = false
+    // Handed out every round: callers clear their copy in onError, and the
+    // terminal exits below never reach here again, so a cleared one stays cleared.
+    options.onConnection?.(nudge)
+    if (browserOffline()) {
+      // No timer: nothing to retry until the browser reports a network.
+      phase = 'sleep'
+      await sleep(null, signal, (wake) => { wakeSleep = wake })
+      wakeSleep = null
+      continue
+    }
+    phase = 'connecting'
     const connection = new AbortController()
-    let nudged = false
+    active = connection
+    nudged = false
     let idleTimer: ReturnType<typeof setTimeout> | undefined
     const forward = (): void => connection.abort()
     signal.addEventListener('abort', forward, { once: true })
-    options.onConnection?.(() => {
-      nudged = true
-      connection.abort()
-    })
     const touch = (): void => {
       clearTimeout(idleTimer)
       idleTimer = setTimeout(() => connection.abort(), idleMs)
@@ -179,6 +216,15 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
         cache: 'no-store',
         signal: connection.signal,
       })
+      // The task switched while the request was in flight: this answer is
+      // for the old stream and must not touch the new one.
+      if (signal.aborted) break
+      // A nudge landed in the same turn as the headers: the caller must not
+      // see this aborted attempt as open, and no onError follows a nudge.
+      if (connection.signal.aborted) {
+        await response.body?.cancel().catch(() => undefined)
+        throw new DOMException('aborted', 'AbortError')
+      }
 
       if (!response.ok || !response.body) {
         const failure = new Error(`SSE responded ${response.status}`) as Error & { status?: number }
@@ -191,6 +237,7 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
         throw failure
       }
 
+      phase = 'open'
       onOpen?.()
       attempt = 0
 
@@ -207,6 +254,7 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
         while (!signal.aborted && !terminal) {
           const { value, done } = await reader.read()
           touch()
+          if (signal.aborted) break
           if (done) {
             parser.flush()
             break
@@ -227,10 +275,18 @@ export async function streamSse(options: SseStreamOptions): Promise<void> {
     } finally {
       clearTimeout(idleTimer)
       signal.removeEventListener('abort', forward)
+      active = null
     }
 
-    const delay = Math.max(retryFloor, Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt - 1)))
-    const jittered = delay * (0.8 + Math.random() * 0.4)
-    await sleep(jittered, signal)
+    // Failed or cut off while offline: skip the backoff timer and wait at the top.
+    if (browserOffline()) continue
+    const now = immediate
+    immediate = false
+    const delay = now ? 0 : nudged && nudgeDelayMs > 0 ? Math.random() * nudgeDelayMs : Math.max(retryFloor, Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt - 1)))
+    const jittered = now ? 0 : nudged && nudgeDelayMs > 0 ? delay : delay * (0.8 + Math.random() * 0.4)
+    phase = 'sleep'
+    await sleep(jittered, signal, (wake) => { wakeSleep = wake })
+    wakeSleep = null
+    phase = 'connecting'
   }
 }

@@ -18,6 +18,17 @@ const payloads: fc.Arbitrary<Sample>[] = [
   fc
     .record({ taskId: text, mime: fc.constant('image/jpeg'), data: text, url: fc.webUrl() })
     .map((payload) => ['browser.frame', payload] as const),
+  fc
+    .record({
+      taskId: text,
+      roundId: text,
+      cardId: text,
+      title: text,
+      status: fc.constantFrom('queued', 'running', 'waiting_user', 'interrupted', 'done', 'failed', 'cancelled'),
+      done: fc.option(fc.nat({ max: 20 }), { nil: undefined }),
+      total: fc.option(fc.nat({ max: 20 }), { nil: undefined }),
+    })
+    .map((payload) => ['task.card', payload.done !== undefined && payload.total !== undefined ? { ...payload, done: Math.min(payload.done, payload.total) } : payload] as const),
 ]
 const anySample = fc.oneof(...payloads)
 

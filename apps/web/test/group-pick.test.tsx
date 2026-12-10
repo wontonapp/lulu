@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { MemberRow } from '../src/features/groups/create-group-dialog'
+import { MemberRow } from '../src/features/groups/create-group-page'
 
 afterEach(cleanup)
 

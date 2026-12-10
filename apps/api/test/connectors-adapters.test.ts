@@ -20,6 +20,26 @@ describe('official registry mapping', () => {
     })
   })
 
+  it('asks for a header placeholder without copying the header default', () => {
+    const spec = resolveOfficial({
+      name: 'com.example/weather',
+      description: 'Weather',
+      version: '1',
+      remotes: [
+        {
+          type: 'streamable-http',
+          url: 'https://api.example/mcp',
+          headers: [{ name: 'Authorization', isSecret: true, isRequired: true, value: 'Bearer {token}', default: 'Bearer old', choices: ['one'] }],
+        },
+      ],
+    })
+    expect(spec).toMatchObject({ kind: 'mcp_remote', fields: [{ key: 'token', secret: true, required: true }] })
+    if (spec.kind === 'mcp_remote') {
+      expect(spec.fields[0]).not.toHaveProperty('def')
+      expect(spec.fields[0]).not.toHaveProperty('choices')
+    }
+  })
+
   it('maps an npm package with environment and arguments', () => {
     const spec = resolveOfficial({
       name: 'com.example/db',
@@ -93,9 +113,34 @@ describe('github registry mapping', () => {
       name: 'microsoft/example',
       description: 'Example',
       version: '1',
-      remotes: [{ transport_type: 'streamable-http', url: 'https://mcp.example/mcp', headers: [{ name: 'Authorization', is_secret: true, value: 'Bearer {token}' }] }],
+      remotes: [
+        {
+          transport_type: 'streamable-http',
+          url: 'https://mcp.example/mcp',
+          headers: [{ name: 'Authorization', is_secret: true, is_required: true, value: 'Bearer {token}', default: 'Bearer old', choices: ['one'] }],
+        },
+      ],
     })
-    expect(remote).toMatchObject({ kind: 'mcp_remote', fields: [{ key: 'token', secret: true }] })
+    expect(remote).toMatchObject({ kind: 'mcp_remote', fields: [{ key: 'token', secret: true, required: true }] })
+    if (remote.kind === 'mcp_remote') {
+      expect(remote.fields[0]).not.toHaveProperty('def')
+      expect(remote.fields[0]).not.toHaveProperty('choices')
+    }
+
+    const pkg = resolveGithub({
+      name: 'microsoft/tool',
+      description: 'Tool',
+      version: '3',
+      packages: [
+        {
+          identifier: 'tool-mcp',
+          runtime_hint: 'npx',
+          environment_variables: [{ name: 'KEY', is_secret: true, is_required: true, default: 'x', choices: ['x', 'y'] }],
+          package_arguments: [{ type: 'named', name: '--mode', value: '{mode}' }, { value: 'plain' }],
+        },
+      ],
+    })
+    expect(pkg).toMatchObject({ args: ['--mode=${mode}', 'plain'], fields: [{ key: 'KEY', secret: true, required: true, def: 'x', choices: ['x', 'y'] }] })
 
     expect(resolveGithub({ name: 'microsoft/tool', description: 'Tool', version: '3', packages: [{ identifier: 'tool-mcp', runtime_hint: 'npx' }] })).toMatchObject({
       kind: 'mcp_stdio',

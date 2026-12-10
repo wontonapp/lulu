@@ -1,25 +1,24 @@
-import { ArrowRight } from '@/components/icons'
+import { LockKeyhole, UserRound } from '@/components/icons'
 import { useState, type FormEvent } from 'react'
 import { Link, Navigate, useSearchParams } from 'react-router'
 
-import { Mark } from '@/components/brand'
 import { ErrorDetails } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { SoftField } from '@/components/ui/soft-field'
 import { Spinner } from '@/components/ui/spinner'
 import { isApiError } from '@/lib/api'
 import { describeError } from '@/lib/errors'
 import { safeNext } from '@/lib/safe-next'
 
-import { BrandAside } from './brand-aside'
+import { LuluFace } from './lulu-face'
 import { useLogin, useMe } from './session'
 
 function loginMessage(error: unknown): { text: string; detail?: string; wrong?: boolean; disabled?: boolean } {
   if (isApiError(error, 'unauthorized')) return { text: '用户名或密码不对。', wrong: true }
   if (isApiError(error, 'invalid_input')) return { text: '用户名或密码不对。', wrong: true }
   if (isApiError(error, 'account_disabled')) return { text: '这个账号已停用，联系管理员重置。', disabled: true }
-  if (isApiError(error, 'cookie_conflict')) return { text: '浏览器里有重复的登录 cookie，再登录一次就会清掉。' }
+  if (isApiError(error, 'cookie_conflict')) return { text: '浏览器登录状态冲突，重新登录一次即可恢复。' }
   // The API rate-limits logins with 429 quota_exceeded; the generic quota copy would mislead here.
   if (isApiError(error) && error.status === 429) return { text: '登录试得太频繁了，等一分钟再试。' }
   const copy = describeError(error)
@@ -44,19 +43,18 @@ export function LoginPage() {
   const failure = login.error ? loginMessage(login.error) : null
 
   return (
-    <div className="grid min-h-full lg:grid-cols-[1.1fr_1fr]">
-      <BrandAside />
-
-      <main className="flex items-center justify-center p-6">
-        <form onSubmit={submit} className="w-full max-w-[340px] space-y-6">
+    <div className="flex min-h-full justify-center p-6 pt-6">
+      <main className="my-auto w-full max-w-[340px]">
+        <form onSubmit={submit} className="space-y-6">
           <div className="space-y-3">
-            <Mark className="size-12 rounded-xl lg:hidden" />
-            <h2 className="text-xl font-semibold tracking-tight">登录</h2>
+            <LuluFace className="-mt-3 -mb-2 -ml-3 size-28" />
+            <h1 className="text-xl font-semibold tracking-tight">登录</h1>
           </div>
           <div className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="username">用户名</Label>
-              <Input
+              <SoftField
+                icon={<UserRound />}
                 id="username"
                 name="username"
                 autoComplete="username"
@@ -68,7 +66,10 @@ export function LoginPage() {
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="password">密码</Label>
-              <Input
+              <SoftField
+                icon={<LockKeyhole />}
+                tone="system"
+                reveal
                 id="password"
                 name="password"
                 type="password"
@@ -86,13 +87,13 @@ export function LoginPage() {
               <ErrorDetails detail={failure.detail} />
             </div>
           )}
-          <Button type="submit" className="w-full" disabled={login.isPending || !username.trim() || !password}>
-            {login.isPending ? <Spinner /> : <ArrowRight />}
+          <Button type="submit" className="h-12 w-full rounded-2xl border border-transparent text-base disabled:border-primary/30 disabled:bg-primary/35 disabled:text-primary-foreground/80" disabled={login.isPending || !username.trim() || !password}>
+            {login.isPending && <Spinner />}
             登录
           </Button>
-          <Button variant="outline" className="w-full" asChild>
-            <Link to={`/register?next=${encodeURIComponent(next)}`}>注册新账号</Link>
-          </Button>
+          <p className="text-center text-xs text-muted-foreground">
+            还没有账号？<Link to={`/register?next=${encodeURIComponent(next)}`} className="text-foreground underline-offset-4 hover:underline">注册新账号</Link>
+          </p>
         </form>
       </main>
     </div>

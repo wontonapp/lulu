@@ -56,14 +56,6 @@ export function StatusBanner({
       </Strip>
     )
   }
-  if (seen) {
-    return (
-      <Strip tone="info">
-        <CircleDashed className="size-4 text-info" />
-        <span className="flex-1">看到了</span>
-      </Strip>
-    )
-  }
   if (streamState === 'updating') {
     return (
       <Strip tone="info">
@@ -72,22 +64,11 @@ export function StatusBanner({
       </Strip>
     )
   }
-  if (streamState === 'reconnecting') {
-    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
-    return (
-      <Strip tone="info">
-        <RotateCw className="size-4 text-info" />
-        <span className="flex-1">
-          {offline ? '连接断了，正在重连。任务在服务器上继续跑。' : '服务器正在更新，稍等几秒，好了会自动接上，不用刷新。'}
-        </span>
-      </Strip>
-    )
-  }
   if (status === 'queued') {
     return (
       <Strip tone="info">
         <Clock className="size-4 text-info" />
-        <span className="flex-1">{queuePosition ? `排队中，第 ${queuePosition} 位` : '排队中'}。前面的任务结束后自动开始。</span>
+        <span className="flex-1">{queuePosition ? `排队中，第 ${queuePosition} 位` : '排队中'}。前面的结束以后自动开始。</span>
       </Strip>
     )
   }
@@ -97,10 +78,10 @@ export function StatusBanner({
         {unfinishedSteps > 0 ? <CircleDashed className="size-4 text-warn" /> : <Play className="size-4 text-warn" />}
         <span className="flex-1">
           {status === 'cancelled'
-            ? '任务停在这里了，已经上传的文件和做过的事都还在'
+            ? '停在这里了，已经上传的文件和做过的事都还在'
             : unfinishedSteps > 0
-              ? `任务停在这里了，计划还有 ${unfinishedSteps} 步没做完；上传的文件都还在`
-              : '任务停在这里了，已经上传的文件和做过的事都还在'}
+              ? `停在这里了，计划还有 ${unfinishedSteps} 步没做完；上传的文件都还在`
+              : '停在这里了，已经上传的文件和做过的事都还在'}
         </span>
         <Button size="sm" className="h-7" onClick={unfinishedSteps > 0 ? onCarryOn : onResume}>
           接着做
@@ -108,6 +89,14 @@ export function StatusBanner({
         <Button size="sm" variant="outline" className="h-7 gap-1" onClick={onRestart}>
           <RotateCcw className="size-3.5" /> 重来一次
         </Button>
+      </Strip>
+    )
+  }
+  if (seen) {
+    return (
+      <Strip tone="info">
+        <CircleDashed className="size-4 text-info" />
+        <span className="flex-1">看到了</span>
       </Strip>
     )
   }

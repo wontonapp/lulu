@@ -9,6 +9,8 @@ trap 'rm -rf "$tmp"' EXIT
 NODE_BIN=${NODE_BIN:-$(command -v node)}
 export NODE_BIN
 mkdir -p "$tmp/bin" "$tmp/home/.config/systemd/user" "$ROOT/data/run" "$ROOT/apps/web/dist" "$ROOT/secrets"
+mkdir -p "$tmp/home/atelier/defaults"/{ui,characters,potions}
+for f in mint-entry-character.mp4 mint-entry-character-poster.png mint-entry-transform.mp4 mint-entry-transform-poster.png; do : >"$tmp/home/atelier/defaults/ui/$f"; done
 printf '<html></html>' >"$ROOT/apps/web/dist/index.html"
 fail=0
 
@@ -35,7 +37,7 @@ url=${*: -1}
 case "$url" in
   *:3022/healthz*) [ "${SBD_OK:-0}" = 1 ] && printf '{"status":"ok"}' && exit 0; exit 7 ;;
   *:3020/healthz*|*:3026/healthz*) [ "$(cat "$STATE/demo-atelier-api" 2>/dev/null)" = active ] && printf 200 && exit 0; exit 7 ;;
-  *:3024*|*:3023*|*17860*|*18190*) printf 200 ;;
+  *:3024*|*:3023*|*10.203.0.2:3000*|*17860*|*18190*) printf 200 ;;
 esac
 STUB
 cat >"$tmp/bin/sleep" <<'STUB'
@@ -60,6 +62,9 @@ run() {
   echo active >"$tmp/state/demo-atelier-api"
   echo active >"$tmp/state/demo-atelier-sandboxd"
   : >"$LOG"
+  # A previous run leaves matching stamps behind; the healthy case needs the
+  # first (or any) deploy to still see a restart as necessary.
+  rm -f "$ROOT/data/run/build-api.sha256" "$ROOT/data/run/api-running.sha256"
   PATH="$tmp/bin:$PATH" HOME="$tmp/home" LOG="$LOG" STATE="$tmp/state" \
     TMPDIR="$tmp" PUBLIC_ENABLED=0 SBD_OK="$1" "$ROOT/scripts/up.sh" >"$tmp/out" 2>&1
   code=$?

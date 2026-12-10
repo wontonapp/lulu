@@ -2,6 +2,7 @@ import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 
 import { dedupeBubbles } from '../src/lib/bubbles'
+import { historyRounds } from '../src/features/agents/history'
 import type { Bubble } from '../src/features/agents/model'
 
 const RUNS = Number.isFinite(Number(process.env.FC_RUNS)) ? Math.max(1, Number(process.env.FC_RUNS)) : 100
@@ -26,9 +27,13 @@ const key = (bubble: Bubble): string =>
         ? `p:${bubble.page.id}`
         : bubble.kind === 'ask'
           ? `a:${bubble.questionId}`
-          : bubble.kind === 'file'
+          : bubble.kind === 'owner_ask'
+            ? `o:${bubble.requestId}`
+            : bubble.kind === 'file'
             ? `f:${bubble.path}`
-            : `d:${bubble.deliverable.id}`
+            : bubble.kind === 'image'
+              ? `i:${bubble.imageId}`
+              : `d:${bubble.deliverable.id}`
 
 describe('history dedupe', () => {
   it('keeps the first of every identity and the original order', () => {
@@ -57,5 +62,16 @@ describe('history dedupe', () => {
       { kind: 'deliverable', deliverable: { id: 'a.txt', name: 'a.txt', path: '', size: 0, mime: '' } },
     ]
     expect(dedupeBubbles(bubbles)).toHaveLength(2)
+  })
+})
+
+describe('quick replies', () => {
+  it('expires every quick card except the newest round', () => {
+    const round = (id: string, quick: boolean) => ({
+      round: { id, status: 'done' as const, startedAt: '2026-12-07T00:00:00Z', finishedAt: null, summary: null },
+      bubbles: [{ id: `b-${id}`, roundId: id, type: 'ask' as const, text: null, createdAt: '2026-12-07T00:00:00Z', ...(quick ? { card: { kind: 'quick', items: ['以后再说'] } } : {}) }],
+    })
+    const rounds = historyRounds([round('a', true), round('b', true)], undefined)
+    expect(rounds.map((row) => row.bubbles[0]?.kind === 'ask' && row.bubbles[0].expired)).toEqual([true, undefined])
   })
 })

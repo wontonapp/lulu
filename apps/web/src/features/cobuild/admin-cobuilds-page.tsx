@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router'
+import { useNavigate } from 'react-router'
 import { toast } from 'sonner'
 
+import { PageHeader } from '@/components/page-header'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -48,19 +49,16 @@ export function AdminCobuildsPage() {
   }
 
   return (
-    <div className="mx-auto max-w-xl space-y-4 px-4 py-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-base font-medium">开共建</h1>
-        <Link to="/admin" className="text-xs text-muted-foreground">回后台</Link>
-      </div>
-      <div className="space-y-2">
+    <div className="min-h-dvh">
+      <PageHeader title="开共建" className="mx-auto max-w-xl" />
+      <div className="mx-auto max-w-xl space-y-2 px-4 py-6">
         <Label htmlFor="title">题目</Label>
         <Input id="title" value={title} onChange={(event) => setTitle(event.target.value)} />
         <Label htmlFor="brief">说明</Label>
         <Textarea id="brief" value={brief} onChange={(event) => setBrief(event.target.value)} />
         <div className="flex gap-2">
           <Select value={mode} onValueChange={(value) => setMode(value as typeof mode)}>
-            <SelectTrigger><SelectValue /></SelectTrigger>
+            <SelectTrigger className="shrink-0"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="timed">限时</SelectItem>
               <SelectItem value="goal">血条</SelectItem>

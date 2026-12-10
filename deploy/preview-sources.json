@@ -17,18 +17,18 @@
       "preview": "http://atelier.local:3027"
     },
     {
-      "parent": "https://zing.atelier.test",
-      "preview": "https://page.atelier.test",
+      "parent": "https://zing.atelier.test:8888",
+      "preview": "https://page.atelier.test:8889",
       "public": true
     },
     {
-      "parent": "https://z.atelier.test",
-      "preview": "https://page.atelier.test",
+      "parent": "https://z.atelier.test:8888",
+      "preview": "https://page.atelier.test:8889",
       "public": true
     },
     {
       "parent": "https://lan.zing.atelier.test",
-      "preview": "https://page.atelier.test",
+      "preview": "https://page.atelier.test:8889",
       "public": true
     },
     {
@@ -45,8 +45,8 @@
       "preview": "https://127.0.0.1:3025"
     },
     {
-      "parent": "https://page.atelier.test",
-      "preview": "https://page.atelier.test",
+      "parent": "https://page.atelier.test:8889",
+      "preview": "https://page.atelier.test:8889",
       "public": true
     },
     {
@@ -58,7 +58,7 @@
   "patterns": [
     {
       "host": "*.atelier.test",
-      "preview": "https://page.atelier.test",
+      "preview": "https://page.atelier.test:8889",
       "public": true
     }
   ]

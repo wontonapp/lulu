@@ -51,7 +51,6 @@ export function allowedBy(path: string, patterns: string[]): boolean {
 export const PROTECTED_EXACT: Record<string, true> = {
   'PROJECT.md': true,
   'README.md': true,
-  'public/zing.page.json': true,
   '.gitignore': true,
 }
 export const PROTECTED_DEP = ['package.json', 'package-lock.json']

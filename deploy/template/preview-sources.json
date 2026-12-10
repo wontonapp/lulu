@@ -17,18 +17,18 @@
       "preview": "http://atelier.local:3027"
     },
     {
-      "parent": "https://@@APP_HOST@@",
-      "preview": "https://@@PREVIEW_HOST@@",
+      "parent": "@@APP_PUBLIC_ORIGIN@@",
+      "preview": "@@PREVIEW_PUBLIC_ORIGIN@@",
       "public": true
     },
     {
-      "parent": "https://@@APP_SHORT_HOST@@",
-      "preview": "https://@@PREVIEW_HOST@@",
+      "parent": "https://@@APP_SHORT_HOST@@@@PUBLIC_PORT_SUFFIX@@",
+      "preview": "@@PREVIEW_PUBLIC_ORIGIN@@",
       "public": true
     },
     {
       "parent": "https://@@LAN_APP_HOST@@",
-      "preview": "https://@@PREVIEW_HOST@@",
+      "preview": "@@PREVIEW_PUBLIC_ORIGIN@@",
       "public": true
     },
     {
@@ -45,8 +45,8 @@
       "preview": "https://127.0.0.1:3025"
     },
     {
-      "parent": "https://@@PREVIEW_HOST@@",
-      "preview": "https://@@PREVIEW_HOST@@",
+      "parent": "@@PREVIEW_PUBLIC_ORIGIN@@",
+      "preview": "@@PREVIEW_PUBLIC_ORIGIN@@",
       "public": true
     },
     {
@@ -58,7 +58,7 @@
   "patterns": [
     {
       "host": "*.@@DOMAIN@@",
-      "preview": "https://@@PREVIEW_HOST@@",
+      "preview": "@@PREVIEW_PUBLIC_ORIGIN@@",
       "public": true
     }
   ]

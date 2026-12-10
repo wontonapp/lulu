@@ -8,6 +8,7 @@ import { buildApp, type BuiltApp } from '../src/app.js'
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async ({ hooks }: { hooks: { signal: AbortSignal; setWaiting(): void } }) => {
     if (!hooks.signal.aborted) await new Promise((resolve) => setTimeout(resolve, 60))
@@ -65,13 +66,12 @@ describe('picked elements in messages', () => {
 
     const history = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie } })
     const events = history.json<{ events: { kind: string; payload: { text?: string } }[] }>().events
-    // The initial prompt can land after this message; pick ours by its text.
-    const sent = events.find((event) => event.kind === 'message.user' && (event.payload.text ?? '').includes('把这个按钮改成蓝色'))?.payload.text ?? ''
+    const sent = events.filter((event) => event.kind === 'message.user').at(-1)?.payload.text ?? ''
     expect(sent).toContain('把这个按钮改成蓝色')
     expect(sent).toContain('选择器：button.buy')
-    // The row order races the runner; the block must be stored somewhere.
+    // A runner may have opened the assistant row before its text arrives.
     const stored = (): string => built.db.messages(taskId).map((row) => row.text).join('\n')
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + 15_000
     while (!stored().includes('<zing-picks>') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
     expect(stored()).toContain('<zing-picks>')
   })

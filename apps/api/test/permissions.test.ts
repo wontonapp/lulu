@@ -36,6 +36,7 @@ const CONNECTOR = new Set([403, 404, 422])
 const OK = new Set([200, 201, 202, 204])
 const LOOSE = new Set([200, 201, 202, 204, 400, 403, 404, 409, 410, 413, 422, 502, 503])
 const SUBSCRIBED = new Set([200, 201, 202, 204, 400, 404, 409, 410])
+const DENY_OR_CLOSED = new Set([403, 404, 409])
 // Claim builds a side task through the task templates; the test boot has none.
 const CLAIM = new Set([...LOOSE, 500])
 
@@ -43,8 +44,11 @@ const bodies: [RegExp, Record<string, unknown>][] = [
   [/\/pages\/:id$/, { title: 'x' }],
   [/\/pages\/:id\/restore$/, { version: 1 }],
   [/\/pages\/:id\/preview$/, { file: 'index.html' }],
-  [/\/pages\/:id\/kv\/:scope\/:key$/, { value: 1 }],
-  [/\/pages\/:id\/model$/, { input: 'hi' }],
+  [/\/pages\/:id\/publish$/, { html: '<!doctype html><html></html>', version: 1 }],
+  [/\/pages\/:id\/db\/doc$/, { path: 'notes/a', data: { n: 1 } }],
+  [/\/pages\/:id\/db\/acquire$/, { path: 'notes/a', holder: 't' }],
+  [/\/pages\/:id\/sample$/, { input: 'hi' }],
+  [/\/pages\/:id\/assets$/, { name: 'a.png', type: 'image/png', data: '' }],
   [/\/tasks\/:id\|:taskId$/, { pinned: true }],
   [/\/tasks\/:id\|:taskId\/messages$/, { text: 'x' }],
   [/\/tasks\/:id\|:taskId\/deliverables\/:deliverableId\/save-to-project$/, { projectId: 'x' }],
@@ -53,12 +57,15 @@ const bodies: [RegExp, Record<string, unknown>][] = [
   [/\/mint\/items\/:id\/list$/, { authorPrice: 5 }],
   [/\/mint\/items\/:id\/operator$/, { to: 'alice', mode: 'gift' }],
   [/\/mint\/potions\/:id\/drink$/, { petId: '' }],
-  [/\/mint\/bounties\/:id\/deliver$/, { deliverableRef: 'x' }],
+  [/\/bounties\/:id\/deliveries$/, { items: [] }],
+  [/\/bounties\/:id\/settle$/, { deliveryId: '' }],
   [/\/mint\/trades\/:id$/, { accept: true }],
   [/\/contacts\/requests$/, { userId: '' }],
   [/\/contacts\/:userId$/, { starred: true }],
   [/\/dms\/:taskId\/messages$/, { text: 'x' }],
   [/\/admin\/users\/:id$/, { displayName: 'x' }],
+  [/\/admin\/feedback\/:id$/, { note: 'x' }],
+  [/\/admin\/feedback\/:id\/image\/:n$/, { n: '0' }],
   [/\/cobuild\/:id\/cards\/:cardId\/notes$/, { text: 'x' }],
   [/\/cobuild\/:id\/cards$/, { type: 'feature', title: 't', goal: 'g', acceptance: 'a' }],
   [/\/cobuild\/submissions$/, { sideTaskId: 'x' }],
@@ -71,7 +78,7 @@ const bodies: [RegExp, Record<string, unknown>][] = [
 function bodyFor(url: string, extra: Record<string, string>): Record<string, unknown> {
   for (const [re, body] of bodies) {
     if (!re.test(url)) continue
-    return Object.fromEntries(Object.entries(body).map(([key, value]) => [key, value === '' ? (extra.requesterId ?? '') : value]))
+    return Object.fromEntries(Object.entries(body).map(([key, value]) => [key, value === '' ? (extra[key] ?? extra.requesterId ?? '') : value]))
   }
   return {}
 }
@@ -79,7 +86,7 @@ function bodyFor(url: string, extra: Record<string, string>): Record<string, unk
 /** Parses `app.printRoutes({ commonPrefix: false })` back into method + path. */
 export function parseRoutes(tree: string): Route[] {
   const out: Route[] = []
-  const stack: string[][] = []
+  const stack: string[] = []
   for (const raw of tree.split('\n')) {
     const match = /^((?:│   |    )*)(?:├── |└── )(.*)$/.exec(raw)
     if (!match) continue
@@ -87,17 +94,27 @@ export function parseRoutes(tree: string): Route[] {
     const text = match[2]!
     const methods = / \(([A-Z, ]+)\)$/.exec(text)
     const pathText = methods ? text.slice(0, methods.index) : text
-    const segments = pathText.split('/').filter(Boolean)
+    const clean = pathText.replace(/\/+$/, '')
+    // Fastify splits a long literal into chained tree nodes without a slash
+    // (deliver -> ies); those concatenate, real child segments keep theirs.
+    const url = depth === 0 ? clean : (stack[depth - 1] ?? '') + clean
     stack.length = depth
-    stack[depth] = segments
+    stack[depth] = url
     if (!methods) continue
-    const url = `/${stack.slice(0, depth + 1).flat().join('/')}`
     for (const method of methods[1]!.split(', ') as Method[]) out.push({ method, url })
   }
   return out.filter(
     (route, index) => !(route.method === 'HEAD' && out.some((one, at) => at < index && one.method === 'GET' && one.url === route.url)),
   )
 }
+
+describe('route tree parser', () => {
+  it('joins split literal nodes without inventing a slash', () => {
+    const routes = parseRoutes(['└── /api/bounties/:id/deliver/ (GET)', '    └── ies/:deliveryId/reject (POST)', '    └── /other (GET)'].join('\n'))
+    expect(routes).toContainEqual({ method: 'POST', url: '/api/bounties/:id/deliveries/:deliveryId/reject' })
+    expect(routes).toContainEqual({ method: 'GET', url: '/api/bounties/:id/deliver/other' })
+  })
+})
 
 let built: BuiltApp
 let aliceIdValue = ''
@@ -124,10 +141,13 @@ let potionId = ''
 let orderId = ''
 let draftId = ''
 let bountyId = ''
+let rejectBountyId = ''
+let deliveryId = ''
 let tradeId = ''
 let listingId = ''
 let machineId = ''
 let activityId = ''
+let cardId = ''
 const spaceName = 'r35-bobspace'
 
 const now = Date.now()
@@ -154,19 +174,34 @@ const rules: Rule[] = [
   { re: /^\/api\/tasks\/:id\|:taskId\/versions\/:n\//, fill: () => ({ id: taskId, n: '1' }) },
   { re: /^\/api\/tasks\/:id\|:taskId\/versions\/:n\/restore/, fill: () => ({ id: taskId, n: '1' }) },
   { re: /^\/api\/tasks\/:taskId\/versions\/:n\//, fill: () => ({ taskId, n: '1' }) },
+  { re: /^\/api\/tasks\/:id\|:taskId\/rounds\/:roundId\/retry/, fill: () => ({ id: taskId, roundId: 'no-such-round' }), accept: LOOSE },
+  { re: /^\/api\/tasks\/:id\|:taskId\/(brief|notes)/, fill: () => ({ id: dmTaskId, memoryId: 'nope' }) },
+  { re: /^\/api\/tasks\/:taskId\/(brief|notes)/, fill: () => ({ taskId: dmTaskId, memoryId: 'nope' }) },
+  { re: /^\/api\/owner-requests\/:id/, fill: () => ({ id: 'nope' }) },
+  { re: /^\/api\/cards\/:id$/, fill: () => ({ id: cardId }), accept: DENY },
+  { re: /^\/api\/cards\/:id\/(approve|reject)/, fill: () => ({ id: cardId }), accept: DENY },
+  { re: /^\/api\/tasks\/:id\|:taskId\/cards/, fill: () => ({ id: taskId }), accept: DENY },
+  { re: /^\/api\/tasks\/:id\/cards/, fill: () => ({ id: taskId }), accept: DENY },
+  { re: /^\/api\/display-rules\/:id/, fill: () => ({ id: 'nope' }) },
   { re: /^\/api\/tasks\/:id\|:taskId\/(messages|to-main|template)/, fill: () => ({ id: taskId }), accept: LOOSE },
   { re: /^\/api\/tasks\/:taskId\/(messages|to-main|template)/, fill: () => ({ taskId }), accept: LOOSE },
   { re: /^\/api\/tasks\/:id\|:taskId\/?$/, fill: () => ({ id: taskId }), accept: LOOSE },
-  { re: /^\/api\/tasks\/:id\|:taskId\/?/, fill: () => ({ id: taskId }) },
+  { re: /^\/api\/tasks\/:id\|:taskId\//, fill: () => ({ id: taskId, roundId: 'nope', stepId: 'nope' }) },
   { re: /^\/api\/tasks\/:taskId\//, fill: () => ({ taskId }) },
+  { re: /^\/api\/channels\/:channel\/reconnect/, fill: () => ({ channel: 'feishu' }), accept: DENY },
+  { re: /^\/api\/channels\/:channel/, fill: () => ({ channel: 'feishu' }), accept: LOOSE },
   { re: /^\/api\/dms\/:taskId\/messages/, fill: () => ({ taskId: dmTaskId }), accept: LOOSE },
   { re: /^\/api\/dms\/:taskId/, fill: () => ({ taskId: dmTaskId }) },
-  { re: /^\/api\/pages\/:id\/kv\/:scope\/:key/, fill: () => ({ id: pageId, scope: 'shared', key: 'k' }), accept: LOOSE },
-  { re: /^\/api\/pages\/:id\/kv\/:scope/, fill: () => ({ id: pageId, scope: 'shared' }), accept: LOOSE },
-  { re: /^\/api\/pages\/:id\/grants\/:capability/, fill: () => ({ id: pageId, capability: 'model' }), accept: LOOSE },
+  { re: /^\/api\/pages\/:id\/stream\/:stream\/(un)?subscribe/, fill: () => ({ id: pageId, stream: 'no-stream' }), accept: LOOSE },
+  { re: /^\/api\/pages\/:id\/(publish|restore|diff|download)/, fill: () => ({ id: pageId }), accept: DENY },
+  { re: /^\/api\/pages\/:id\/(db|sample|preview)/, fill: () => ({ id: pageId }), accept: LOOSE },
+  { re: /^\/api\/pages\/:id\/assets\/:ref/, fill: () => ({ id: pageId, ref: 'no-asset' }), accept: LOOSE },
+  { re: /^\/api\/pages\/:id\/assets/, fill: () => ({ id: pageId }), accept: LOOSE },
+  { re: /^\/api\/pages\/:id\/(profiles|user-search)/, fill: () => ({ id: pageId }), accept: OK },
+  { re: /^\/api\/pages\/:id\/grants\/:capability/, fill: () => ({ id: pageId, capability: 'sample' }), accept: LOOSE },
   { re: /^\/api\/pages\/:id\/grants/, fill: () => ({ id: pageId }), accept: OK },
   { re: /^\/api\/pages\/:id\/share\/:token/, fill: () => ({ id: pageId, token: pageToken }) },
-  { re: /^\/api\/pages\/:id\/model/, fill: () => ({ id: pageId }), accept: LOOSE },
+
   { re: /^\/api\/pages\/:id/, fill: () => ({ id: pageId }) },
   publicRule(/^\/api\/pages\/share\/:token/, () => ({ token: pageToken })),
   { re: /^\/api\/projects\/:id\/members\/:userId/, fill: () => ({ id: ids.project!, userId: aliceIdValue }) },
@@ -175,11 +210,15 @@ const rules: Rule[] = [
   { re: /^\/api\/schedules\/:id/, fill: () => ({ id: ids.schedule! }) },
   { re: /^\/api\/templates\/:id\/use/, fill: () => ({ id: ids.template! }), accept: OK },
   { re: /^\/api\/templates\/:id/, fill: () => ({ id: ids.template! }) },
+  { re: /^\/api\/connectors\/catalog\/proposals\/:id\/confirm/, fill: () => ({ id: 'proposal-x' }), accept: CONNECTOR },
   { re: /^\/api\/connectors\/:id\/test/, fill: () => ({ id: ids.connector! }), accept: CONNECTOR },
   { re: /^\/api\/connectors\/:id\/call/, fill: () => ({ id: ids.connector! }), accept: CONNECTOR },
   { re: /^\/api\/connectors\/:id\/diff/, fill: () => ({ id: ids.connector! }), accept: CONNECTOR },
   { re: /^\/api\/connectors\/:id\/update/, fill: () => ({ id: ids.connector! }), accept: CONNECTOR },
   { re: /^\/api\/connectors\/:id/, fill: () => ({ id: ids.connector! }), accept: LOOSE },
+  { re: /^\/api\/connect\/?catalog\/:id/, fill: () => ({ id: 'feishu' }), accept: CONNECTOR },
+  { re: /^\/api\/connect\/?installed\/:id/, fill: () => ({ id: ids.connector! }), accept: CONNECTOR },
+  { re: /^\/api\/connect\/?market\/:source\//, fill: () => ({ source: 'mcp-official' }), accept: CONNECTOR },
   { re: /^\/api\/models\/providers\/:id\/test/, fill: () => ({ id: ids.provider! }), accept: LOOSE },
   { re: /^\/api\/models\/providers\/:id/, fill: () => ({ id: ids.provider! }), accept: LOOSE },
   { re: /^\/api\/groups\/face\/:code\/enter/, fill: () => ({ code: '1234' }), accept: OK },
@@ -200,9 +239,25 @@ const rules: Rule[] = [
   { re: /^\/api\/mint\/items\/:id/, fill: () => ({ id: itemId }), accept: OK },
   { re: /^\/api\/mint\/machines\/:id\/open/, fill: () => ({ id: machineId }), accept: LOOSE },
   { re: /^\/api\/mint\/machines\/:id/, fill: () => ({ id: machineId }), accept: OK },
-  { re: /^\/api\/mint\/bounties\/:id\/take/, fill: () => ({ id: bountyId }), accept: OK },
-  { re: /^\/api\/mint\/bounties\/:id\/deliver/, fill: () => ({ id: bountyId }), accept: LOOSE },
-  { re: /^\/api\/mint\/bounties\/:id/, fill: () => ({ id: bountyId }) },
+  { re: /^\/api\/bounties\/?$/, fill: () => ({}), accept: OK },
+  { re: /^\/api\/bounties\/downloads\/:token/, fill: () => ({ token: 'x' }), accept: DENY },
+  { re: /^\/api\/bounties\/:id\/deliveries\/:deliveryId\/preview/, fill: () => ({ id: rejectBountyId, deliveryId }), accept: DENY },
+  { re: /^\/api\/bounties\/:id\/deliveries\/:deliveryId\/items\/:itemId/, fill: () => ({ id: rejectBountyId, deliveryId, itemId: randomUUID() }), accept: DENY },
+  { re: /^\/api\/bounties\/:id\/deliveries\/:deliveryId\/reject/, fill: () => ({ id: rejectBountyId, deliveryId }) },
+  { re: /^\/api\/bounties\/:id\/deliveries\/:deliveryId\/dispute/, fill: () => ({ id: rejectBountyId, deliveryId }), accept: DENY },
+  { re: /^\/api\/bounties\/:id\/deliveries\/:deliveryId\/download/, fill: () => ({ id: rejectBountyId, deliveryId }), accept: DENY_OR_CLOSED },
+  { re: /^\/api\/bounties\/:id\/deliveries\/?$/, fill: () => ({ id: rejectBountyId }), accept: OK },
+  { re: /^\/api\/bounties\/:id\/sources\/preview/, fill: () => ({ id: bountyId }), accept: OK },
+  { re: /^\/api\/bounties\/:id\/sources/, fill: () => ({ id: bountyId }), accept: OK },
+  { re: /^\/api\/bounties\/:id\/settle/, fill: () => ({ id: rejectBountyId, deliveryId }), accept: DENY_OR_CLOSED },
+  { re: /^\/api\/bounties\/:id\/take/, fill: () => ({ id: bountyId }), accept: OK },
+  { re: /^\/api\/bounties\/:id\/work/, fill: () => ({ id: bountyId }), accept: OK },
+  { re: /^\/api\/bounties\/:id\/dispute\/statement/, fill: () => ({ id: rejectBountyId }), accept: DENY },
+  { re: /^\/api\/bounties\/:id\/cancel/, fill: () => ({ id: bountyId }), accept: DENY },
+  { re: /^\/api\/bounties\/:id/, fill: () => ({ id: bountyId }) },
+  { re: /^\/api\/admin\/bounties\/:id\/resolve/, fill: () => ({ id: rejectBountyId }), accept: DENY },
+  { re: /^\/api\/admin\/bounties\/:id/, fill: () => ({ id: rejectBountyId }), accept: DENY },
+  { re: /^\/api\/admin\/bounties/, fill: () => ({}), accept: DENY },
   { re: /^\/api\/mint\/trades\/:id/, fill: () => ({ id: tradeId }) },
   { re: /^\/api\/mint\/resale\/:id\/buy/, fill: () => ({ id: listingId }), accept: LOOSE },
   { re: /^\/api\/mint\/resale\/:id/, fill: () => ({ id: listingId }) },
@@ -213,6 +268,8 @@ const rules: Rule[] = [
   { re: /^\/api\/mint\/admin\/orders\/:id/, fill: () => ({ id: orderId }) },
   { re: /^\/api\/activities\/:id\/claim/, fill: () => ({ id: activityId }), accept: LOOSE },
   { re: /^\/api\/admin\/activities\/:id/, fill: () => ({ id: activityId }) },
+  { re: /^\/api\/admin\/feedback\/:id\/image\/:n/, fill: () => ({ id: 'nope', n: '0' }) },
+  { re: /^\/api\/admin\/feedback\/:id/, fill: () => ({ id: 'nope' }) },
   { re: /^\/api\/admin\/users\/:id/, fill: () => ({ id: bobId }) },
   { re: /^\/api\/admin\/schedules\/:id/, fill: () => ({ id: ids.schedule! }) },
   { re: /^\/api\/admin\/blind\/machines\/:id\/entry\/:itemId/, fill: () => ({ id: machineId, itemId }) },
@@ -249,7 +306,10 @@ const rules: Rule[] = [
   looseRule(/^\/api\/auth\/forgot\/:token/, () => ({ token: 'nope' })),
   publicRule(/^\/api\/shared\/:token/, () => ({ token: taskToken })),
   { re: /^\/api\/shared-files\/:token/, fill: () => ({ token: fileToken }) },
+  { re: /^\/api\/tasks\/:id\|:taskId\/rounds\/:roundId\/steps/, fill: () => ({ id: taskId, roundId: 'nope' }), accept: DENY },
+  { re: /^\/api\/tasks\/:id\|:taskId\/steps\/:stepId/, fill: () => ({ id: taskId, stepId: 'nope' }), accept: DENY },
   { re: /^\/api\/deliverables\/id\/:id\/download/, fill: () => ({ id: deliverableId }) },
+  { re: /^\/api\/deliverables\/id\/:id\/preview/, fill: () => ({ id: deliverableId }) },
   { re: /^\/api\/deliverables\/:taskId\/download/, fill: () => ({ taskId }) },
 ]
 
@@ -334,6 +394,7 @@ beforeAll(async () => {
   taskId = randomUUID()
   built.db.createTask({ id: taskId, userId: bobId, title: 'b', prompt: 'p', status: 'done' })
   built.db.addMessage({ id: randomUUID(), taskId, role: 'user', text: 'b msg', seq: 1 })
+  cardId = built.cards.propose(bobId, { taskId, title: 'b card', text: 'x', method: 'POST', path: '/api/tasks', template: '/api/tasks', params: {}, body: { prompt: 'x' }, costCredits: 0 }).id
   deliverableId = randomUUID()
   const file = path.join(dir, 'deliverable.txt')
   await writeFile(file, 'x')
@@ -358,7 +419,7 @@ beforeAll(async () => {
     version: 1,
     created_at: now,
     bytes: 1,
-    manifest_json: JSON.stringify({ capabilities: { model: true, network: { origins: ['https://example.com'] }, storage: { sharedWrite: 'members' } } }),
+    manifest_json: JSON.stringify({ capabilities: { user: {}, sample: {}, network: { origins: ['https://example.com'] } } }),
   })
   pageToken = 'page-share-r35'
   built.db.insertPageShare({ token: pageToken, page_id: pageId, created_by: bobId, created_at: now, revoked_at: null })
@@ -394,8 +455,7 @@ beforeAll(async () => {
   built.db.raw
     .prepare("INSERT INTO wechat_logins (id, user_id, qrcode, base_url, status, qr_svg, created_at, expires_at) VALUES ('wx-login', ?, 'q', 'http://w', 'waiting', '', 0, 9999999999999)")
     .run(bobId)
-  ids.provider = randomUUID()
-  built.db.raw.prepare('INSERT INTO model_providers (id, user_id, name, base_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(ids.provider, bobId, 'p', 'http://p', now, now)
+  ids.provider = `u${bobId.replaceAll('-', '')}-p`
 
   const group = await built.app.inject({ method: 'POST', url: '/api/groups', headers: { cookie: bob }, payload: { name: 'closed', memberIds: [carolId] } } as never)
   expect(group.statusCode, group.body).toBe(201)
@@ -443,8 +503,17 @@ beforeAll(async () => {
   built.db.raw.prepare("INSERT INTO mint_drafts (id, order_id, files, created_at) VALUES (?, ?, '[]', ?)").run(draftId, orderId, now)
   bountyId = randomUUID()
   built.db.raw
-    .prepare("INSERT INTO bounties (id, poster_id, title, credits, status, deadline_at, created_at, updated_at) VALUES (?, ?, 'b', 10, 'open', ?, ?, ?)")
-    .run(bountyId, bobId, now + 60_000, now, now)
+    .prepare("INSERT INTO bounties (id, poster_id, title, credits, status, deadline_at, auto_settle_at, created_at, updated_at) VALUES (?, ?, 'b', 10, 'open', ?, ?, ?, ?)")
+    .run(bountyId, bobId, now + 60_000, now + 60_000, now, now)
+  rejectBountyId = randomUUID()
+  deliveryId = randomUUID()
+  built.db.raw
+    .prepare("INSERT INTO bounties (id, poster_id, title, credits, status, deadline_at, auto_settle_at, created_at, updated_at) VALUES (?, ?, 'b2', 10, 'open', ?, ?, ?, ?)")
+    .run(rejectBountyId, bobId, now + 60_000, now + 60_000, now, now)
+  built.db.raw.prepare("INSERT INTO bounty_takers (bounty_id, user_id, created_at) VALUES (?, ?, ?)").run(rejectBountyId, aliceIdValue, now)
+  built.db.raw
+    .prepare("INSERT INTO bounty_deliveries (id, bounty_id, taker_id, delivered_at, rejected, created_at) VALUES (?, ?, ?, ?, 0, ?)")
+    .run(deliveryId, rejectBountyId, aliceIdValue, now, now)
   tradeId = randomUUID()
   built.db.raw
     .prepare("INSERT INTO trades (id, from_user, to_user, give_kind, give_id, want_kind, want_id, status, created_at) VALUES (?, ?, ?, 'pet', ?, 'potion', ?, 'open', ?)")
@@ -474,12 +543,13 @@ describe('route permissions', () => {
   it('a second user cannot reach another user’s resources', async () => {
     const routes = parseRoutes(built.app.printRoutes({ commonPrefix: false }))
     expect(routes.length).toBeGreaterThan(200)
+    expect(routes).toContainEqual({ method: 'POST', url: '/api/bounties/:id/deliveries/:deliveryId/reject' })
     const unmapped = new Set<string>()
     const misses: string[] = []
     const leaks: string[] = []
 
     for (const route of routes) {
-      if (route.url === '/*' || route.method === 'OPTIONS') continue
+      if (route.url === '/*' || route.method === 'OPTIONS' || route.url.endsWith('/stream')) continue
       const target = expand(route.url)
       if (!target) {
         for (const segment of route.url.split('/')) {

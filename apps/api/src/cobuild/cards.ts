@@ -104,6 +104,7 @@ export function propose(db: Db, buildId: string, userId: string, input: Record<s
   const title = text(input.title, MAX_TITLE)
   const goal = text(input.goal, MAX_TEXT)
   const acceptance = text(input.acceptance, MAX_TEXT)
+  if (input.size !== undefined && input.size !== 'S' && input.size !== 'M') throw new HttpError(400, 'invalid_input', 'size 只有 S 或 M')
   const size = input.size === 'M' ? 'M' : 'S'
   const points = type === 'trial' ? 0 : size === 'M' ? 2 : 1
   const id = randomUUID()
@@ -114,23 +115,25 @@ export function propose(db: Db, buildId: string, userId: string, input: Record<s
   if (bumped.changes === 0) throw new HttpError(429, 'daily_cap', `今天提的卡到上限了（${maxPerDay} 张）`)
   db.raw
     .prepare('INSERT INTO cobuild_cards (id, build_id, proposer_id, type, needs_vote, needs_dep, title, goal, acceptance, paths, size, core, points, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(id, buildId, userId, type, input.needsVote === true ? 1 : 0, input.needsDep === true ? 1 : 0, title, goal, acceptance, JSON.stringify(paths), size, input.core === true && type !== 'trial' ? 1 : 0, points, Date.now())
+    .run(id, buildId, userId, type, 0, input.needsDep === true ? 1 : 0, title, goal, acceptance, JSON.stringify(paths), size, 0, points, Date.now())
   return board(db, buildId).find((card) => card.id === id)!
 }
 
-export function like(db: Db, buildId: string, cardId: string, userId: string): number {
+export function like(db: Db, buildId: string, cardId: string, userId: string): { likes: number; changed: boolean } {
   const card = db.raw.prepare('SELECT likes FROM cobuild_cards WHERE id = ? AND build_id = ?').get(cardId, buildId) as { likes: number } | undefined
   if (!card) throw new HttpError(404, 'not_found', '没有这张卡')
   const added = db.raw.prepare('INSERT OR IGNORE INTO cobuild_card_likes (card_id, user_id, created_at) VALUES (?, ?, ?)').run(cardId, userId, Date.now())
   if (added.changes > 0) db.raw.prepare('UPDATE cobuild_cards SET likes = likes + 1 WHERE id = ?').run(cardId)
-  return (db.raw.prepare('SELECT likes FROM cobuild_cards WHERE id = ?').get(cardId) as { likes: number }).likes
+  return { likes: (db.raw.prepare('SELECT likes FROM cobuild_cards WHERE id = ?').get(cardId) as { likes: number }).likes, changed: added.changes > 0 }
 }
 
-export function note(db: Db, buildId: string, cardId: string, userId: string, raw: unknown): void {
+export function note(db: Db, buildId: string, cardId: string, userId: string, raw: unknown): string {
   const body = text(raw, MAX_NOTE)
   const card = db.raw.prepare('SELECT 1 FROM cobuild_cards WHERE id = ? AND build_id = ?').get(cardId, buildId)
   if (!card) throw new HttpError(404, 'not_found', '没有这张卡')
-  db.raw.prepare('INSERT INTO cobuild_card_notes (id, card_id, user_id, text, created_at) VALUES (?, ?, ?, ?, ?)').run(randomUUID(), cardId, userId, body, Date.now())
+  const id = randomUUID()
+  db.raw.prepare('INSERT INTO cobuild_card_notes (id, card_id, user_id, text, created_at) VALUES (?, ?, ?, ?, ?)').run(id, cardId, userId, body, Date.now())
+  return id
 }
 
 export function notes(db: Db, cardId: string): { id: string; text: string; by: string; at: string }[] {

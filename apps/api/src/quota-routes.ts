@@ -4,7 +4,7 @@ import type { SessionUser } from './auth.js'
 import type { Accounts } from './auth.js'
 import type { Db } from './db.js'
 import { HttpError } from './tasks.js'
-import { QUOTA_PERIODS, parseLimits, periodLabel, presetText, writeDayRule, type QuotaPeriod, type QuotaService } from './quota.js'
+import { QUOTA_PERIODS, parseLimits, periodLabel, presetText, writeDayRule, type QuotaPeriod, type QuotaService, type UsageLimit } from './quota.js'
 
 const MAX_RULES = 2_000
 
@@ -36,6 +36,8 @@ export async function quotaRoutes(app: FastifyInstance, options: { db: Db; quota
       }
       return groupBook.find((row) => row.name === rule.name || row.id === rule.name)?.name ?? rule.name
     }
+    const dayRule: UsageLimit = { scope: 'all', key: 'all', name: '总共', points: 0, period: 'day', action: 'remind', line: 0 }
+    const usedPoints = quota.state(user.id, dayRule, zone, Date.now()).used
     const checks = rules.map((rule) => {
       const peer = rule.scope === 'friend' ? friendBook.find((row) => row.display_name === rule.name || row.username === rule.name || row.id === rule.name) : undefined
       const group = rule.scope === 'group' ? groupBook.find((row) => row.name === rule.name || row.id === rule.name) : undefined
@@ -54,6 +56,7 @@ export async function quotaRoutes(app: FastifyInstance, options: { db: Db; quota
       text: quota.text(user.id),
       rules,
       tokensPerPoint: quota.tokensPerPoint,
+      usedPoints,
       defaultGroupPoints: quota.defaultGroupPoints,
       presets: quota.presets.map((preset) => ({ ...preset, text: presetText(preset) })),
       checks: checks.map(({ rule, check }) => ({

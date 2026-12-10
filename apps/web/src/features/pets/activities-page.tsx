@@ -1,16 +1,18 @@
 import { CalendarCheck, CalendarOff, Check, Gift } from '@/components/icons'
 import { Spinner } from '@/components/ui/spinner'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
+import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
+import { ClipLayer, StillImage } from '@/components/cat-head/clip'
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { formatTime } from '@/lib/format'
 
-import { useActivities, useClaim, useDrinkPotion, usePets, usePotions } from './data'
+import { activitiesKey, useActivities, useClaim, useDrinkPotion, usePets, usePotions } from './data'
 import { DrinkStage } from './drink-stage'
 import { petError, rewardText } from './labels'
 import type { Activity, Potion, Reward } from './types'
@@ -29,7 +31,7 @@ function ActivityCard({ activity, onClaimed }: { activity: Activity; onClaimed: 
   const submit = (): void => {
     claim.mutate(activity.id, {
       onSuccess: (body) => {
-        toast.success(`领到了：${activity.rewards.map(rewardText).join('、')}`)
+        toast.success(`领到了：${activity.rewards.map(rewardText).join('、')}`, { position: 'bottom-center' })
         onClaimed(body.rewards as Claimed[])
       },
       onError: (error) => toast.error(`${petError(error).title} · ${petError(error).hint}`),
@@ -38,12 +40,9 @@ function ActivityCard({ activity, onClaimed }: { activity: Activity; onClaimed: 
   return (
     <article className="overflow-hidden rounded-xl border bg-card">
       {preview && (
-        <div className="aspect-[3/2] overflow-hidden bg-muted">
-          {preview.clip ? (
-            <video className="size-full object-cover" poster={preview.clip.poster} src={preview.clip.url} muted loop autoPlay playsInline />
-          ) : (
-            <img className="size-full object-cover" src={preview.portrait ?? ''} alt="" />
-          )}
+        <div className="relative aspect-[3/2] overflow-hidden bg-muted">
+          <StillImage className="size-full" sources={[preview.clip?.poster, preview.portrait]} alt="" />
+          {preview.clip && <ClipLayer src={preview.clip.url} label="" loop autoPlay />}
         </div>
       )}
       <div className="space-y-2 p-3">
@@ -57,32 +56,49 @@ function ActivityCard({ activity, onClaimed }: { activity: Activity; onClaimed: 
             {activity.kind === 'checkin' ? <CalendarCheck className="size-5" /> : <Gift className="size-5" />}
           </span>
         </div>
-        {activity.condition === 'task_used_today' && !activity.eligible && !activity.claimed && (
-          <p className="text-xs text-muted-foreground">让噜噜干一次活</p>
-        )}
-        {activity.claimed ? (
-          <Button className="w-full" variant="secondary" disabled><Check /> 领过了</Button>
-        ) : activity.eligible && started ? (
-          <Button className="w-full" disabled={claim.isPending} onClick={submit}>
-            {claim.isPending && <Spinner />} {activity.kind === 'checkin' ? '签到' : '领取'}
-          </Button>
-        ) : started ? (
-          <p className="py-1.5 text-xs text-muted-foreground">进度 0/1</p>
-        ) : (
-          <Button className="w-full" variant="outline" disabled>还没开始</Button>
-        )}
-        {activity.condition === 'task_used_today' && !activity.eligible && !activity.claimed && (
-          <Button className="w-full" variant="outline" size="sm" asChild>
-            <Link to="/">让噜噜干活</Link>
-          </Button>
-        )}
+        <div className="flex min-h-9 items-center">
+          {activity.claimed ? (
+            <Button className="w-full" variant="secondary" disabled><Check /> 领过了</Button>
+          ) : activity.eligible && started ? (
+            <Button className="w-full" disabled={claim.isPending} onClick={submit}>
+              {claim.isPending && <Spinner />} {activity.kind === 'checkin' ? '签到' : '领取'}
+            </Button>
+          ) : started && activity.condition !== 'message_today' ? (
+            <p className="text-xs text-muted-foreground">进度 0/1</p>
+          ) : started ? (
+            <Button className="w-full" variant="outline" asChild>
+              <Link to="/">去和噜噜聊一句</Link>
+            </Button>
+          ) : (
+            <Button className="w-full" variant="outline" disabled>还没开始</Button>
+          )}
+        </div>
       </div>
     </article>
   )
 }
 
+/** Shanghai is UTC+8 with no DST; the daily card flips at its midnight. */
+function untilShanghaiMidnight(): number {
+  const local = new Date(Date.now() + 8 * 60 * 60_000)
+  const next = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + 1) - 8 * 60 * 60_000
+  return next - Date.now() + 50
+}
+
 export function ActivitiesPage() {
+  const client = useQueryClient()
   const activities = useActivities()
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>
+    const arm = (): void => {
+      timer = setTimeout(() => {
+        void client.invalidateQueries({ queryKey: activitiesKey })
+        arm()
+      }, untilShanghaiMidnight())
+    }
+    arm()
+    return () => clearTimeout(timer)
+  }, [client])
   const pets = usePets()
   const potions = usePotions()
   const drink = useDrinkPotion()
@@ -134,7 +150,7 @@ export function ActivitiesPage() {
       </div>
       <Dialog open={Boolean(pending)} onOpenChange={(open) => !open && setPending(null)}>
         <DialogContent className="max-w-lg">
-          <DialogTitle>「{pending?.transform?.name ?? '这瓶药水'}」给谁喝？</DialogTitle>
+          <DialogTitle className="pr-3">「{pending?.transform?.name ?? '这瓶药水'}」给谁喝？</DialogTitle>
           <DialogDescription>这瓶喝完就没了，会多一段它的动作。</DialogDescription>
           <DrinkStage
             pets={active}

@@ -1,6 +1,6 @@
 import type { Db } from '../db.js'
 import { EDITION_SIZE } from './constants.js'
-import { mediaUrl, PORTRAIT, viewClips, type MediaClip } from './media.js'
+import { alphaNames, alphaPortrait, mediaUrl, PORTRAIT, viewClips, type MediaClip } from './media.js'
 import { Tax } from './tax.js'
 import type { ItemRow, MintKind, MintManifest } from './types.js'
 
@@ -77,7 +77,12 @@ export interface ItemView {
   remaining: number | null
   contentHash: string
   manifest: MintManifest
+  /** Alpha WebP when the item has a transparent still, else the original. */
   portrait: string | null
+  /** Original still, used when the transparent picture cannot decode. */
+  portraitFallback?: string
+  portraitAlpha?: { png: string; webp: string }
+  transparentPortrait?: boolean
   /** 384px portrait for lists; absent on old rows. */
   portraitSmall?: string
   /** Multi-angle sheet (1024 detail) when the character has one. */
@@ -108,6 +113,11 @@ function portraitOf(row: ItemRow): { url: string; small?: string } {
   const url = (portrait?.fileId ? portrait.url : undefined) ?? mediaUrl('items', row.id, PORTRAIT)
   return { url, ...(portrait?.smallUrl ? { small: portrait.smallUrl } : {}) }
 }
+/** Generated 384px alpha still; `null` until the first scan writes one. */
+export const PORTRAIT_ALPHA_SMALL = 'portrait-alpha-384.webp'
+export function hasItemFile(db: Db, id: string, name: string): boolean {
+  return db.raw.prepare('SELECT 1 FROM gen_files WHERE item_id = ? AND name = ? LIMIT 1').get(id, name) !== undefined
+}
 
 export function viewItem(db: Db, row: ItemRow): ItemView {
   const owner = db.user(row.operator_id)
@@ -116,6 +126,8 @@ export function viewItem(db: Db, row: ItemRow): ItemView {
   const fee = tax.fee(row)
   const price = tax.total(row)
   const official = row.operator_id === 'platform'
+  const manifest = parseManifest(row)
+  const alpha = row.kind === 'character' ? alphaPortrait(manifest) : undefined
   return {
     id: row.id,
     kind: row.kind,
@@ -126,12 +138,20 @@ export function viewItem(db: Db, row: ItemRow): ItemView {
     issued: row.issued,
     remaining: remaining(row),
     contentHash: row.content_hash,
-    manifest: parseManifest(row),
-    clips: viewClips('items', row.id, JSON.parse(row.clips)),
+    manifest,
+    clips: viewClips('items', row.id, JSON.parse(row.clips), alphaNames(manifest)),
     ...(() => {
       if (row.kind !== 'character' && !clipsHavePortrait(row.clips)) return { portrait: null }
       const own = portraitOf(row)
-      return { portrait: own.url, ...(own.small ? { portraitSmall: own.small } : {}) }
+      if (!alpha) return { portrait: own.url, ...(own.small ? { portraitSmall: own.small } : {}) }
+      const small = hasItemFile(db, row.id, PORTRAIT_ALPHA_SMALL) ? mediaUrl('items', row.id, PORTRAIT_ALPHA_SMALL) : undefined
+      return {
+        portrait: mediaUrl('items', row.id, alpha.webp),
+        portraitFallback: own.url,
+        portraitAlpha: { png: mediaUrl('items', row.id, alpha.png), webp: mediaUrl('items', row.id, alpha.webp) },
+        transparentPortrait: true,
+        ...(small ? { portraitSmall: small } : {}),
+      }
     })(),
     ...(() => {
       const turn = (JSON.parse(row.clips) as { turnaround?: { url?: string; smallUrl?: string } }[])[0]?.turnaround
@@ -150,3 +170,4 @@ export function viewItem(db: Db, row: ItemRow): ItemView {
     ...(owner ? { operatorName: owner.display_name } : {}),
   }
 }
+

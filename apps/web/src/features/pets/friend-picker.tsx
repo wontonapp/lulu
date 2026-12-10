@@ -53,7 +53,8 @@ export function FriendPicker({
     <div className="space-y-1.5">
       <Input
         id={id}
-        value={value}
+        // Settled picks show the nickname; focusing again brings the username back for editing.
+        value={focused ? value : (picked?.name ?? value)}
         placeholder={placeholder}
         autoComplete="off"
         onFocus={() => setFocused(true)}
@@ -74,9 +75,9 @@ export function FriendPicker({
               }}
             >
               <span className="truncate">{match.name}</span>
-              <span className="flex shrink-0 items-center gap-1.5">
-                {!match.friend && <span className="text-[11px] text-warn">不是好友</span>}
-                <span className="font-mono text-[11px] text-muted-foreground">@{match.username}</span>
+              <span className="flex max-w-[60%] min-w-0 items-center gap-1.5">
+                {!match.friend && <span className="shrink-0 text-[11px] text-warn">不是好友</span>}
+                <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">@{match.username}</span>
               </span>
             </button>
           ))}

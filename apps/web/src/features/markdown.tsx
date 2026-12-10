@@ -1,16 +1,15 @@
 import { useEffect, useState } from 'react'
 
-import { Retryable } from '@/components/lazy-route'
+import { isLoaded, Retryable } from '@/lib/retryable'
 import { markdownComponents } from './markdown-link'
 import { cn } from '@/lib/utils'
 
 // Streamdown (markdown + shiki + mermaid) is ~500 kB. Keep it out of the entry
 // chunk: plain text shows immediately and the renderer takes over on load. A
 // failed download keeps the plain text and offers a retry in place.
-import('streamdown/styles.css')
-
-const loadMarkdown = () => import('streamdown').then((m) => ({ default: m.Streamdown }))
-const loadCodeBlock = () => import('streamdown').then((m) => ({ default: m.CodeBlock }))
+const loadStyles = () => import('streamdown/styles.css')
+const loadMarkdown = () => Promise.all([loadStyles(), import('streamdown')]).then(([, m]) => ({ default: m.Streamdown }))
+const loadCodeBlock = () => Promise.all([loadStyles(), import('streamdown')]).then(([, m]) => ({ default: m.CodeBlock }))
 
 export interface MarkdownProps {
   children: string
@@ -21,12 +20,14 @@ export interface MarkdownProps {
 
 export function Markdown({ children, className, mode, isAnimating }: MarkdownProps) {
   const live = mode === 'streaming' || isAnimating
-  const [ready, setReady] = useState(live)
+  // Once the renderer is in memory it paints in the first pass: a second
+  // pass would change every bubble's height under a list that just opened.
+  const [ready, setReady] = useState(() => live || isLoaded(loadMarkdown))
   // Settled history first paints as plain text; the renderer's chunk waits
   // for an idle moment so it does not compete with the shell on a slow link.
   useEffect(() => {
     if (live || ready) return
-    const idle = typeof requestIdleCallback === 'function' ? requestIdleCallback(() => setReady(true), { timeout: 600 }) : null
+    const idle = typeof requestIdleCallback === 'function' ? requestIdleCallback(() => setReady(true), { timeout: 700 }) : null
     const timer = idle === null ? setTimeout(() => setReady(true), 700) : null
     return () => {
       if (idle !== null) cancelIdleCallback(idle)

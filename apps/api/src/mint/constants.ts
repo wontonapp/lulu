@@ -1,26 +1,14 @@
-/**
- * Draft knobs from the plan. All in one place so the numbers are reviewable and
- * a later server config can replace them without hunting through handlers.
- */
-/** Platform catalog: starter cats are free picks, every other roster entry is sold. */
 export const STARTER_CHARACTERS = ['calico', 'cat-white', 'cat'] as const
-/** Shop copies per official item when the roster entry does not set `edition`. */
 export const PLATFORM_EDITION = 10
-/** Placeholder price per official item until the owner settles one; a roster `price` wins. */
 export const PLATFORM_PRICE = 10
 
 export const EDITION_SIZE = 10
 export const MINT_HOLD_CHARACTER = 20
 export const MINT_HOLD_TRANSFORM = 10
-/** Free generations per order; every later one burns MINT_EXTRA_CREDITS. */
 export const FREE_ATTEMPTS = 3
 export const MINT_EXTRA_CREDITS = 1
-export const MONTHLY_GRANT = 30
 export const DAILY_ORDER_LIMIT = 10
 export const ORDER_TTL_MS = 7 * 86_400_000
-/** Draft: how long an accepted or open bounty waits before it is refunded. */
-export const BOUNTY_TTL_MS = 7 * 86_400_000
-/** Draft: 10% of a rights sale, rounded up, never below 1 point. */
 export const TRANSFER_FEE_RATE = 0.1
 export const TRANSFER_FEE_MIN = 1
 export const MAX_TITLE = 120
@@ -41,14 +29,13 @@ export interface MintAction {
  * more than twice the worst run.
  */
 export const AUDIT_MAX_TOKENS = 24_000
-/** Audit tries per clip before the draft is reported as not audited. */
 export const AUDIT_TRIES = 3
 export const AUDIT_RETRY_MS = 800
 
 /**
  * Collation and generation planning also run with reasoning on; a long brief
  * measured 570 reasoning tokens, but the tool JSON is large and the old 2k cap
- * cut real answers. 24k is above the 16k model default and leaves wide room.
+ * cut real answers. 24k leaves wide room below the 24,576 default.
  */
 export const AGENT_MAX_TOKENS = 24_000
 
@@ -69,23 +56,19 @@ const ACTION_FEE_TABLE: { maxSec: number; fee: number }[] = [
   { maxSec: 10, fee: 3 },
 ]
 
-/** Tax tiers by duration; the same slots apply to every resource kind. */
 export const TAX_SLOTS = [4, 6, 8] as const
 export const TAX_DEFAULT = [1, 2, 3] as const
-/** Initial rows; kind-specific edits start from the same table. */
 export const DEFAULT_TAXES: { kind: 'character' | 'transform'; slot: number; amount: number }[] = [
   ...TAX_SLOTS.map((slot, index) => ({ kind: 'character' as const, slot, amount: TAX_DEFAULT[index]! })),
   ...TAX_SLOTS.map((slot, index) => ({ kind: 'transform' as const, slot, amount: TAX_DEFAULT[index]! })),
 ]
 
-/** `null` means the action is too long. Input is rounded up to whole points. */
 export function actionFee(durationSec: number): number | null {
   const seconds = Math.ceil(durationSec)
   if (seconds < 1) return 1
   return ACTION_FEE_TABLE.find((step) => seconds <= step.maxSec)?.fee ?? null
 }
 
-/** Characters cost one point; transforms cost one point per action fee. */
 export function platformFee(kind: 'character' | 'transform', actions: MintAction[]): number {
   if (kind === 'character') return 1
   return actions.reduce((sum, action) => sum + (actionFee(action.durationSec) ?? 3), 0)
@@ -95,7 +78,6 @@ export function transferFee(price: number): number {
   return Math.max(TRANSFER_FEE_MIN, Math.ceil(price * TRANSFER_FEE_RATE))
 }
 
-/** Validates and trims `manifest.actions`; returns a reason for a bad entry. */
 export function normalizeActions(raw: unknown): { actions: MintAction[]; error?: string } {
   if (!Array.isArray(raw)) return { actions: [], error: 'actions 要是数组' }
   if (raw.length !== 1) return { actions: [], error: '变身恰好一个动作（一瓶药水就是一段片子）' }
@@ -114,40 +96,10 @@ export function normalizeActions(raw: unknown): { actions: MintAction[]; error?:
   return { actions }
 }
 
-/**
- * The three base states a minted character gets. The idle clip comes with the
- * draft; working and signature are queued by the platform after confirmation.
- * The signature motion is proposed by the agent and confirmed in the summary.
- */
 export const CHARACTER_STATES = [
-  { key: 'idle', label: '待机', durationSec: 4, motion: 'The character gently rocks forward and back a tiny bit, three slow soft rocks.' },
-  { key: 'working', label: '干活', durationSec: 4, motion: 'The character bounces gently in place, six small low bounces in a steady rhythm, squashing softly when it lands.' },
+  { key: 'idle', label: '待机', durationSec: 3, motion: 'The character gently rocks forward and back a tiny bit, three slow soft rocks.' },
+  { key: 'working', label: '干活', durationSec: 3, motion: 'The character bounces gently in place, four small low bounces in a steady rhythm, squashing softly when it lands.' },
 ] as const
-
-export type CharacterStateKey = 'idle' | 'working' | 'signature'
-
-/** Agent state events to one of the three clips. Unknown events fall back to idle. */
-export const EVENT_STATES: Record<string, CharacterStateKey> = {
-  idle: 'idle',
-  listening: 'idle',
-  sleeping: 'idle',
-  blink: 'idle',
-  working: 'working',
-  thinking: 'working',
-  waiting: 'working',
-  speaking: 'signature',
-  happy: 'signature',
-  celebrate: 'signature',
-  signature: 'signature',
-}
-
-/**
- * The one place an event becomes a clip. Rules come from display_rules; the
- * fallback keeps an old database usable while its seed rules load.
- */
-export function resolveClip(rules: { trigger_key: string; clip: string }[], event: string): string {
-  return rules.find((rule) => rule.trigger_key === event)?.clip ?? EVENT_STATES[event] ?? 'idle'
-}
 
 /** Multi-angle sheet from the portrait; display only, never a video reference. */
 export const TURNAROUND_PROMPT =
@@ -156,4 +108,13 @@ export const TURNAROUND_PROMPT =
     'Every view has exactly the same fur colours, the same ears and the same headwear or accessory as <Picture 1>; anything worn on the head stays on the head in all four views, drawn the same way. All four views are the same round plush ball head and the outline stays round at every angle: only the ears, the headwear and the tail at the back break it.',
     'The back view shows the smooth round dome of fur at the back of the head, the backs of the two ears and the back of any headwear. Where the face is visible it is exactly as in <Picture 1>: the two black felt blocks with a stepped top edge sit at the same place on a flat plush face, and from below the eyes to the bottom edge of the head is the same smooth fur. Both three-quarter views keep the same flat plush face on the round ball, with the far eye partly visible and whole, and the facial markings stay printed flat on the fur in the plane of the face.',
     'Each view is one round plush head resting on the ground with a soft contact shadow, the same head as the others apart from the turned angle. Exactly the same plain background as <Picture 1>, soft studio lighting.',
+  ].join(' ')
+
+/** Turnaround for user designs, which may have a body, limbs, mouth and tail. */
+export const USER_TURNAROUND_PROMPT =
+  [
+    'Edit <Picture 1>: a character turnaround sheet of the same soft plush character from <Picture 1>, shown four times in a two by two grid, all four the same size, evenly spaced with plenty of room around each: top left the front view, top right a three-quarter view turned to its left, bottom left a three-quarter view turned to its right, bottom right the back view.',
+    'Every view keeps exactly the same fur colours, body shape, limbs, tail, ears, mouth and headwear or accessory as <Picture 1>; anything worn on the head stays on the head in all four views, drawn the same way.',
+    'The back view shows the back of the body and any tail, with the backs of the ears and headwear. Where the face is visible the two black felt blocks with a stepped top edge sit at the same place, and the mouth keeps the same shape as <Picture 1>.',
+    'Each view is the same plush character standing on the ground with a soft contact shadow, the same character as the others apart from the turned angle. Exactly the same plain background as <Picture 1>, soft studio lighting.',
   ].join(' ')

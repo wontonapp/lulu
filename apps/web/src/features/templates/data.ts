@@ -1,13 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '@/lib/api'
+import { useCacheVerified } from '@/lib/query-cache'
 import type { Template } from '@/lib/types'
 
 export const templatesKey = ['templates'] as const
 
 export function useTemplates() {
+  const verified = useCacheVerified()
   return useQuery({
     queryKey: templatesKey,
+    enabled: verified,
     queryFn: async () => (await api<{ templates: Template[] }>('/api/templates')).templates,
     staleTime: 60_000,
   })

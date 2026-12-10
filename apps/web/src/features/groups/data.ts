@@ -1,28 +1,35 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { groupsKey } from '@/lib/query-keys'
 
+import { overviewKey } from '@/features/agents/data'
 import { useLive } from '@/features/events/live'
 import type { FaceCodeView, GroupInvite, GroupLimitsPayload, GroupSummary, GroupView } from '@cellar/shared'
 
 import { api } from '@/lib/api'
+import { useCacheVerified } from '@/lib/query-cache'
 
-export const groupsKey = ['groups'] as const
+export { groupsKey } from '@/lib/query-keys'
+
 
 export function useGroups() {
   const live = useLive()
+  const verified = useCacheVerified()
   return useQuery({
     queryKey: groupsKey,
     queryFn: () => api<{ groups: GroupSummary[]; invites: GroupInvite[] }>('/api/groups'),
+    enabled: verified,
     refetchInterval: live ? false : 60_000,
   })
 }
 
 /** `since` keeps the unread boundary at the moment the chat was opened. */
-export function useGroup(groupId: string | null, since: number | null = null, enabled = true) {
+export function useGroup(groupId: string | null) {
   const live = useLive()
+  const verified = useCacheVerified()
   return useQuery({
     queryKey: ['group', groupId],
-    queryFn: () => api<{ group: GroupView }>(`/api/groups/${encodeURIComponent(groupId!)}`, { query: since === null ? {} : { since } }),
-    enabled: groupId !== null && enabled,
+    queryFn: () => api<{ group: GroupView }>(`/api/groups/${encodeURIComponent(groupId!)}`),
+    enabled: groupId !== null && verified,
     refetchInterval: live ? false : (query) => ((query.state.data?.group.typing.length ?? 0) > 0 ? 2_000 : 4_000),
   })
 }
@@ -35,6 +42,7 @@ function useGroupMutation<TArg, TResult>(work: (arg: TArg) => Promise<TResult>) 
     onSettled: () => {
       void client.invalidateQueries({ queryKey: groupsKey })
       void client.invalidateQueries({ queryKey: ['group'] })
+      void client.invalidateQueries({ queryKey: overviewKey })
     },
   })
 }
@@ -65,6 +73,10 @@ export function useAddGroupMember(groupId: string) {
 
 export function useRemoveGroupMember(groupId: string) {
   return useGroupMutation((userId: string) => api(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }))
+}
+
+export function useTrustGroup(groupId: string) {
+  return useGroupMutation((trusted: boolean) => api<{ trusted: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/trust`, { method: 'PUT', body: { trusted } }))
 }
 
 export function useMuteGroup(groupId: string) {
@@ -108,11 +120,12 @@ export function useFaceInput() {
 }
 
 export function useFacePoll(code: string | null) {
+  const live = useLive()
   return useQuery({
     queryKey: ['group-face', code],
     queryFn: () => api<FaceCodeView>(`/api/groups/face/${encodeURIComponent(code!)}`),
     enabled: code !== null,
-    refetchInterval: 1_500,
+    refetchInterval: live ? false : 1_500,
     retry: false,
   })
 }

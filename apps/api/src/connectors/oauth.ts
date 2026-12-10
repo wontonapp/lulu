@@ -13,6 +13,16 @@ interface OAuthData {
   discoveryState?: OAuthDiscoveryState
 }
 
+function pickOAuthData(source: Partial<OAuthData> | undefined): OAuthData {
+  if (!source) return {}
+  return {
+    ...(source.clientInformation ? { clientInformation: source.clientInformation } : {}),
+    ...(source.tokens ? { tokens: source.tokens } : {}),
+    ...(source.codeVerifier ? { codeVerifier: source.codeVerifier } : {}),
+    ...(source.discoveryState ? { discoveryState: source.discoveryState } : {}),
+  }
+}
+
 interface Row {
   connector_id: string
   user_id: string
@@ -58,8 +68,11 @@ export class OAuthStore {
   }
 
   save(id: string, userId: string, change: Partial<OAuthData> & { issuer?: string | null; resource?: string | null; state?: string | null; sessionId?: string | null; authUrl?: string | null; flow?: number | null }): void {
-    const current = this.get(id)
-    const data: OAuthData = { ...(current ?? {}), ...change }
+    const current = this.getOwned(id, userId)
+    const owner = this.#db.prepare('SELECT user_id FROM connector_oauth WHERE connector_id = ?').get(id) as { user_id: string } | undefined
+    if (!current && owner && owner.user_id !== userId) throw new Error('oauth row ownership mismatch')
+    const data: OAuthData = { ...pickOAuthData(current), ...pickOAuthData(change) }
+    for (const key of Object.keys(change) as (keyof OAuthData)[]) if (change[key] === undefined) delete data[key]
     const sealed = this.#crypto.seal(JSON.stringify(data), '')
     const issuer = change.issuer !== undefined ? change.issuer : current?.row.issuer ?? null
     const resource = change.resource !== undefined ? change.resource : current?.row.resource ?? null
@@ -68,15 +81,17 @@ export class OAuthStore {
     const authUrl = change.authUrl !== undefined ? change.authUrl : current?.row.auth_url ?? null
     const sessionId = change.sessionId !== undefined ? change.sessionId : current?.row.session_id ?? null
     const flow = change.flow !== undefined ? change.flow : current?.row.flow_expires_at ?? null
-    this.#db
+    const result = this.#db
       .prepare(
         `INSERT INTO connector_oauth (connector_id, user_id, issuer, resource, client_id, state, session_id, auth_url, data, flow_expires_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(connector_id) DO UPDATE SET issuer = excluded.issuer, resource = excluded.resource,
            client_id = excluded.client_id, state = excluded.state, session_id = excluded.session_id, auth_url = excluded.auth_url,
-           data = excluded.data, flow_expires_at = excluded.flow_expires_at, updated_at = excluded.updated_at`,
+           data = excluded.data, flow_expires_at = excluded.flow_expires_at, updated_at = excluded.updated_at
+         WHERE connector_oauth.user_id = excluded.user_id`,
       )
       .run(id, userId, issuer, resource, clientId, state, sessionId, authUrl, JSON.stringify(sealed), flow, Date.now())
+    if (result.changes !== 1) throw new Error('oauth row ownership mismatch')
   }
 
   byState(state: string): Row | undefined {
@@ -113,12 +128,14 @@ export class OAuthProvider implements OAuthClientProvider {
   readonly #userId: string
   readonly #origin: string
   readonly #store: OAuthStore
+  readonly #httpsOnly: boolean
 
-  constructor(id: string, userId: string, origin: string, store: OAuthStore) {
+  constructor(id: string, userId: string, origin: string, store: OAuthStore, httpsOnly = true) {
     this.#id = id
     this.#userId = userId
     this.#origin = origin.replace(/\/$/, '')
     this.#store = store
+    this.#httpsOnly = httpsOnly
   }
 
   get redirectUrl(): string {
@@ -147,7 +164,7 @@ export class OAuthProvider implements OAuthClientProvider {
   }
 
   clientInformation(): OAuthClientInformationMixed | undefined {
-    return this.#store.get(this.#id)?.clientInformation
+    return this.#store.getOwned(this.#id, this.#userId)?.clientInformation
   }
 
   saveClientInformation(info: OAuthClientInformationMixed): void {
@@ -155,7 +172,7 @@ export class OAuthProvider implements OAuthClientProvider {
   }
 
   tokens(): OAuthTokens | undefined {
-    return this.#store.get(this.#id)?.tokens
+    return this.#store.getOwned(this.#id, this.#userId)?.tokens
   }
 
   saveTokens(tokens: OAuthTokens): void {
@@ -163,7 +180,7 @@ export class OAuthProvider implements OAuthClientProvider {
   }
 
   codeVerifier(): string {
-    return this.#store.get(this.#id)?.codeVerifier ?? ''
+    return this.#store.getOwned(this.#id, this.#userId)?.codeVerifier ?? ''
   }
 
   saveCodeVerifier(verifier: string): void {
@@ -171,14 +188,24 @@ export class OAuthProvider implements OAuthClientProvider {
   }
 
   discoveryState(): OAuthDiscoveryState | undefined {
-    return this.#store.get(this.#id)?.discoveryState
+    return this.#store.getOwned(this.#id, this.#userId)?.discoveryState
   }
 
   saveDiscoveryState(state: OAuthDiscoveryState): void {
-    const issuer = state.authorizationServerMetadata?.issuer ?? state.authorizationServerUrl
-    const expected = state.authorizationServerUrl.replace(/\/$/, '')
-    if (issuer.replace(/\/$/, '') !== expected) {
+    const metadata = state.authorizationServerMetadata
+    if (!metadata?.authorization_endpoint || !metadata.token_endpoint) throw new Error('授权服务器没给出完整端点')
+    const issuer = metadata.issuer
+    const expectedUrl = new URL(state.authorizationServerUrl)
+    if (expectedUrl.username !== '' || expectedUrl.password !== '') throw new Error('授权服务器地址带 userinfo')
+    if (this.#httpsOnly ? expectedUrl.protocol !== 'https:' : !['https:', 'http:'].includes(expectedUrl.protocol)) throw new Error('授权服务器协议不对')
+    if (issuer.replace(/\/$/, '') !== expectedUrl.href.replace(/\/$/, '')) {
       throw new Error(`授权服务器 issuer 和发现地址不一致：${issuer}`)
+    }
+    for (const url of [metadata.token_endpoint, metadata.registration_endpoint, metadata.authorization_endpoint].filter((url): url is string => Boolean(url))) {
+      const parsed = new URL(url)
+      if (this.#httpsOnly ? parsed.protocol !== 'https:' : !['https:', 'http:'].includes(parsed.protocol)) throw new Error(`授权端点协议不对：${url}`)
+      if (parsed.username !== '' || parsed.password !== '') throw new Error(`授权端点带 userinfo：${url}`)
+      if (parsed.origin !== expectedUrl.origin) throw new Error(`授权端点不在 issuer 源：${url}`)
     }
     this.#store.save(this.#id, this.#userId, { discoveryState: state, issuer })
   }
@@ -188,7 +215,7 @@ export class OAuthProvider implements OAuthClientProvider {
   }
 
   invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery'): void {
-    const current = this.#store.get(this.#id)
+    const current = this.#store.getOwned(this.#id, this.#userId)
     if (!current) return
     if (scope === 'all') return this.#store.remove(this.#id, this.#userId)
     const change: Partial<OAuthData> = {}

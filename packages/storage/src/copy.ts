@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { chmod, cp, lstat, mkdir, open, opendir, readdir, readlink, rm, stat } from 'node:fs/promises'
+import { chmod, cp, lstat, mkdir, open, opendir, readdir, readlink, rm } from 'node:fs/promises'
 import { createWriteStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 import { openBeneath, openRoot } from './safe.js'
@@ -8,13 +8,9 @@ import path from 'node:path'
 import { StorageError } from './layout.js'
 
 export interface CopyOptions {
-  /** Top-level names to skip. */
   exclude?: string[]
-  /** Follow links and copy the target bytes instead of the link. */
   dereference?: boolean
-  /** Skip every symlink (also overrides dereference for links). */
   skipLinks?: boolean
-  /** Called for each skipped link, with its source path. */
   onSkip?: (path: string) => void
   dirMode: number
   fileMode: number
@@ -38,10 +34,6 @@ async function fixModes(root: string, options: CopyOptions): Promise<void> {
   await walk(root)
 }
 
-/**
- * Copies a tree with `FICLONE_FORCE` so xfs shares blocks; unsupported
- * filesystems fall back to a full copy and report `false`.
- */
 /**
  * Copies children one by one so a target inside the source is fine. Returns the
  * top-level destinations it created, for a precise fallback cleanup.
@@ -76,6 +68,10 @@ async function cpChildren(source: string, target: string, options: CopyOptions, 
   return created
 }
 
+/**
+ * Copies a tree with `FICLONE_FORCE` so xfs shares blocks; unsupported
+ * filesystems fall back to a full copy and report `false`.
+ */
 export async function copyTree(source: string, target: string, options: CopyOptions): Promise<boolean> {
   let created: string[] = []
   let reflink = true
@@ -99,7 +95,6 @@ export async function copyTree(source: string, target: string, options: CopyOpti
   return reflink
 }
 
-/** Makes `target` match `source` exactly, deleting anything left over. */
 export async function mirrorTree(source: string, target: string, options: CopyOptions): Promise<boolean> {
   const reflink = await copyTree(source, target, options)
   const keep = new Set<string>()
@@ -151,8 +146,9 @@ export async function copyTreeSafe(source: string, target: string, options: Copy
     if (depth > 40) return
     const listing = await opendir(`/proc/self/fd/${dir.fd}`)
     try {
+      const excluded = (one: string): boolean => options.exclude?.some((name) => name.toLowerCase() === one.toLowerCase()) === true
       for await (const entry of listing) {
-        if (rel === '' && options.exclude?.includes(entry.name)) continue
+        if (rel === '' && excluded(entry.name)) continue
         const entryRel = rel === '' ? entry.name : `${rel}/${entry.name}`
         let handle
         try {
@@ -162,7 +158,11 @@ export async function copyTreeSafe(source: string, target: string, options: Copy
           if (code !== 'ELOOP' && code !== 'ENOTDIR') throw error
           const link = await readlink(`/proc/self/fd/${dir.fd}/${entry.name}`).catch(() => null)
           const joined = link === null ? null : path.posix.normalize(path.posix.join(rel, link))
-          if (joined === null || joined.startsWith('..') || path.posix.isAbsolute(joined)) {
+          if (joined !== null && excluded(joined.split('/')[0]!)) {
+            options.onSkip?.(path.join(source, entryRel))
+            continue
+          }
+          if (joined === null || joined === '..' || joined.startsWith('../') || path.posix.isAbsolute(joined)) {
             options.onSkip?.(path.join(source, entryRel))
             continue
           }

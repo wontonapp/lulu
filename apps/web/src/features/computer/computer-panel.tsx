@@ -41,10 +41,10 @@ function TierBadges({ view }: { view: TaskView }) {
           <TooltipTrigger asChild>
             <span className="inline-flex items-center gap-1 rounded border border-warn/50 px-1.5 py-px text-[10px] text-warn">
               <span className="size-1.5 rounded-full bg-warn" />
-              服务器本机
+              未隔离运行
             </span>
           </TooltipTrigger>
-          <TooltipContent>执行环境连不上时，有些命令直接在服务器上运行，没有沙箱隔离</TooltipContent>
+          <TooltipContent>独立运行环境暂时连不上，这一步直接在服务器上运行，未做隔离</TooltipContent>
         </Tooltip>
       )}
       {tiers.map((s) => (
@@ -57,7 +57,7 @@ function TierBadges({ view }: { view: TaskView }) {
               )}
             >
               <span className={cn('size-1.5 rounded-full', s.state === 'ready' ? 'bg-ok' : s.state === 'claiming' ? 'animate-breathe bg-info' : 'bg-muted-foreground/40')} />
-              {s.tier}
+              电脑
             </span>
           </TooltipTrigger>
           <TooltipContent>
@@ -130,7 +130,7 @@ export function ComputerPanel({
         <div className="flex shrink-0 items-center gap-1.5 border-b px-2 py-1.5">
           <TabsList className={mobile ? 'h-8 flex-1' : 'h-8 w-full'}>
             <TabsTrigger value="terminal" className="text-xs">
-              <SquareTerminal /> 终端
+              <SquareTerminal /> 运行记录
             </TabsTrigger>
             <TabsTrigger value="browser" className="text-xs">
               <AppWindow /> 浏览器

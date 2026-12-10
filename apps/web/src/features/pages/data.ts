@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 
 export interface PageSummary {
   id: string
@@ -14,22 +14,50 @@ export interface PageSummary {
 }
 
 export interface PageCapabilities {
-  storage: boolean
-  model: boolean
+  db: boolean
+  user: boolean
+  userScopes: ('profile' | 'email')[]
+  sample: boolean
+  artifact: boolean
+  artifactPublish: boolean
+  assets: boolean
+  assetsUpload: 'interact' | 'admin'
+  downloads: boolean
+  permissions: boolean
+  comments: boolean
   network: boolean
   networkOrigins: string[]
 }
 
+export interface PageViewer {
+  id: string
+  level: 'view' | 'interact' | 'admin' | 'owner'
+  isOwner: boolean
+  canEdit: boolean
+}
+
 export interface PageDetail extends Omit<PageSummary, 'versionCount'> {
+  /** The page had a share link at least once; opening the dialog must not mint one. */
+  hadShare: boolean
   versions: { version: number; createdAt: number; bytes: number }[]
+  /** Event seq of the owning task at fetch time; the panel streams from here. */
+  taskSeq: number
   author: string
   capabilities: PageCapabilities
+  viewer: PageViewer
+  grants: Grant[]
 }
 
 export interface Grant {
-  capability: 'storage:shared' | 'model' | 'network'
+  capability: 'sample' | 'network'
   detail: { origins?: string[] }
   grantedAt: number
+}
+
+export interface DiffFile {
+  path: string
+  status: 'added' | 'removed' | 'changed' | 'binary'
+  lines?: { type: ' ' | '-' | '+'; text: string }[]
 }
 
 export const pageKeys = {
@@ -42,14 +70,6 @@ export function usePages() {
   return useQuery({
     queryKey: pageKeys.list,
     queryFn: async () => (await api<{ pages: PageSummary[] }>('/api/pages')).pages,
-    retry: false,
-  })
-}
-
-export function useSharedPages() {
-  return useQuery({
-    queryKey: [...pageKeys.list, 'shared'],
-    queryFn: async () => (await api<{ pages: (PageSummary & { author: string })[] }>('/api/pages/shared')).pages,
     retry: false,
   })
 }
@@ -85,32 +105,45 @@ export function usePageActions(id?: string) {
   })
   const share = useMutation({
     mutationFn: async () => (await api<{ token: string }>(`/api/pages/${encodeURIComponent(id ?? '')}/share`, { method: 'POST', body: {} })).token,
-    onSuccess: () => void refresh(),
+    onSuccess: () => refresh(),
   })
   const revoke = useMutation({
     mutationFn: (token: string) => api(`/api/pages/${encodeURIComponent(id ?? '')}/share/${encodeURIComponent(token)}`, { method: 'DELETE' }),
-    onSuccess: () => void refresh(),
+    onSuccess: async (_, token) => {
+      await client.invalidateQueries({ queryKey: pageKeys.share(token) })
+      await refresh()
+    },
   })
   const preview = useMutation({
-    mutationFn: async (file: string) =>
-      (await api<{ url: string }>(`/api/pages/${encodeURIComponent(id ?? '')}/preview`, { method: 'POST', body: { file } })).url,
+    mutationFn: async ({ file, version }: { file: string; version?: number }) =>
+      (await api<{ url: string }>(`/api/pages/${encodeURIComponent(id ?? '')}/preview`, { method: 'POST', body: { file, ...(version === undefined ? {} : { version }) } })).url,
   })
   return { rename, remove, restore, share, revoke, preview }
 }
 
+export function usePageDiff(id: string | undefined, from: number | null, to: number | null) {
+  return useQuery({
+    queryKey: ['pages', 'diff', id ?? '', from ?? 0, to ?? 0],
+    queryFn: async () => api<{ from: number; to: number; files: DiffFile[] }>(`/api/pages/${encodeURIComponent(id ?? '')}/diff`, { query: { from: String(from), to: String(to) } }),
+    enabled: !!id && from !== null && to !== null && from !== to,
+    retry: false,
+  })
+}
+
 export interface SharedPage {
-  page: { id: string; title: string; version: number; author: string; capabilities: PageCapabilities }
+  page: { id: string; title: string; version: number; author: string; capabilities: PageCapabilities; viewer: PageViewer }
   url: string
   expiresAt: string
 }
 
-/** Public share metadata; a closed share answers 410 with `closed: true`. */
+/** Share metadata; a closed share answers 410 with `closed: true`. */
 export function useSharedPage(token: string | undefined) {
   return useQuery({
     queryKey: pageKeys.share(token ?? ''),
     queryFn: async () => {
       const response = await fetch(`/api/pages/share/${encodeURIComponent(token ?? '')}`)
-      const body = (await response.json().catch(() => ({}))) as Partial<SharedPage> & { closed?: boolean }
+      const body = (await response.json().catch(() => ({}))) as Partial<SharedPage> & { closed?: boolean; error?: { code?: string; message?: string } }
+      if (!response.ok && response.status !== 410) throw new ApiError(body.error?.code ?? 'unavailable', response.status, body.error?.message ?? '分享打不开')
       return { closed: response.status === 410 || body.closed === true, data: body as SharedPage }
     },
     enabled: !!token,
@@ -123,26 +156,24 @@ export function useSharedPage(token: string | undefined) {
 // public host stays public; the token is the same either way.
 export const shareLink = (token: string, origin = window.location.origin): string => `${origin}/v/${token}`
 
-export function useGrants(pageId: string | undefined, token?: string) {
+export function useGrants(pageId: string | undefined) {
   return useQuery({
-    queryKey: ['pages', 'grants', pageId ?? '', token ?? ''],
+    queryKey: ['pages', 'grants', pageId ?? ''],
     queryFn: async () => (await api<{ grants: Grant[] }>(`/api/pages/${encodeURIComponent(pageId ?? '')}/grants`)).grants,
     enabled: !!pageId,
     retry: false,
   })
 }
 
-const capabilityPath = (capability: string): string => capability.replace(':', '-')
-
 export function useGrantActions(pageId?: string) {
   const client = useQueryClient()
   const refresh = () => client.invalidateQueries({ queryKey: ['pages', 'grants', pageId ?? ''] })
   const grant = useMutation({
-    mutationFn: (capability: string) => api(`/api/pages/${encodeURIComponent(pageId ?? '')}/grants/${capabilityPath(capability)}`, { method: 'POST', body: {} }),
+    mutationFn: (capability: string) => api(`/api/pages/${encodeURIComponent(pageId ?? '')}/grants/${capability}`, { method: 'POST', body: {} }),
     onSuccess: () => void refresh(),
   })
   const revoke = useMutation({
-    mutationFn: (capability: string) => api(`/api/pages/${encodeURIComponent(pageId ?? '')}/grants/${capabilityPath(capability)}`, { method: 'DELETE' }),
+    mutationFn: (capability: string) => api(`/api/pages/${encodeURIComponent(pageId ?? '')}/grants/${capability}`, { method: 'DELETE' }),
     onSuccess: () => void refresh(),
   })
   return { grant, revoke }

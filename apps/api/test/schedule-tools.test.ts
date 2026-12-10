@@ -23,8 +23,8 @@ describe('schedule tools', () => {
     const created: unknown[] = []
     const ctx = context(created)
     const tools = buildTools(ctx, async () => undefined, ctx.signal)
-    expect(Object.keys(tools)).toContain('schedule.create')
-    const result = await executeTool('schedule.create', { title: '早餐提醒', prompt: '准备早餐', cron: '0 7 * * *' }, ctx) as { schedule: { id: string; nextRunAt: string } }
+    expect(Object.keys(tools)).toContain('schedule_create')
+    const result = await executeTool('schedule_create', { title: '早餐提醒', prompt: '准备早餐', cron: '0 7 * * *' }, ctx) as { schedule: { id: string; nextRunAt: string } }
     expect(created).toEqual([{ title: '早餐提醒', prompt: '准备早餐', cron: '0 7 * * *' }])
     expect(result.schedule.nextRunAt).toBe('2026-12-06T23:00:00.000Z')
   })
@@ -32,6 +32,6 @@ describe('schedule tools', () => {
   it('throws when creation fails so the model cannot claim success', async () => {
     const ctx = context([])
     ctx.scheduleCreate = async () => { throw new Error('cron 不对') }
-    await expect(executeTool('schedule.create', { title: 'x', prompt: 'y', cron: 'bad' }, ctx)).rejects.toThrow('cron 不对')
+    await expect(executeTool('schedule_create', { title: 'x', prompt: 'y', cron: 'bad' }, ctx)).rejects.toThrow('cron 不对')
   })
 })

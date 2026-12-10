@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -60,18 +59,6 @@ export async function startHarness(idlePauseMs: number, options: HarnessOptions 
   const root = await mkdtemp(path.join(os.tmpdir(), 'sandboxd-test-'))
   const keyFile = path.join(root, 'key')
   await writeFile(keyFile, KEY)
-  const freePort = Promise.withResolvers<number>()
-  const probe = net.createServer()
-  probe.on('error', freePort.reject)
-  probe.listen(0, '127.0.0.1', () => {
-    const address = probe.address()
-    if (!address || typeof address === 'string') {
-      freePort.reject(new Error('no test port'))
-      return
-    }
-    probe.close(() => freePort.resolve(address.port))
-  })
-  const port = await freePort.promise
   const defaults = await testConfig(keyFile)
   // Every run gets its own namespace label, so sweeps in tests and in a
   // production daemon never delete each other's containers.
@@ -79,7 +66,7 @@ export async function startHarness(idlePauseMs: number, options: HarnessOptions 
   const config: SandboxdConfig = {
     ...defaults,
     key: KEY,
-    port,
+    port: 0,
     instance,
     image: IMAGE,
     storageRoot: path.join(root, 'storage'),
@@ -94,8 +81,13 @@ export async function startHarness(idlePauseMs: number, options: HarnessOptions 
   const docker = new DockerBox(config)
   const pool = new Pool(config, docker)
   const app: FastifyInstance = buildServer({ config, docker, pool, mirage: true })
-  await app.listen({ host: '127.0.0.1', port })
-  const base = `http://127.0.0.1:${port}`
+  await app.listen({ host: '127.0.0.1', port: 0 })
+  const address = app.server.address()
+  if (!address || typeof address === 'string') throw new Error('test server has no TCP address')
+  // Callers that build URLs from config.port (CDP, pool views) read the
+  // resolved port after this point; both hold this same object.
+  config.port = address.port
+  const base = `http://127.0.0.1:${address.port}`
 
   const request = async (method: string, pathname: string, body?: unknown): Promise<Answer> => {
     const response = await fetch(`${base}${pathname}`, {

@@ -8,7 +8,7 @@ import type { AttemptPlan, AttemptRow, GenScheduler, JobRow } from '../../gen/sc
 import type { GenFile, MintMedia } from '../../gen/media.js'
 import { appearancePrompt, characterPrompt, type AppearanceSlots } from '../../gen/image-prompt.js'
 import { HttpError } from '../../tasks.js'
-import { AUDIT_RETRY_MS, AUDIT_TRIES, CHARACTER_STATES, FREE_ATTEMPTS, MAX_ACTION_MOTION, MINT_EXTRA_CREDITS, TURNAROUND_PROMPT } from '../constants.js'
+import { AUDIT_RETRY_MS, AUDIT_TRIES, CHARACTER_STATES, MAX_ACTION_MOTION, MINT_EXTRA_CREDITS, USER_TURNAROUND_PROMPT } from '../constants.js'
 import { draftFileIds, forgetDrafts } from '../draft-files.js'
 import { itemById, parseManifest } from '../items.js'
 import { failReuse, settleReuse } from '../pets.js'
@@ -25,28 +25,24 @@ function motionFor(action: { name: string; motion?: string }): string {
   return 'The character makes one small movement in place,'
 }
 
-/** The author asked for a tail: the word shows up in the brief or slots. */
 function designHasTail(request: Record<string, unknown>): boolean {
   const appearance = request.appearance as { accessories?: unknown } | undefined
   const text = `${typeof request.description === 'string' ? request.description : ''} ${JSON.stringify(appearance ?? {})}`
   return /尾巴|tail/i.test(text)
 }
 
-/** The brief asked for a nose (pigs and the like); the audit may allow a snout. */
 function designHasNose(request: Record<string, unknown>): boolean {
   const appearance = request.appearance as { animal?: unknown } | undefined
   const text = `${typeof request.description === 'string' ? request.description : ''} ${JSON.stringify(appearance ?? {})}`
   return /鼻|snout|\bnose\b/i.test(text)
 }
 
-/** Slot text the model wrote about a photo must survive the slot rules. */
-const SLOT_BANNED = /\b(?:no|not|never|without|body|leg|legs|mouth|nose|paw|paws|arm|arms|smile|grin|laugh|happy|pleased|delighted|surprised|startled|shocked|yawn|speak|talk|say|sing|eat|shout|think)\b/gi
+const SLOT_BANNED = /\b(?:no|not|never|without)\b/gi
 
 function slotSafe(value: string): string {
   return value.toLowerCase().replace(SLOT_BANNED, ' ').replace(/[^a-z0-9 ,.':-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim()
 }
 
-/** Photo colours and marks become appearance slots; empty ones are dropped. */
 function photoSlots(look: PhotoLook): string[] {
   const slots: string[] = []
   for (const text of [...look.colors, ...look.features]) {
@@ -61,11 +57,47 @@ function slotsOf(request: Record<string, unknown>): AppearanceSlots {
   return { animal: appearance.animal ?? '', colors: appearance.colors ?? [], accessories: appearance.accessories ?? [], ...(appearance.background ? { background: appearance.background } : {}) }
 }
 
-/**
- * Implements the mint port with the minting agent, the scheduler and the media
- * store. Drafts are assembled by the scheduler's finalization pass so a
- * restart finishes whatever it was doing.
- */
+const STOP: Record<string, true> = Object.fromEntries(['the', 'and', 'with', 'that', 'its', 'into', 'from', 'for', 'very', 'has', 'have', 'are', 'was', 'one', 'two', 'over', 'under', 'above', 'below', 'slightly', 'resting', 'worn'].map((word) => [word, true]))
+
+const ANIMAL_TEMPLATE: Record<string, true> = Object.fromEntries(['small', 'little', 'cute', 'round', 'plush', 'fluffy', 'fuzzy', 'chubby', 'tiny', 'big', 'large', 'pointed', 'head', 'ear', 'ears', 'body', 'tail', 'face', 'faced', 'shape', 'shaped', 'style'].map((word) => [word, true]))
+const COLOR_TEMPLATE: Record<string, true> = Object.fromEntries(['pale', 'dark', 'pastel', 'warm', 'cool', 'bright', 'deep', 'soft', 'light', 'fur', 'metal', 'accent', 'accents', 'face', 'belly', 'cheek', 'tip', 'tips', 'shading', 'white'].map((word) => [word, true]))
+const ACCESSORY_TEMPLATE: Record<string, true> = Object.fromEntries(['head', 'ear', 'ears', 'neck', 'top', 'side', 'clipped', 'placed', 'perched', 'sitting', 'above', 'below', 'worn', 'resting', 'slightly'].map((word) => [word, true]))
+const MOTION_TEMPLATE: Record<string, true> = Object.fromEntries(['character', 'head', 'place', 'gently', 'slowly', 'back', 'once', 'twice', 'softly', 'its', 'in', 'the', 'and'].map((word) => [word, true]))
+
+/** Lowercase words with a light plural fold; Chinese stays as bigrams. */
+function words(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const part of text.toLowerCase().match(/[a-z0-9]+|[\u4e00-\u9fff]+/g) ?? []) {
+    if (/^[a-z0-9]+$/.test(part)) {
+      const word = part.endsWith('es') && part.length > 4 ? part.slice(0, -2) : part.length > 3 && part.endsWith('s') ? part.slice(0, -1) : part
+      if (word.length > 2 && !STOP[word]) out.add(word)
+      continue
+    }
+    if (part.length <= 2) out.add(part)
+    else for (let index = 0; index < part.length - 1; index += 1) out.add(part.slice(index, index + 2))
+  }
+  return out
+}
+
+function core(text: string, template: Record<string, true>): Set<string> {
+  const set = words(text)
+  for (const word in template) set.delete(word)
+  return set
+}
+
+function similarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 && b.size === 0) return 1
+  if (a.size === 0 || b.size === 0) return 0
+  let shared = 0
+  for (const word of a) if (b.has(word)) shared += 1
+  return shared / (a.size + b.size - shared)
+}
+
+function keyOf(slots: { animal: string; colors: string | string[]; accessories: string | string[] }): string {
+  const list = (value: string | string[]) => (Array.isArray(value) ? value : value.split('\n')).map((part) => part.trim().toLowerCase().replace(/\s+/g, ' ')).filter((part) => part !== '').sort()
+  return [slots.animal.trim().toLowerCase().replace(/\s+/g, ' '), ...list(slots.colors), '|', ...list(slots.accessories)].join('|')
+}
+
 export class AgentPipeline implements MintPipeline {
   readonly #db: Db
   readonly #media: MintMedia
@@ -102,7 +134,6 @@ export class AgentPipeline implements MintPipeline {
     return { fileId: file.id, path: file.path }
   }
 
-  /** F0 cat, the style reference for every new character. */
   #catPortrait(): string {
     const cat = this.#db.raw.prepare("SELECT clips FROM item_definitions WHERE id = 'cat' AND kind = 'character'").get() as { clips: string } | undefined
     const fileId = cat ? (JSON.parse(cat.clips) as { portrait?: { fileId?: string } }[])[0]?.portrait?.fileId : undefined
@@ -111,7 +142,6 @@ export class AgentPipeline implements MintPipeline {
   }
 
   #faceRef?: string
-  /** Close-up of the F0 face: the second reference that keeps eyes and fur right. */
   async #faceReference(): Promise<string> {
     if (this.#faceRef !== undefined) return this.#faceRef
     const cat = this.#media.file(this.#catPortrait())
@@ -136,7 +166,6 @@ export class AgentPipeline implements MintPipeline {
     return backends.some((backend) => this.#scheduler.imagePool.cachedHealth(backend.id))
   }
 
-  /** One look at the owner's photo; failures name the reason and say what to do. */
   async #photoLook(photo: string, usage: { userId: string }): Promise<PhotoLook> {
     const file = this.#media.file(photo)
     if (!file) throw new HttpError(409, 'conflict', '照片不在了，换一张')
@@ -153,7 +182,6 @@ export class AgentPipeline implements MintPipeline {
     return look
   }
 
-  /** The photo of a character order, checked against the media store. */
   #photoFile(request: Record<string, unknown>): string | undefined {
     const photo = request.photo
     if (typeof photo !== 'string') return undefined
@@ -240,6 +268,7 @@ export class AgentPipeline implements MintPipeline {
       ...(collated.signature ? { signature: collated.signature } : {}),
       ...(collated.needsImage ? { imageReason: collated.imageReason } : {}),
       ...(photo === undefined ? {} : { photo }),
+      ...(kind === 'character' && typeof request.signatureNote === 'string' && request.signatureNote.trim() !== '' ? { signatureNote: request.signatureNote.trim() } : {}),
     }
     const steps: StepLog[] = [{ step: 'collate', input: request, output: collated }]
     return { request: normalized, summary: collated.summary, needsImage: collated.needsImage, steps }
@@ -250,76 +279,86 @@ export class AgentPipeline implements MintPipeline {
     return { animal: attributes.animal ?? '', colors: attributes.colors ?? '', accessories: attributes.accessories ?? '' }
   }
 
-  #slotKey(slots: { animal: string; colors: string; accessories: string }): string {
-    return [slots.animal, slots.colors, slots.accessories].map((part) => part.trim().toLowerCase().replace(/\s+/g, ' ')).join('|')
-  }
-
   #candidates(kind: MintKind): ItemRow[] {
     return this.#db.raw
-      .prepare("SELECT * FROM item_definitions WHERE kind = ? AND status = 'active' ORDER BY created_at DESC LIMIT 60")
+      .prepare("SELECT * FROM item_definitions WHERE kind = ? AND status = 'active' ORDER BY created_at DESC")
       .all(kind) as unknown as ItemRow[]
   }
 
-  async similarOrders(kind: MintKind, request: Record<string, unknown>, usage: { userId: string }): Promise<ItemRow[]> {
+  #changesLook(row: ItemRow): boolean {
+    return row.manifest.includes('"imageReason"')
+  }
+
+  /** Structured comparison only: no picture and no model call. */
+  async similarOrders(kind: MintKind, request: Record<string, unknown>, _usage: { userId: string }): Promise<ItemRow[]> {
     const appearance = (request.appearance ?? {}) as { animal?: unknown; colors?: unknown; accessories?: unknown }
     const ours = {
       animal: typeof appearance.animal === 'string' ? appearance.animal : '',
-      colors: Array.isArray(appearance.colors) ? appearance.colors.join('\n') : '',
-      accessories: Array.isArray(appearance.accessories) ? appearance.accessories.join('\n') : '',
+      colors: Array.isArray(appearance.colors) ? appearance.colors.map(String) : [],
+      accessories: Array.isArray(appearance.accessories) ? appearance.accessories.map(String) : [],
+      description: typeof request.description === 'string' ? request.description : '',
     }
     if (catOrDog(request)) return []
     const rows = this.#candidates(kind)
     if (kind === 'transform') {
       const action = (Array.isArray(request.actions) ? request.actions[0] : undefined) as { motion?: string; durationSec?: number } | undefined
       if (!action) return []
-      const oursText = JSON.stringify({ motion: action.motion ?? '', durationSec: action.durationSec, appearanceChange: request.imageReason !== undefined })
-      const sameLength = rows.filter((row) => parseManifest(row).actions[0]?.durationSec === action.durationSec)
-      const exact = sameLength.filter((row) => {
+      const changesLook = request.imageReason !== undefined
+      const motion = core(action.motion ?? '', MOTION_TEMPLATE)
+      const subject = core(ours.animal, ANIMAL_TEMPLATE)
+      const exact = rows.filter((row) => {
         const other = parseManifest(row).actions[0]
-        return other?.motion === action.motion && (row.manifest.includes('"imageReason"') === (request.imageReason !== undefined))
+        return other?.durationSec === action.durationSec && other?.motion === action.motion && this.#changesLook(row) === changesLook
       })
       if (exact.length > 0) return exact.slice(0, 3)
-      const hits: ItemRow[] = []
-      for (const row of sameLength.slice(0, 8)) {
-        const manifest = parseManifest(row)
-        const same = await this.#agent.sameDesign({ kind, ours: oursText, candidate: JSON.stringify({ actions: manifest.actions, appearanceChange: manifest.actions.length > 0 && row.manifest.includes('imageReason') }), usage })
-        if (same) hits.push(row)
-        if (hits.length === 3) break
-      }
-      return hits
+      return rows
+        .map((row) => {
+          const other = parseManifest(row).actions[0]
+          const otherMotion = core(other?.motion ?? '', MOTION_TEMPLATE)
+          const otherSubject = core(this.#slotsOf(row).animal, ANIMAL_TEMPLATE)
+          return {
+            row,
+            motion: similarity(motion, otherMotion),
+            subject: similarity(subject, otherSubject),
+            description: similarity(words(ours.description), words(parseManifest(row).description)),
+          }
+        })
+        .filter(({ row, motion, subject }) => {
+          const other = parseManifest(row).actions[0]
+          return other?.durationSec === action.durationSec &&
+            this.#changesLook(row) === changesLook &&
+            motion >= 0.5 &&
+            subject >= 0.6
+        })
+        .sort((a, b) => b.motion + b.subject + b.description - (a.motion + a.subject + a.description))
+        .slice(0, 3)
+        .map(({ row }) => row)
     }
     if (ours.animal === '') return []
-    const key = this.#slotKey(ours)
-    const exact = rows.filter((row) => this.#slotKey(this.#slotsOf(row)) === key)
+    const oursKey = keyOf(ours)
+    const exact = rows.filter((row) => keyOf(this.#slotsOf(row)) === oursKey)
     if (exact.length > 0) return exact.slice(0, 3)
-    const oursWords = new Set(ours.animal.toLowerCase().split(/\s+/))
-    const animals = rows.filter((row) => this.#slotsOf(row).animal.toLowerCase().split(/\s+/).some((word) => oursWords.has(word)))
-    const hits: ItemRow[] = []
-    for (const row of animals.slice(0, 4)) {
-      const same = await this.#agent.sameDesign({ kind, ours: JSON.stringify(ours), candidate: JSON.stringify({ name: parseManifest(row).name, ...this.#slotsOf(row) }), usage })
-      if (same) hits.push(row)
-      if (hits.length === 3) break
-    }
-    return hits
-  }
-
-  async similarPortrait(files: MintFile[], usage: { userId: string }): Promise<ItemRow[]> {
-    const portrait = files.find((file) => file.kind === 'image' && file.fileId)
-    if (!portrait) return []
-    const ours = this.#media.file(portrait.fileId!)
-    if (!ours) return []
-    const oursBytes = await this.#media.read(ours)
-    const hits: ItemRow[] = []
-    for (const row of this.#candidates('character')) {
-      const clip = (JSON.parse(row.clips) as { portrait?: { fileId?: string } }[])[0]?.portrait?.fileId
-      if (!clip || clip === ours.id) continue
-      const candidate = this.#media.file(clip)
-      if (!candidate) continue
-      const bytes = await this.#media.read(candidate)
-      if (await this.#agent.samePortrait({ ours: oursBytes, candidate: bytes, usage })) hits.push(row)
-      if (hits.length === 3) break
-    }
-    return hits
+    const subject = core(ours.animal, ANIMAL_TEMPLATE)
+    const colors = core(ours.colors.join(' '), COLOR_TEMPLATE)
+    const accessories = core(ours.accessories.join(' '), ACCESSORY_TEMPLATE)
+    return rows
+      .map((row) => {
+        const other = this.#slotsOf(row)
+        const otherSubject = core(other.animal, ANIMAL_TEMPLATE)
+        const otherColors = core(other.colors, COLOR_TEMPLATE)
+        const otherAccessories = core(other.accessories, ACCESSORY_TEMPLATE)
+        return {
+          row,
+          subject: similarity(subject, otherSubject),
+          colors: similarity(colors, otherColors),
+          accessories: similarity(accessories, otherAccessories),
+          description: similarity(words(ours.description), words(parseManifest(row).description)),
+        }
+      })
+      .filter(({ subject, colors, accessories }) => subject >= 0.6 && colors >= 0.5 && accessories >= 0.5)
+      .sort((a, b) => b.subject + b.colors + b.accessories + b.description - (a.subject + a.colors + a.accessories + a.description))
+      .slice(0, 3)
+      .map(({ row }) => row)
   }
 
   async checkText(request: Record<string, unknown>, raw: Record<string, unknown> | undefined, usage: { userId: string }): Promise<CheckResult & { steps: StepLog[] }> {
@@ -341,13 +380,18 @@ export class AgentPipeline implements MintPipeline {
     return Array.isArray(request.actions) ? (request.actions as { name: string; motion?: string; durationSec: number }[]) : []
   }
 
-  #videoActions(request: Record<string, unknown>, pet: PetRow, refFrom?: number): AttemptPlan['actions'] {
+  #userCharacter(characterId: string): boolean {
+    return itemById(this.#db, characterId)?.creator_id !== 'platform'
+  }
+
+  #videoActions(request: Record<string, unknown>, pet: PetRow, refFrom?: number, allowBody = this.#userCharacter(pet.character_id)): AttemptPlan['actions'] {
     return this.#actions(request).map((action) => ({
       name: action.name,
       motion: motionFor(action),
       tail: 'once' as const,
       hasTail: designHasTail(request),
       hasNose: designHasNose(request),
+      ...(allowBody ? { allowBody: true as const } : {}),
       durationSec: action.durationSec,
       petId: pet.id,
       ...(refFrom === undefined ? {} : { refFrom }),
@@ -358,7 +402,6 @@ export class AgentPipeline implements MintPipeline {
     return { portraitFile: this.#portrait(pet).fileId, actions: this.#videoActions(request, pet) }
   }
 
-  /** Character plan: cat style reference, portrait audit, then the idle loop. */
   async #characterPlan(request: Record<string, unknown>): Promise<AttemptPlan> {
     const reference = this.#catPortrait()
     const face = await this.#faceReference()
@@ -367,28 +410,27 @@ export class AgentPipeline implements MintPipeline {
     return {
       portraitFile: reference,
       actions: [
-        { name: '定妆图', motion: characterPrompt(slotsOf(request), designHasTail(request), photo !== undefined), tail: 'once' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), durationSec: 0, petId: '', kind: 'image', refFile: reference, refExtraFile: face, ...(photo === undefined ? {} : { refPhoto: photo }), audit: true, auditKind: 'portrait' },
-        { name: '多角度图', motion: TURNAROUND_PROMPT, tail: 'once' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), durationSec: 0, petId: '', kind: 'image', refFrom: 0, audit: true, auditKind: 'turnaround' },
+        { name: '定妆图', motion: characterPrompt(slotsOf(request), designHasTail(request), photo !== undefined), tail: 'once' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), allowBody: true, durationSec: 0, petId: '', kind: 'image', refFile: reference, refExtraFile: face, ...(photo === undefined ? {} : { refPhoto: photo }), audit: true, auditKind: 'portrait' },
+        { name: '多角度图', motion: USER_TURNAROUND_PROMPT, tail: 'once' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), allowBody: true, durationSec: 0, petId: '', kind: 'image', refFrom: 0, audit: true, auditKind: 'turnaround' },
         // Display only: the idle clip starts as soon as the portrait lands, and a
         // failed turnaround sheet never cancels it.
-        { name: idle.label, motion: idle.motion, tail: 'loop' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), durationSec: idle.durationSec, petId: '', refFrom: 0, state: idle.key }
+        { name: idle.label, motion: idle.motion, tail: 'loop' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), allowBody: true, durationSec: idle.durationSec, petId: '', refFrom: 0, state: idle.key }
       ],
     }
   }
 
-  /** Appearance transform: the pet's portrait is redrawn, clips follow it. */
   #appearancePlan(pet: PetRow, request: Record<string, unknown>): AttemptPlan {
     const portrait = this.#portrait(pet)
     return {
       portraitFile: portrait.fileId,
       actions: [
-        { name: '定妆图', motion: appearancePrompt(slotsOf(request)), tail: 'once' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), durationSec: 0, petId: pet.id, kind: 'image', refFile: portrait.fileId, audit: true, auditKind: 'portrait' },
+        { name: '定妆图', motion: appearancePrompt(slotsOf(request)), tail: 'once' as const, hasTail: designHasTail(request), hasNose: designHasNose(request), ...(this.#userCharacter(pet.character_id) ? { allowBody: true as const } : {}), durationSec: 0, petId: pet.id, kind: 'image', refFile: portrait.fileId, audit: true, auditKind: 'portrait' },
         ...this.#videoActions(request, pet, 0),
       ],
     }
   }
 
-  async startDraft(input: { orderId: string; userId: string; kind: MintKind; request: Record<string, unknown>; attempt: number }): Promise<StartResult> {
+  async startDraft(input: { orderId: string; userId: string; kind: MintKind; request: Record<string, unknown>; attempt: number; charged?: { bound: number; tradable: number } }): Promise<StartResult> {
     const order = this.#db.raw.prepare('SELECT base_pet_id, user_id FROM mint_orders WHERE id = ?').get(input.orderId) as
       | { base_pet_id: string | null; user_id: string }
       | undefined
@@ -405,7 +447,7 @@ export class AgentPipeline implements MintPipeline {
       if (needsImage && !(await this.imageBackendOnline())) throw new HttpError(503, 'image_backend_not_connected', '生图还没接上，先做纯动作的变身')
       plan = needsImage ? this.#appearancePlan(pet, input.request) : this.#plan(pet, input.request)
     }
-    const attempt = this.#scheduler.createAttempt({ orderId: input.orderId, userId: input.userId, ordinal: input.attempt, plan })
+    const attempt = this.#scheduler.createAttempt({ orderId: input.orderId, userId: input.userId, ordinal: input.attempt, plan, charged: input.charged })
     void this.#run(attempt, input.orderId)
     return {}
   }
@@ -421,7 +463,6 @@ export class AgentPipeline implements MintPipeline {
     return {}
   }
 
-  /** Platform-paid clips for the states a draft did not include. */
   async backgroundStates(input: { itemId: string; userId: string; signature: { name: string; motion: string; durationSec: number } }): Promise<void> {
     const item = itemById(this.#db, input.itemId)
     if (!item) return
@@ -429,12 +470,13 @@ export class AgentPipeline implements MintPipeline {
     const portraitFile = clips[0]?.portrait?.fileId
     if (!portraitFile) return
     const working = CHARACTER_STATES[1]
+    const allowBody = item.creator_id !== 'platform'
     const plan: AttemptPlan = {
       portraitFile,
       itemId: input.itemId,
       actions: [
-        { name: working.label, motion: working.motion, tail: 'loop' as const, durationSec: working.durationSec, petId: '', refFile: portraitFile, state: working.key },
-        { name: input.signature.name, motion: input.signature.motion, tail: 'once' as const, durationSec: input.signature.durationSec, petId: '', refFile: portraitFile, state: 'signature' },
+        { name: working.label, motion: working.motion, tail: 'loop' as const, durationSec: working.durationSec, petId: '', refFile: portraitFile, state: working.key, ...(allowBody ? { allowBody: true as const } : {}) },
+        { name: input.signature.name, motion: input.signature.motion, tail: 'once' as const, durationSec: input.signature.durationSec, petId: '', refFile: portraitFile, state: 'signature', ...(allowBody ? { allowBody: true as const } : {}) },
       ],
     }
     const attempt = this.#scheduler.createAttempt({ userId: input.userId, ordinal: 1, plan })
@@ -442,7 +484,6 @@ export class AgentPipeline implements MintPipeline {
     this.#db.raw.prepare('UPDATE mint_attempts SET planned = 1 WHERE id = ?').run(attempt.id)
   }
 
-  /** Is a live attempt already shooting this item state? */
   #liveState(itemId: string, key: string): boolean {
     const live = this.#db.raw.prepare("SELECT plan FROM mint_attempts WHERE state IN ('running', 'assembling')").all() as unknown as { plan: string }[]
     return live.some((row) => {
@@ -451,7 +492,6 @@ export class AgentPipeline implements MintPipeline {
     })
   }
 
-  /** Reshoots one pending or failed state from the stored portrait; no charge. */
   async retryState(input: { itemId: string; userId: string; key: string }): Promise<void> {
     const item = itemById(this.#db, input.itemId)
     if (!item) throw new HttpError(404, 'not_found', '作品不存在')
@@ -468,6 +508,7 @@ export class AgentPipeline implements MintPipeline {
     if (this.#liveState(input.itemId, input.key)) throw new HttpError(409, 'conflict', '这段正在拍，等它出片')
     // Older items did not store the motion; pending states carry it since then.
     const manifest = parseManifest(item)
+    const allowBody = item.creator_id !== 'platform'
     const fallback = input.key === 'working' ? CHARACTER_STATES[1] : undefined
     const plan: AttemptPlan = {
       portraitFile,
@@ -481,6 +522,7 @@ export class AgentPipeline implements MintPipeline {
           petId: '',
           refFile: portraitFile,
           state: input.key,
+          ...(allowBody ? { allowBody: true as const } : {}),
         },
       ],
     }
@@ -494,7 +536,6 @@ export class AgentPipeline implements MintPipeline {
     this.#scheduler.notify()
   }
 
-  /** The plan is already queued by `createAttempt`; mark it complete. */
   async #run(attempt: AttemptRow, orderId: string | null): Promise<void> {
     const plan = this.#scheduler.plan(attempt)
     this.#db.raw.prepare('UPDATE mint_attempts SET planned = 1 WHERE id = ?').run(attempt.id)
@@ -514,7 +555,6 @@ export class AgentPipeline implements MintPipeline {
     return this.#check(files, attemptId === undefined ? undefined : this.#scheduler.attempt(attemptId), usage.userId)
   }
 
-  /** The optional known-tail control, read once. */
   async #control(): Promise<Buffer | undefined> {
     if (this.#tailControl !== undefined) return this.#tailControl ?? undefined
     try {
@@ -525,7 +565,6 @@ export class AgentPipeline implements MintPipeline {
     return this.#tailControl ?? undefined
   }
 
-  /** One audit call, tried a few times; the last error is handed back. */
   async #audit<T>(work: () => Promise<T>): Promise<{ value: T } | { error: string }> {
     let last = '审核没跑完'
     for (let attempt = 0; attempt < AUDIT_TRIES; attempt += 1) {
@@ -539,7 +578,6 @@ export class AgentPipeline implements MintPipeline {
     return { error: last }
   }
 
-  /** Clips only: the portrait was audited before its dependent clips ran. */
   async #check(files: MintFile[], attempt: AttemptRow | undefined, userId: string): Promise<CheckResult> {
     const videos = files.filter((file) => file.kind !== 'image')
     if (videos.length === 0) return { ok: false, issues: ['没有产出短片'], vision: true }
@@ -555,7 +593,6 @@ export class AgentPipeline implements MintPipeline {
     const votes: { segment: number; votes: AuditVote[] }[] = []
     const jobs = attempt ? this.#scheduler.jobs(attempt.id).filter((job) => job.kind === 'video' && job.run === attempt.run) : []
     if (attempt) {
-      // Notes the image audits already gave belong on the finished version too.
       for (const image of this.#scheduler.jobs(attempt.id).filter((job) => job.kind === 'image' && job.run === attempt.run && job.state === 'done' && job.audit_result !== null)) {
         const past = JSON.parse(image.audit_result!) as { reports?: AuditReport[]; upstream?: string }
         if (past.upstream !== undefined) upstreams.push(`${image.action_name}：${past.upstream}`)
@@ -599,13 +636,13 @@ export class AgentPipeline implements MintPipeline {
         const [sheet, rawShares, control] = await Promise.all([this.#media.contactSheet(frames), this.#media.redShares(frames), this.#control()])
         const shares = rawShares.map((share) => Math.round((share - baseShare) * 100) / 100)
         const judged = await this.#audit(() =>
-          this.#agent.judge({ sheet, action: file.action ?? file.name, shares, ...(control ? { control } : {}), hasTail: planAction?.hasTail === true, hasNose: planAction?.hasNose === true, usage: { userId } }),
+          this.#agent.judge({ sheet, action: file.action ?? file.name, shares, ...(control ? { control } : {}), hasTail: planAction?.hasTail === true, hasNose: planAction?.hasNose === true, allowBody: planAction?.allowBody === true, usage: { userId } }),
         )
         if ('error' in judged) {
           upstream ??= `第 ${index + 1} 段：${judged.error}`
           continue
         }
-        judgedReports = reportAll(judged.value.findings, planAction?.hasTail === true, planAction?.hasNose === true).map((report) => ({
+        judgedReports = reportAll(judged.value.findings, planAction?.hasTail === true, planAction?.hasNose === true, planAction?.allowBody === true).map((report) => ({
           ...report,
           text: `第 ${index + 1} 段：${report.text}`,
         }))
@@ -623,7 +660,6 @@ export class AgentPipeline implements MintPipeline {
     return { ok: upstream === undefined && split.issues.length === 0, ...split, vision: true, blocked, votes, ...(upstream === undefined ? {} : { upstream }) }
   }
 
-  /** Called by the scheduler right after a stored image; portraits gate the clips. */
   async imageCheck(job: JobRow, fileId: string): Promise<CheckResult> {
     const attempt = this.#scheduler.attempt(job.attempt_id)
     const started = job.started_at ?? Date.now()
@@ -661,22 +697,22 @@ export class AgentPipeline implements MintPipeline {
         } else {
           const portraitBytes = await this.#media.read(portrait)
           const judged = await this.#audit(() =>
-            this.#agent.judgeTurnaround({ image: bytes, imageMime: stored.mime, portrait: portraitBytes, portraitMime: portrait.mime, tail: action.hasTail === true, nose: action.hasNose === true, usage: usage! }),
+            this.#agent.judgeTurnaround({ image: bytes, imageMime: stored.mime, portrait: portraitBytes, portraitMime: portrait.mime, tail: action.hasTail === true, nose: action.hasNose === true, allowBody: action.allowBody === true, usage: usage! }),
           )
           if ('error' in judged) verdict = { ok: false, issues: [`多角度图审核没跑完（上游出错）：${judged.error}`], vision: true, upstream: judged.error }
           else {
-            const split = splitReports(reportAll(judged.value.findings, action.hasTail === true, action.hasNose === true))
+            const split = splitReports(reportAll(judged.value.findings, action.hasTail === true, action.hasNose === true, action.allowBody === true))
             verdict = { ok: split.issues.length === 0, ...split, vision: true, retryLimit: 2, votes: [{ segment: 1, votes: judged.value.votes }] }
           }
         }
       } else {
         const judged = await this.#audit(() =>
-          this.#agent.judgeImage({ image: bytes, mime: stored.mime, tail: action?.hasTail === true, nose: action?.hasNose === true, hasTail: action?.hasTail === true, hasNose: action?.hasNose === true, usage: usage! }),
+          this.#agent.judgeImage({ image: bytes, mime: stored.mime, tail: action?.hasTail === true, nose: action?.hasNose === true, hasTail: action?.hasTail === true, hasNose: action?.hasNose === true, allowBody: action?.allowBody === true, usage: usage! }),
         )
         if ('error' in judged) verdict = { ok: false, issues: [`定妆图审核没跑完（上游出错）：${judged.error}`], vision: true, upstream: judged.error }
         else {
           // The prompt and the classifier agree: a designed tail is only a note.
-          const split = splitReports(reportAll(judged.value.findings, action?.hasTail === true, action?.hasNose === true))
+          const split = splitReports(reportAll(judged.value.findings, action?.hasTail === true, action?.hasNose === true, action?.allowBody === true))
           verdict = { ok: split.issues.length === 0, ...split, vision: true, retryLimit: 3, votes: [{ segment: 1, votes: judged.value.votes }] }
         }
       }
@@ -693,7 +729,6 @@ export class AgentPipeline implements MintPipeline {
     this.#scheduler.notify()
   }
 
-  /** Writes one audited state clip onto the item and claims its files. */
   #publishState(itemId: string, key: string, label: string, job: JobRow): void {
     const item = itemById(this.#db, itemId)
     if (!item) return
@@ -716,7 +751,6 @@ export class AgentPipeline implements MintPipeline {
     this.#scheduler.notify()
   }
 
-  /** Leaves a failed state on the item so the pet page can show and retry it. */
   #markStateFailed(itemId: string, key: string, label: string, detail: string): void {
     const item = itemById(this.#db, itemId)
     if (!item) return
@@ -733,7 +767,6 @@ export class AgentPipeline implements MintPipeline {
     return { similarTo: [], embedding: null }
   }
 
-  /** Playable files of a run; `keepFailed` also keeps a rejected job's stored picture. */
   #filesFromJobs(jobs: JobRow[], keepFailed = false, skip?: Set<string>): MintFile[] {
     const rows = jobs
       .filter((job) => !skip?.has(job.id))
@@ -796,20 +829,20 @@ export class AgentPipeline implements MintPipeline {
     return requeued
   }
 
-  /** The order leaves `drafting` as soon as the attempt is terminal. */
   #orderSettled(orderId: string | null): void {
     if (orderId === null) return
     this.#db.raw.prepare("UPDATE mint_orders SET status = 'review' WHERE id = ? AND status = 'drafting'").run(orderId)
   }
 
-  /** An audit that could not run does not use up the user's draft count. */
   #refundUncounted(attempt: AttemptRow): void {
     if (attempt.order_id === null) return
     const mint = this.#mint()
     mint.db.raw.prepare('UPDATE mint_orders SET attempts = MAX(attempts - 1, 0) WHERE id = ?').run(attempt.order_id)
     if (attempt.charged === 1) {
-      mint.credits.grantTo(attempt.user_id, MINT_EXTRA_CREDITS, 'tradable', 'refund', attempt.order_id, Date.now())
-      mint.db.raw.prepare('UPDATE mint_attempts SET charged = 0 WHERE id = ?').run(attempt.id)
+      const bound = attempt.charged_bound
+      const tradable = attempt.charged_tradable || (bound === 0 ? MINT_EXTRA_CREDITS : 0)
+      mint.credits.refundExtra(randomUUID(), attempt.user_id, bound, tradable, attempt.order_id, Date.now())
+      mint.db.raw.prepare('UPDATE mint_attempts SET charged = 0, charged_bound = 0, charged_tradable = 0 WHERE id = ?').run(attempt.id)
     }
   }
 
@@ -834,7 +867,6 @@ export class AgentPipeline implements MintPipeline {
     this.#db.raw
       .prepare('INSERT INTO mint_drafts (id, order_id, files, check_result, similar_to, attempt_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(id, attempt.order_id, JSON.stringify(files), JSON.stringify(check), JSON.stringify(similar), attempt.id, at)
-    // Ownership follows the draft so the media route can tell previews apart.
     for (const file of files) {
       for (const fileId of [file.fileId, file.previewFileId, file.coverFileId, file.detailFileId, file.smallFileId, file.previewSmallFileId]) {
         if (typeof fileId === 'string') this.#db.raw.prepare('UPDATE gen_files SET draft_id = ? WHERE id = ?').run(id, fileId)
@@ -846,6 +878,7 @@ export class AgentPipeline implements MintPipeline {
         id: randomUUID(),
         userId: attempt.user_id,
         kind: 'mint_draft',
+        target: { type: 'mint_order', orderId: attempt.order_id },
         title: '变身草稿好了',
         body: check.upstream === undefined ? '打开铸造单看草稿，满意就确认铸造。' : '画面审核没跑完，可以打开铸造单重试审核，或直接确认这一版。',
       })
@@ -853,7 +886,6 @@ export class AgentPipeline implements MintPipeline {
     return id
   }
 
-  /** False means the world moved (frozen, used): the attempt fails as a conflict. */
   #applyDrink(attempt: AttemptRow, files: MintFile[]): boolean {
     const mint = this.#mint()
     if (!attempt.potion_id) return false
@@ -888,6 +920,7 @@ export class AgentPipeline implements MintPipeline {
       id: randomUUID(),
       userId: attempt.user_id,
       kind: 'potion_done',
+      target: { type: 'pet', petId },
       title: '变身喝好了',
       body: '这只噜噜多了一段新片子，点开就能看。',
     })
@@ -899,7 +932,6 @@ export class AgentPipeline implements MintPipeline {
     return (this.#db.raw.prepare('SELECT status FROM mint_orders WHERE id = ?').get(orderId) as { status: string } | undefined)?.status
   }
 
-  /** The order closed while the attempt ran: drop it without a draft. */
   #orderClosed(attempt: AttemptRow): boolean {
     const status = this.#orderStatus(attempt.order_id)
     if (status !== 'abandoned' && status !== 'minted') return false
@@ -918,7 +950,6 @@ export class AgentPipeline implements MintPipeline {
     return true
   }
 
-  /** Background clips go through the same audit and re-draws as every other clip. */
   async #finishStates(attempt: AttemptRow): Promise<void> {
     const plan = this.#scheduler.plan(attempt)
     const itemId = plan.itemId!
@@ -957,17 +988,18 @@ export class AgentPipeline implements MintPipeline {
       .prepare("UPDATE mint_attempts SET state = ?, error_category = ?, error = ?, finished_at = ? WHERE id = ?")
       .run(failed ? 'failed' : 'done', failed ? (check.upstream === undefined ? 'image_audit' : 'audit_unavailable') : null, failed ? failures.join('；').slice(0, 500) : null, Date.now(), attempt.id)
     if (failed) {
+      const pet = this.#db.raw.prepare("SELECT id FROM pets WHERE owner_id = ? AND character_id = ? ORDER BY status = 'active' DESC, created_at LIMIT 1").get(attempt.user_id, itemId) as { id: string } | undefined
       this.#db.addNotification({
         id: randomUUID(),
         userId: attempt.user_id,
-        kind: 'mint_draft',
+        kind: 'mint_states',
+        target: pet ? { type: 'pet', petId: pet.id } : { type: 'pets' },
         title: '有几个状态没出成',
         body: `${failures.join('；').slice(0, 160)}。到噜噜页可以重拍。`,
       })
     }
   }
 
-  /** Called by the scheduler once every job of an attempt is terminal. */
   async finish(attemptId: string): Promise<void> {
     const attempt = this.#scheduler.attempt(attemptId)
     if (!attempt || attempt.state !== 'assembling') return
@@ -994,7 +1026,6 @@ export class AgentPipeline implements MintPipeline {
         return (JSON.parse(job.audit_result) as { reports?: AuditReport[] }).reports ?? []
       })
       const split = splitReports(reports)
-      // The full portrait beats the low-res failed-frame still; drop the still.
       for (const job of held) {
         if (job.frame_thumb_file_id === null) continue
         const thumb = this.#media.file(job.frame_thumb_file_id)
@@ -1049,18 +1080,6 @@ export class AgentPipeline implements MintPipeline {
     if (this.#orderClosed(attempt)) return
     this.#db.raw.prepare('UPDATE mint_attempts SET check_result = ? WHERE id = ?').run(JSON.stringify(check), attempt.id)
     let issueText = check.issues.join('；')
-    let similar: string[] = []
-    const repeatable = orderRow === undefined || catOrDog(JSON.parse(orderRow.request) as Record<string, unknown>)
-    if (check.ok && !repeatable && (files.some((file) => file.kind === 'image') || attempt.potion_id === null)) {
-      try {
-        const hits = (await this.similarPortrait(files, { userId: attempt.user_id })) ?? []
-        similar = hits.map((row) => row.id)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        check = { ok: false, issues: ['查重暂时没跑完（上游出错），可以重试审核'], vision: true, upstream: `查重没跑完：${message}` }
-      }
-    }
-    if (check.ok && similar.length > 0) this.#step(attempt.order_id, { step: 'similar', input: { files: files.map((file) => file.name) }, output: { similar } })
     if (check.upstream !== undefined) {
       // The clips are fine; only the audit could not run. Do not burn the
       // user's attempt, and do not regenerate clips that already exist.
@@ -1106,15 +1125,13 @@ export class AgentPipeline implements MintPipeline {
       }
       return
     }
-    this.#insertDraft(attempt, files, check, similar)
+    this.#insertDraft(attempt, files, check)
   }
 
-  /** Startup pass: states a crash left behind are closed honestly. */
   settleOrphans(): void {
     settleOrphans(this.#mint(), this.#media)
   }
 
-  /** `finish` threw: put the order back and return the potion. */
   aborted(attemptId: string): void {
     const attempt = this.#scheduler.attempt(attemptId)
     if (!attempt) return
@@ -1124,7 +1141,6 @@ export class AgentPipeline implements MintPipeline {
     if (attempt.potion_id) this.#potionReturned(attempt)
   }
 
-  /** A failed drink leaves the potion in the bag and says so. */
   #potionReturned(attempt: AttemptRow): void {
     const mint = this.#mint()
     mint.db.raw.prepare("UPDATE potions SET status = 'unused', used_on_pet = NULL, used_at = NULL WHERE id = ? AND status = 'generating'").run(attempt.potion_id!)
@@ -1134,6 +1150,7 @@ export class AgentPipeline implements MintPipeline {
       id: randomUUID(),
       userId: attempt.user_id,
       kind: 'potion_failed',
+      target: { type: 'potions' },
       title: '变身没喝成',
       body: '药水还在背包里，可以稍后再试。',
     })

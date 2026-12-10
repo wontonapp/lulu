@@ -31,10 +31,16 @@ export function settleAttempt(ctx: MintContext, media: MintMedia, attempt: Attem
   ctx.db.raw
     .prepare("UPDATE mint_attempts SET state = 'failed', error_category = coalesce(error_category, 'generator_failed'), error = ?, finished_at = ? WHERE id = ? AND state IN ('running', 'assembling')")
     .run(message.slice(0, 500), ctx.now(), attempt.id)
+  if (attempt.charged === 1) {
+    const bound = attempt.charged_bound
+    const tradable = attempt.charged_tradable || (bound === 0 ? MINT_EXTRA_CREDITS : 0)
+    ctx.credits.refundExtra(randomUUID(), attempt.user_id, bound, tradable, attempt.order_id, ctx.now())
+    ctx.db.raw.prepare('UPDATE mint_attempts SET charged = 0, charged_bound = 0, charged_tradable = 0 WHERE id = ?').run(attempt.id)
+  }
 }
 
 function notify(ctx: MintContext, userId: string, title: string, body: string): void {
-  ctx.db.addNotification({ id: randomUUID(), userId, kind: 'potion_failed', title, body })
+  ctx.db.addNotification({ id: randomUUID(), userId, kind: 'potion_failed', target: { type: 'potions' }, title, body })
 }
 
 /**
@@ -56,7 +62,12 @@ export function settleOrphans(ctx: MintContext, media: MintMedia): void {
     if (attempts.length === 0) {
       // Crashed between the status claim and the attempt row: nothing ran.
       ctx.db.raw.prepare('UPDATE mint_orders SET attempts = MAX(attempts - 1, 0) WHERE id = ?').run(order.id)
-      if (order.attempts > FREE_ATTEMPTS) ctx.credits.grantTo(order.user_id, MINT_EXTRA_CREDITS, 'tradable', 'refund', order.id, ctx.now())
+      if (order.attempts > FREE_ATTEMPTS) {
+        const bound = order.extra_bound
+        const tradable = order.extra_tradable || (bound === 0 ? MINT_EXTRA_CREDITS : 0)
+        ctx.credits.refundExtra(randomUUID(), order.user_id, bound, tradable, order.id, ctx.now())
+        ctx.db.raw.prepare('UPDATE mint_orders SET extra_bound = 0, extra_tradable = 0 WHERE id = ?').run(order.id)
+      }
     }
     ctx.db.raw.prepare("UPDATE mint_orders SET status = 'review' WHERE id = ? AND status = 'drafting'").run(order.id)
   }

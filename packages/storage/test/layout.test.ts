@@ -51,6 +51,27 @@ describe('task lifecycle', () => {
     ])
   })
 
+  it('can mount without overwriting the owner cache', async () => {
+    const storage = await makeStorage()
+    await storage.createTask('u1', 't1')
+    await storage.mounts('u1', 't2', null, { register: false })
+    const owners = JSON.parse(await (await import('node:fs/promises')).readFile(path.join(storage.metaRoot(), 'task-owners.json'), 'utf8')) as Record<string, string>
+    expect(owners).not.toHaveProperty('t2')
+    expect(await storage.ownerOf('t2')).toBe('u1')
+  })
+
+  it('restores world traversal on the user root under a strict umask', async () => {
+    const storage = await makeStorage()
+    await storage.createTask('u1', 't1')
+    const { chmod: chmodMode } = await import('node:fs/promises')
+    await chmodMode(storage.userRoot('u1'), 0o700)
+    await storage.createUser('u1')
+    expect((await stat(storage.userRoot('u1'))).mode & 0o777).toBe(0o777)
+    await chmodMode(storage.userRoot('u1'), 0o700)
+    await storage.mounts('u1', 't1', null, { fixModes: false })
+    expect((await stat(storage.userRoot('u1'))).mode & 0o777).toBe(0o777)
+  })
+
   it('normalises modes across the uid gap when mounting', async () => {
     const storage = await makeStorage()
     await storage.createTask('u1', 't1')
@@ -113,6 +134,15 @@ describe('resolution', () => {
     await sampleFile(dir, 'real.txt')
     await expect(storage.resolve(dir, 'real.txt')).resolves.toContain('real.txt')
     await expect(storage.resolve(dir, 'nope.txt')).rejects.toThrow(StorageError)
+    await expect(storage.resolve(dir, 'real.txt/x')).rejects.toMatchObject({ code: 'not_found' })
+    await expect(storage.resolve(dir, 'real.txt/x', { allowMissing: true })).rejects.toMatchObject({ code: 'not_found' })
+  })
+
+  it('allows a file whose name starts with two dots', async () => {
+    const storage = await makeStorage()
+    const dir = await storage.createTask('u1', 't1')
+    await sampleFile(dir, '..notes.txt')
+    await expect(storage.resolve(dir, '..notes.txt')).resolves.toContain('..notes.txt')
   })
 })
 

@@ -36,8 +36,8 @@ export function AnalyticsFeatures() {
                     <ul className="mt-1 space-y-0.5">
                       {row.events.map((event) => (
                         <li key={event.name} className="flex justify-between gap-4 font-mono text-[11px]">
-                          <span>{analyticsEventLabel(event.name)}</span>
-                          <span>{event.users} 人 · {event.count} 次</span>
+                          <span className="min-w-0">{analyticsEventLabel(event.name)}</span>
+                          <span className="shrink-0 whitespace-nowrap">{event.users} 人 · {event.count} 次</span>
                         </li>
                       ))}
                     </ul>

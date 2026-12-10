@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
+
+import type { AnyCellarEvent } from '@cellar/shared'
 
 import type { SessionUser } from '../auth.js'
 import { HttpError } from '../tasks.js'
@@ -14,8 +16,17 @@ import type { Cobuild } from './service.js'
 
 const run = promisify(execFile)
 
+const PUBLIC_EVENTS = new Set([
+  'cobuild.claim', 'cobuild.release', 'cobuild.submit', 'cobuild.check', 'cobuild.preview', 'cobuild.review',
+  'cobuild.merge', 'cobuild.rollback', 'cobuild.vote', 'cobuild.health', 'cobuild.card', 'cobuild.card_note',
+  'cobuild.card_update', 'cobuild.hall', 'cobuild.next', 'cobuild.title', 'cobuild.report',
+])
+
 export interface CobuildRouteOptions {
   cobuild: Cobuild
+  generation: string
+  sessionOf: (request: FastifyRequest) => Promise<string | null>
+  track: (userId: string, sessionId: string | null, close: () => void, evict: () => void, restart?: (done: () => void) => void) => () => void
   resolveUser: (request: FastifyRequest) => SessionUser | null
 }
 
@@ -38,12 +49,102 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
   })
 
   app.get<{ Params: { id: string } }>('/cobuild/:id', async (request) => {
-    user(request)
-    return options.cobuild.detail(request.params.id)
+    const me = user(request)
+    return options.cobuild.detail(request.params.id, me.id, me.role === 'admin')
+  })
+
+  app.get<{ Params: { id: string }; Querystring: { after?: string } }>('/cobuild/:id/events', async (request, reply) => {
+    const me = user(request)
+    const build = options.cobuild.build(request.params.id)
+    if (build.status === 'draft' && me.role !== 'admin') throw new HttpError(404, 'not_found', '没有这个共建')
+    const taskId = build.build_task_id
+    if (!taskId) throw new HttpError(404, 'not_found', '共建还没有事件')
+    const log = options.cobuild.deps.tasks.deps.log
+    const sessionId = await options.sessionOf(request)
+    const rawCursor = String(request.headers['last-event-id'] ?? request.query.after ?? '')
+    const [generation, cursorSeq] = rawCursor.includes(':') ? rawCursor.split(':') : ['', rawCursor]
+    const stale = rawCursor !== '' && generation !== '' && generation !== options.generation
+    const after = Number(cursorSeq)
+    let lastSent = !stale && Number.isFinite(after) && after > 0 ? after : await log.seq(taskId)
+    reply.hijack()
+    const raw = reply.raw
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' })
+    raw.write('retry: 2000\n\n')
+    if (stale) raw.write('event: resync\ndata: {}\n\n')
+    let closed = false
+    let caughtUp = false
+    const pending: AnyCellarEvent[] = []
+    const send = (event: AnyCellarEvent): void => {
+      if (closed || raw.writableEnded || raw.destroyed || event.seq <= lastSent || !PUBLIC_EVENTS.has(event.kind)) return
+      try {
+        raw.write(`id: ${options.generation}:${event.seq}\ndata: ${JSON.stringify(event)}\n\n`)
+      } catch {
+        close()
+        return
+      }
+      lastSent = event.seq
+      if (raw.writableLength > 256 * 1024) close()
+    }
+    const unsubscribe = log.subscribe(taskId, (event) => {
+      if (caughtUp) send(event)
+      else pending.push(event)
+    })
+    let heartbeat: NodeJS.Timeout | undefined
+    const close = (): void => {
+      if (closed) return
+      closed = true
+      if (heartbeat) clearInterval(heartbeat)
+      unsubscribe()
+      unregister()
+      if (raw.writableEnded) raw.destroy()
+      else raw.end()
+    }
+    const evict = (): void => {
+      if (closed) return
+      try { raw.write('event: evicted\ndata: {}\n\n') } catch { close(); return }
+      close()
+    }
+    const restart = (done: () => void): void => {
+      if (closed) return done()
+      try { raw.write('event: server.restarting\ndata: {"kind":"server.restarting"}\n\n', done) } catch { close(); done() }
+    }
+    const unregister = options.track(me.id, sessionId, close, evict, restart)
+    request.raw.on('close', close)
+    raw.on('close', close)
+    raw.on('error', close)
+    if (request.raw.destroyed || raw.destroyed || raw.writableEnded) {
+      close()
+      return
+    }
+    let replay = lastSent
+    while (!closed && !raw.writableEnded) {
+      const batch = await log.history(taskId, replay)
+      if (batch.length === 0) break
+      for (const event of batch) {
+        send(event)
+        replay = event.seq
+      }
+    }
+    caughtUp = true
+    for (const event of pending.sort((left, right) => left.seq - right.seq)) send(event)
+    // Reading follows the build, not the viewer: demotion or a ban closes it.
+    heartbeat = setInterval(() => {
+      void (async () => {
+        if (closed || raw.writableEnded || raw.destroyed) return close()
+        if (!options.cobuild.deps.db.open) return close()
+        if (sessionId !== null && !options.cobuild.deps.db.authSession(sessionId)) return close()
+        const viewer = options.cobuild.deps.db.user(me.id)
+        if (!viewer || viewer.disabled === 1) return close()
+        const now = options.cobuild.deps.db.raw.prepare('SELECT status FROM cobuilds WHERE id = ?').get(build.id) as { status: string } | undefined
+        if (!now || (now.status === 'draft' && viewer.role !== 'admin')) return close()
+        try { raw.write(`: keepalive ${Date.now()}\n\n`) } catch { close() }
+      })()
+    }, 30_000)
+    heartbeat.unref()
   })
 
   app.post('/admin/cobuild', async (request, reply) => {
-    const me = admin(request)
+    admin(request)
     const temp = path.join(process.env.TMPDIR ?? '/tmp', `cobuild-open-${randomUUID()}`)
     await mkdir(temp, { recursive: true })
     const fields: Record<string, string> = {}
@@ -67,16 +168,19 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
       if (!tarPath) throw new HttpError(400, 'invalid_input', '要传模板 tar.gz')
       if (cardsRaw === '') throw new HttpError(400, 'invalid_input', '要传 cards.json')
       if ((await stat(tarPath)).size > 40 * 1024 * 1024) throw new HttpError(400, 'too_large', '模板超过 40 MB')
-      const list = await run('tar', ['-tzf', tarPath], { maxBuffer: 8 * 1024 * 1024 })
+      const list = await run('tar', ['-tvzf', tarPath], { maxBuffer: 8 * 1024 * 1024 })
       for (const entry of list.stdout.split('\n').filter(Boolean)) {
-        if (entry.startsWith('/') || entry.split('/').includes('..')) throw new HttpError(400, 'invalid_input', `模板路径不合法：${entry}`)
+        const mode = entry.trim()[0] ?? ''
+        const name = entry.split(/\s+/).slice(5).join(' ')
+        if (!['-', 'd'].includes(mode)) throw new HttpError(400, 'invalid_input', `模板里有链接或特殊文件：${name}`)
+        if (name.startsWith('/') || name.split('/').includes('..')) throw new HttpError(400, 'invalid_input', `模板路径不合法：${name}`)
       }
       const buildId = randomUUID()
       const template = options.cobuild.deps.storage.template(buildId)
       await mkdir(template, { recursive: true })
       await run('tar', ['-xzf', tarPath, '-C', template, '--no-same-owner'])
       const cards = JSON.parse(cardsRaw) as unknown
-      const made = await options.cobuild.open(me.id, {
+      const made = await options.cobuild.open({
         title: fields.title,
         brief: fields.brief,
         mode: fields.mode,
@@ -134,13 +238,13 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
   })
 
   app.get<{ Params: { id: string } }>('/cobuild/:id/votes', async (request) => {
-    user(request)
-    return { votes: options.cobuild.votes(request.params.id) }
+    const me = user(request)
+    return { votes: options.cobuild.votes(request.params.id, me.id) }
   })
 
   app.get<{ Params: { vid: string } }>('/cobuild/votes/:vid', async (request) => {
-    user(request)
-    return { vote: options.cobuild.vote(request.params.vid) }
+    const me = user(request)
+    return { vote: options.cobuild.vote(request.params.vid, me.id) }
   })
 
   app.post<{ Params: { vid: string }; Body: { optionId?: unknown } }>('/cobuild/votes/:vid/ballot', async (request) => {
@@ -152,6 +256,12 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
   app.post<{ Params: { id: string } }>('/admin/cobuild/:id/open-check', async (request) => {
     admin(request)
     return options.cobuild.openCheckForBuild(request.params.id)
+  })
+
+  app.post<{ Params: { id: string }; Body: { taskId?: unknown; next?: unknown } }>('/cobuild/:id/next', async (request) => {
+    const me = user(request)
+    if (typeof request.body?.taskId !== 'string' || typeof request.body?.next !== 'string') throw new HttpError(400, 'invalid_input', '少 taskId 或 next')
+    return options.cobuild.nextStep(request.params.id, request.body.taskId, request.body.next, me)
   })
 
   app.post<{ Params: { id: string }; Body: { reason?: unknown } }>('/admin/cobuild/:id/close', async (request) => {
@@ -176,10 +286,10 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
     return { ok: true }
   })
 
-  app.post<{ Body: { sideTaskId?: unknown; description?: unknown } }>('/cobuild/submissions', async (request) => {
+  app.post<{ Body: { sideTaskId?: unknown; description?: unknown } }>('/cobuild/submissions', async (request, reply) => {
     const me = user(request)
     const taskId = typeof request.body?.sideTaskId === 'string' ? request.body.sideTaskId : ''
     if (taskId === '') throw new HttpError(400, 'invalid_input', '缺 sideTaskId')
-    return options.cobuild.submit(me, taskId, { description: request.body?.description })
+    return reply.code(202).send(await options.cobuild.submit(me, taskId, { description: request.body?.description }))
   })
 }

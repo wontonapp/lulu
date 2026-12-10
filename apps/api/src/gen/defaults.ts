@@ -1,16 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
-import os from 'node:os'
+import { rm } from 'node:fs/promises'
 import path from 'node:path'
 
 import type { Db } from '../db.js'
 import type { Mint } from '../mint/service.js'
 import { HttpError } from '../tasks.js'
 import { insertItem, parseManifest, viewItem, type ItemView } from '../mint/items.js'
-import { safeMediaName } from '../mint/media.js'
+import { alphaNames, alphaPortrait, mediaUrl, safeMediaName, type AlphaNames } from '../mint/media.js'
 import { viewPet } from '../mint/pets.js'
-import { normalizeActions, PLATFORM_EDITION, PLATFORM_PRICE, STARTER_CHARACTERS, type MintAction } from '../mint/constants.js'
+import { CHARACTER_STATES, normalizeActions, PLATFORM_EDITION, PLATFORM_PRICE, STARTER_CHARACTERS, type MintAction } from '../mint/constants.js'
 import type { ItemRow, MintManifest } from '../mint/types.js'
 import type { GenFile, MintMedia } from './media.js'
 
@@ -22,13 +21,20 @@ interface CatalogEntry {
   order: number
   pending: boolean
   clips: string[]
-  edition?: number
+  edition?: number | null
   price?: number
 }
 
 interface Roster {
   labels: Record<string, string>
   entries: CatalogEntry[]
+}
+
+interface Transparency {
+  /** Absolute source files for the transparent still. */
+  portrait: { png: string; webp: string }
+  /** `hevc` is the declared name; `hevcPath` exists once the Mac encode lands. */
+  clips: Record<string, { webm: string; hevc?: string; hevcPath?: string }>
 }
 
 interface Material {
@@ -39,16 +45,20 @@ interface Material {
   portrait: string
   turnaround?: string
   clips: Record<string, string>
+  transparent?: Transparency
   source: string
   pending: boolean
   order: number
   states: Record<string, string>
   actions: MintAction[]
-  edition?: number
+  edition?: number | null
   price?: number
 }
 
 const ROSTER_KEY: Record<Kind, string> = { character: 'characters', transform: 'potions' }
+export const UI_REQUIRED_FILES = ['mint-entry-character.mp4', 'mint-entry-character-poster.png', 'mint-entry-transform.mp4', 'mint-entry-transform-poster.png'] as const
+const editionOf = (value: unknown): { edition?: number | null } =>
+  value === null ? { edition: null } : typeof value === 'number' && Number.isInteger(value) && value > 0 ? { edition: value } : {}
 const dirsOf = (root: string): string[] => {
   try {
     return readdirSync(root, { withFileTypes: true })
@@ -74,7 +84,7 @@ function readRoster(root: string, kind: Kind): Roster {
         order: typeof entry.order === 'number' ? entry.order : fallback,
         pending: entry.pending === true,
         clips: Array.isArray(entry.clips) ? entry.clips.filter((key): key is string => typeof key === 'string') : [],
-        ...(typeof entry.edition === 'number' ? { edition: entry.edition } : {}),
+        ...editionOf(entry.edition),
         ...(typeof entry.price === 'number' ? { price: entry.price } : {}),
       }))
     return { labels, entries }
@@ -93,12 +103,15 @@ export class Defaults {
   readonly #db: Db
   readonly #media: MintMedia
   readonly #dirs: Record<Kind, string>
+  /** Precomputed by the caller when it knows the material bytes; otherwise hashed on scan. */
+  readonly #signature?: string
   #done?: Promise<void>
 
-  constructor(db: Db, media: MintMedia, dirs: { characters: string; potions: string }) {
+  constructor(db: Db, media: MintMedia, dirs: { characters: string; potions: string }, signature?: string) {
     this.#db = db
     this.#media = media
     this.#dirs = { character: dirs.characters, transform: dirs.potions }
+    this.#signature = signature
   }
 
   /** One real regular file inside the material dir; symlinks are followed only if they land inside. */
@@ -114,6 +127,23 @@ export class Defaults {
     } catch {
       return undefined
     }
+  }
+  /** Transparent renditions, limited to state keys the manifest already has. */
+  #transparent(dir: string, realDir: string, manifest: Record<string, unknown>, keys: string[]): Transparency | undefined {
+    const portrait = alphaPortrait(manifest)
+    const png = portrait ? this.#file(dir, realDir, portrait.png) : undefined
+    const webp = portrait ? this.#file(dir, realDir, portrait.webp) : undefined
+    const declared = alphaNames(manifest)
+    const clips: Transparency['clips'] = {}
+    for (const [key, entry] of Object.entries(declared ?? {})) {
+      if (!keys.includes(key) || !entry.webm) continue
+      const webm = this.#file(dir, realDir, entry.webm)
+      if (!webm) continue
+      const hevc = entry.hevc && safeMediaName(entry.hevc) === entry.hevc && entry.hevc.endsWith('.mov') ? entry.hevc : undefined
+      clips[key] = { webm, ...(hevc ? { hevc, hevcPath: this.#file(dir, realDir, hevc) } : {}) }
+    }
+    if (!png || !webp) return Object.keys(clips).length === 0 ? undefined : { portrait: { png: '', webp: '' }, clips }
+    return { portrait: { png, webp }, clips }
   }
 
   #material(kind: Kind, dir: string, entry: CatalogEntry | undefined, labels: Record<string, string>): Material | undefined {
@@ -149,6 +179,7 @@ export class Defaults {
       const signature = manifest.signature !== null && typeof manifest.signature === 'object' ? (manifest.signature as Record<string, unknown>) : undefined
       if (kind === 'character' && clips.signature && typeof signature?.name === 'string' && signature.name.trim() !== '') states.signature = signature.name.trim()
       if (kind === 'character' && Object.keys(clips).length === 0 && entry?.clips.length) return undefined
+      const transparent = this.#transparent(dir, realDir, manifest, Object.keys(clips))
       return {
         kind,
         id,
@@ -157,6 +188,7 @@ export class Defaults {
         portrait,
         ...(turnaround ? { turnaround } : {}),
         clips,
+        ...(transparent ? { transparent } : {}),
         source: typeof manifest.source === 'string' ? manifest.source : '',
         pending: manifest.pending === true || entry?.pending === true,
         order: entry?.order ?? 999,
@@ -178,25 +210,10 @@ export class Defaults {
    * First frame for a list card. Ships next to the clip when the material
    * author made one; otherwise the same ffmpeg pass the generator uses.
    */
-  async #poster(dir: string, key: string, video: string): Promise<{ id: string; name: string; sha256: string }> {
+  async #poster(dir: string, key: string, video: string, sha: string): Promise<{ id: string; name: string; sha256: string }> {
     const sidecar = path.join(dir, `${key}.jpg`)
     if (existsSync(sidecar) && statSync(sidecar).isFile()) return this.#media.storeCopy(sidecar, { name: `${key}.jpg`, mime: 'image/jpeg' })
-    const work = await mkdtemp(path.join(os.tmpdir(), 'mint-poster-'))
-    const tmp = path.join(work, `${key}.jpg`)
-    try {
-      // ffmpeg under load can return without the frame, and the temp dir can
-      // be swept while the copy runs; retry the whole extract once.
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          if (!existsSync(tmp)) await this.#media.frame(video, 0.05, tmp)
-          return await this.#media.storeCopy(tmp, { name: `${key}.jpg`, mime: 'image/jpeg' })
-        } catch (error) {
-          if (attempt >= 1 || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        }
-      }
-    } finally {
-      await rm(work, { recursive: true, force: true })
-    }
+    return this.#media.poster(video, sha, `${key}.jpg`)
   }
 
   async #register(material: Material): Promise<void> {
@@ -206,19 +223,43 @@ export class Defaults {
     const portraitSmall = await this.#media.smallImage(portrait, 'portrait-384.webp')
     content.push(`${portrait.name}:${portrait.sha256}`, `${portraitSmall.name}:${portraitSmall.sha256}`)
     storedIds.push(portrait.id, portraitSmall.id)
+    const alphaPortrait = material.transparent?.portrait.webp
+      ? {
+          png: await this.#media.storeCopy(material.transparent.portrait.png, { name: 'portrait-alpha.png', mime: 'image/png' }),
+          webp: await this.#media.storeCopy(material.transparent.portrait.webp, { name: 'portrait-alpha.webp', mime: 'image/webp' }),
+        }
+      : undefined
+    const alphaPortraitSmall = alphaPortrait ? await this.#media.smallImage(alphaPortrait.webp, 'portrait-alpha-384.webp') : undefined
+    if (alphaPortrait && alphaPortraitSmall) {
+      content.push(`${alphaPortrait.png.name}:${alphaPortrait.png.sha256}`, `${alphaPortrait.webp.name}:${alphaPortrait.webp.sha256}`, `${alphaPortraitSmall.name}:${alphaPortraitSmall.sha256}`)
+      storedIds.push(alphaPortrait.png.id, alphaPortrait.webp.id, alphaPortraitSmall.id)
+    }
     const turnaroundStored = material.turnaround ? await this.#media.storeCopy(material.turnaround, { name: 'turnaround.png', mime: 'image/png' }) : undefined
     if (turnaroundStored) {
       content.push(`turnaround.png:${turnaroundStored.sha256}`)
       storedIds.push(turnaroundStored.id)
     }
     const states: Record<string, { name: string; label?: string; fileId: string; url: string; poster: string }> = {}
+    const alphaClips: Record<string, { webm: string; hevc?: string }> = {}
     const seconds: Record<string, number> = {}
     for (const [key, file] of Object.entries(material.clips)) {
-      seconds[key] = await this.#media.durationOf(file).catch(() => 4)
       const stored = await this.#media.storeCopy(file, { name: `${key}.mp4`, mime: 'video/mp4' })
-      const poster = await this.#poster(path.dirname(file), key, file)
+      seconds[key] = await this.#media.durationOf(file, stored.sha256).catch(() => CHARACTER_STATES.find((state) => state.key === key)?.durationSec ?? 4)
+      const poster = await this.#poster(path.dirname(file), key, file, stored.sha256)
       content.push(`${stored.name}:${stored.sha256}`, `${poster.name}:${poster.sha256}`)
       storedIds.push(stored.id, poster.id)
+      const transparent = material.transparent?.clips[key]
+      const webm = transparent ? await this.#media.storeCopy(transparent.webm, { name: path.basename(transparent.webm), mime: 'video/webm' }) : undefined
+      const hevc = transparent?.hevcPath ? await this.#media.storeCopy(transparent.hevcPath, { name: path.basename(transparent.hevcPath), mime: 'video/quicktime' }) : undefined
+      if (webm) {
+        content.push(`${webm.name}:${webm.sha256}`)
+        storedIds.push(webm.id)
+      }
+      if (hevc) {
+        content.push(`${hevc.name}:${hevc.sha256}`)
+        storedIds.push(hevc.id)
+      }
+      if (webm && transparent) alphaClips[key] = { webm: webm.name, ...(hevc ? { hevc: hevc.name } : {}) }
       states[key] = {
         name: material.states[key] ?? key,
         ...(material.states[key] ? { label: material.states[key] } : {}),
@@ -235,10 +276,18 @@ export class Defaults {
       styleVersion: 'default',
       model: null,
       aiGenerated: true,
-      ...(material.kind === 'character' ? { taxDurations: [seconds.idle ?? 4, seconds.working ?? 4, seconds.signature ?? 4] } : {}),
+      ...(material.kind === 'character' ? { taxDurations: [seconds.idle ?? CHARACTER_STATES[0].durationSec, seconds.working ?? CHARACTER_STATES[1].durationSec, seconds.signature ?? 4] } : {}),
       order: material.order,
       pending: material.pending,
       states: material.states,
+      ...(material.transparent && Object.keys(alphaClips).length > 0
+        ? {
+            transparent: {
+              ...(alphaPortrait && alphaPortraitSmall ? { portrait: { png: alphaPortrait.png.name, webp: alphaPortrait.webp.name } } : {}),
+              clips: alphaClips,
+            },
+          }
+        : {}),
     }
     insertItem(this.#db, {
       id: material.id,
@@ -248,13 +297,19 @@ export class Defaults {
       contentHash: createHash('sha256').update(content.sort().join('\n')).digest('hex'),
       embedding: null,
       clips: [{
-        portrait: { name: 'portrait.png', sha256: portrait.sha256, fileId: portrait.id, url: `/api/mint/media/items/${material.id}/portrait.png`, smallUrl: `/api/mint/media/${portraitSmall.id}` },
+        portrait: {
+          name: 'portrait.png',
+          sha256: portrait.sha256,
+          fileId: portrait.id,
+          url: `/api/mint/media/items/${material.id}/portrait.png`,
+          smallUrl: `/api/mint/media/${portraitSmall.id}`,
+        },
         ...(turnaroundStored ? { turnaround: { name: 'turnaround.png', sha256: turnaroundStored.sha256, fileId: turnaroundStored.id, url: `/api/mint/media/items/${material.id}/turnaround.png` } } : {}),
         states,
       }],
       showcasePet: null,
       at: Date.now(),
-      editionSize: material.kind === 'character' && this.#starter(material.id) ? null : (material.edition ?? PLATFORM_EDITION),
+      editionSize: material.kind === 'character' && this.#starter(material.id) ? null : (material.edition === undefined ? PLATFORM_EDITION : material.edition),
       issued: 0,
     })
     this.#apply(material)
@@ -275,10 +330,38 @@ export class Defaults {
     return (STARTER_CHARACTERS as readonly string[]).includes(id)
   }
 
-  /** Catalog fields win: price, edition, pending and shop visibility come from the roster. */
+  /** Restore roster editions on platform rows that older boots cleared, in one guarded transaction. Unlimited must also be set to `null` in the roster, or a later boot refills it. */
+  #backfillEditions(): void {
+    const work: { id: string; kind: Kind; edition: number }[] = []
+    for (const kind of ['character', 'transform'] as const) {
+      const rows = this.#db.raw
+        .prepare("SELECT id, content_hash, issued FROM item_definitions WHERE creator_id = 'platform' AND kind = ? AND edition_size IS NULL")
+        .all(kind) as { id: string; content_hash: string; issued: number }[]
+      const entries = new Map(readRoster(this.#dirs[kind], kind).entries.map((entry) => [entry.id, entry]))
+      for (const row of rows) {
+        const edition = entries.get(row.id)?.edition
+        if (row.content_hash === '' || (kind === 'character' && this.#starter(row.id))) continue
+        if (typeof edition === 'number' && Number.isInteger(edition) && edition > 0 && row.issued < edition) work.push({ id: row.id, kind, edition })
+      }
+    }
+    if (work.length === 0) return
+    this.#db.raw.exec('BEGIN IMMEDIATE')
+    try {
+      const update = this.#db.raw.prepare(
+        `UPDATE item_definitions SET edition_size = ?
+         WHERE id = ? AND kind = ? AND creator_id = 'platform' AND edition_size IS NULL AND issued < ? AND content_hash <> ''`,
+      )
+      for (const one of work) update.run(one.edition, one.id, one.kind, one.edition)
+      this.#db.raw.exec('COMMIT')
+    } catch (error) {
+      this.#db.raw.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  /** Catalog fields win for price, pending and shop visibility; the edition is set on first insert only. */
   #apply(material: Material): void {
     const starter = material.kind === 'character' && this.#starter(material.id)
-    const edition = starter ? null : (material.edition ?? PLATFORM_EDITION)
     const price = starter ? null : (material.price ?? PLATFORM_PRICE)
     const listed = starter || material.pending ? 0 : 1
     const row = this.#db.raw.prepare('SELECT manifest, status, creator_id FROM item_definitions WHERE id = ?').get(material.id) as
@@ -296,11 +379,11 @@ export class Defaults {
     this.#db.raw
       .prepare(
         `UPDATE item_definitions SET operator_id = 'platform', manifest = ?,
-           edition_size = MAX(?, issued), price = ?, listed = CASE WHEN status = 'frozen' THEN 0 ELSE ? END,
+           price = ?, listed = CASE WHEN status = 'frozen' THEN 0 ELSE ? END,
            status = CASE WHEN status = 'retired' THEN 'active' ELSE status END
          WHERE id = ?`,
       )
-      .run(JSON.stringify(manifest), edition, price, listed, material.id)
+      .run(JSON.stringify(manifest), price, listed, material.id)
     // Renamed in the source: follow along for pets still wearing the old
     // default; pets the user named themselves are left alone.
     if (row.creator_id === 'platform' && material.kind === 'character' && typeof oldName === 'string' && oldName !== material.name) {
@@ -310,11 +393,31 @@ export class Defaults {
 
   /** Once per data dir; an absent directory is an empty roster. */
   ensure(): Promise<void> {
+    this.#warnMissingUi()
     this.#done ??= this.#scan()
     return this.#done
   }
 
+  #warnMissingUi(): void {
+    for (const name of UI_REQUIRED_FILES) {
+      const file = path.join(path.dirname(this.#dirs.character), 'ui', name)
+      if (!existsSync(file)) console.warn(`[defaults] 缺界面素材 ${file}`)
+    }
+  }
+
   async #scan(): Promise<void> {
+    // A DB built from these exact bytes (a test template) needs no second pass:
+    // sizes and mtimes cover the material, the roster covers ids and prices.
+    const signature = this.#signature ?? this.#signatureOf()
+    const known = this.#db.raw.prepare("SELECT value FROM meta WHERE key = 'defaults_signature'").get() as { value: string } | undefined
+    const rows = this.#db.raw.prepare("SELECT COUNT(*) AS n FROM item_definitions WHERE operator_id = 'platform'").get() as { n: number }
+    const materials = dirsOf(this.#dirs.character).length + dirsOf(this.#dirs.transform).length
+    if (known?.value === signature && rows.n >= materials) {
+      // Same material, but rows of this DB may still carry an older shape.
+      for (const kind of ['character', 'transform'] as const) await this.#repairAll(this.#dirs[kind], kind)
+      this.#backfillEditions()
+      return
+    }
     for (const kind of ['character', 'transform'] as const) {
       const root = this.#dirs[kind]
       const roster = readRoster(root, kind)
@@ -327,9 +430,59 @@ export class Defaults {
       this.#retireMissing(kind, entries)
       for (const [id, entry] of entries) {
         const material = this.#material(kind, path.join(root, id), entry, roster.labels)
-        if (material && this.#exists(id)) this.#apply(material)
+        if (!material || !this.#exists(id)) continue
+        // The blind seed leaves an empty-content placeholder; the first real scan gives it an edition once.
+        const row = this.#db.raw.prepare('SELECT content_hash, issued, clips FROM item_definitions WHERE id = ?').get(id) as { content_hash: string; issued: number; clips: string }
+        if (row.content_hash === '' && row.issued === 0) {
+          const edition = material.kind === 'character' && this.#starter(id) ? null : (material.edition === undefined ? PLATFORM_EDITION : material.edition)
+          const hash = createHash('sha256').update(row.clips).digest('hex')
+          this.#db.raw.prepare('UPDATE item_definitions SET edition_size = ?, content_hash = ? WHERE id = ?').run(edition, hash, id)
+        }
+        this.#apply(material)
       }
     }
+    this.#backfillEditions()
+    this.#db.raw.prepare("INSERT INTO meta (key, value) VALUES ('defaults_signature', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(signature)
+  }
+
+  #signatureOf(): string {
+    const digest = createHash('sha256')
+    for (const kind of ['character', 'transform'] as const) {
+      const root = this.#dirs[kind]
+      const walk = (dir: string, prefix: string): void => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const file = path.join(dir, entry.name)
+          if (entry.isDirectory()) walk(file, `${prefix}${entry.name}/`)
+          else {
+            const info = statSync(file)
+            digest.update(`${kind}:${prefix}${entry.name}:${info.size}:${info.mtimeMs}`)
+          }
+        }
+      }
+      try {
+        walk(root, '')
+      } catch {
+        digest.update(`${kind}:missing`)
+      }
+    }
+    return digest.digest('hex')
+  }
+
+  /** Store one declared extra file unless the same bytes are already attached. */
+  async #ensureNamed(dir: string, realDir: string, name: string, mime: string, itemId: string, keep: Set<string>): Promise<{ fileId: string; url: string; replaced: boolean } | undefined> {
+    const source = this.#file(dir, realDir, name)
+    if (!source) return undefined
+    keep.add(name)
+    const digest = await this.#media.hash(source)
+    const current = this.#media.byItem(itemId, name)
+    if (current && current.sha256 === digest) return { fileId: current.id, url: `/api/mint/media/items/${itemId}/${name}`, replaced: false }
+    const file = await this.#media.storeCopy(source, { name, mime, itemId })
+    if (current) {
+      this.#repoint(current.id, file.id)
+      keep.add(current.id)
+      if (!this.#referenced(current.id)) await this.#media.forget(current)
+    }
+    return { fileId: file.id, url: `/api/mint/media/items/${itemId}/${name}`, replaced: current !== undefined }
   }
 
   /**
@@ -348,10 +501,14 @@ export class Defaults {
     let source: Record<string, unknown> = {}
     let portraitName = 'portrait.png'
     let labels: Record<string, string> = {}
+    let manifestFull: Record<string, unknown> = {}
+    let alphaClips: AlphaNames | undefined
     let turnaroundName = ''
     let signatureName = ''
     try {
       const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8')) as Record<string, unknown>
+      manifestFull = manifest
+      alphaClips = alphaNames(manifest)
       if (typeof manifest.portrait === 'string') portraitName = manifest.portrait
       if (typeof manifest.turnaround === 'string') turnaroundName = manifest.turnaround
       if (manifest.clips !== null && typeof manifest.clips === 'object') source = manifest.clips as Record<string, unknown>
@@ -371,7 +528,7 @@ export class Defaults {
     const clips = JSON.parse(row.clips) as Record<string, unknown>[]
     const container = clips[0] ?? {}
     const stored = (container.states !== null && typeof container.states === 'object' ? container.states : {}) as Record<string, Record<string, string>>
-    const states: Record<string, { fileId: string; url: string; poster?: string; label?: string }> = {}
+    const states: Record<string, { fileId: string; url: string; poster?: string; label?: string; alpha?: { webm: { fileId: string; url: string }; hevc?: { fileId?: string; url: string } } }> = {}
     const oldPosters = new Map<string, GenFile>()
     let changed = false
     for (const [key, name] of Object.entries(source)) {
@@ -447,7 +604,7 @@ export class Defaults {
         if (poster && typeof stored[key]?.poster === 'string') state.poster = stored[key]!.poster
         continue
       }
-      const poster = await this.#poster(dir, key, video.path)
+      const poster = await this.#poster(dir, key, video.path, video.sha256)
       const oldPoster = oldPosters.get(key)
       if (oldPoster) {
         this.#repoint(oldPoster.id, poster.id)
@@ -461,6 +618,42 @@ export class Defaults {
         (id): id is string => id !== undefined,
       ),
     )
+    const alphaP = alphaPortrait(manifestFull)
+    const nextTransparent: NonNullable<MintManifest['transparent']> = {}
+    if (alphaP && portrait) {
+      const png = await this.#ensureNamed(dir, realDir, alphaP.png, 'image/png', row.id, keep)
+      const webp = await this.#ensureNamed(dir, realDir, alphaP.webp, 'image/webp', row.id, keep)
+      if (png && webp) {
+        const smallName = 'portrait-alpha-384.webp'
+        keep.add(smallName)
+        let small = this.#media.byItem(row.id, smallName)
+        if (!small || webp.replaced) {
+          const source = this.#media.file(webp.fileId)
+          const fresh = source ? await this.#media.smallImage(source, smallName) : undefined
+          if (fresh) {
+            if (small && !this.#referenced(small.id)) await this.#media.forget(small)
+            this.#db.raw.prepare('UPDATE gen_files SET item_id = ? WHERE id = ?').run(row.id, fresh.id)
+            small = fresh
+            changed = true
+          }
+        }
+        if (small) {
+          keep.add(small.id)
+          nextTransparent.portrait = { png: alphaP.png, webp: alphaP.webp }
+        }
+        if (png.replaced || webp.replaced) changed = true
+      }
+    }
+    nextTransparent.clips = {}
+    for (const [key, entry] of Object.entries(alphaClips ?? {})) {
+      if (!entry.webm || !states[key]) continue
+      const webm = await this.#ensureNamed(dir, realDir, entry.webm, 'video/webm', row.id, keep)
+      const hevc = entry.hevc ? await this.#ensureNamed(dir, realDir, entry.hevc, 'video/quicktime', row.id, keep) : undefined
+      if (!webm) continue
+      nextTransparent.clips[key] = { webm: entry.webm, ...(hevc ? { hevc: entry.hevc } : {}) }
+      if (webm.replaced || hevc?.replaced) changed = true
+    }
+    if (Object.keys(nextTransparent.clips).length === 0) delete nextTransparent.clips
     for (const [key, state] of Object.entries(stored)) {
       if (states[key] || typeof state.fileId !== 'string') continue
       const file = this.#media.file(state.fileId)
@@ -477,6 +670,15 @@ export class Defaults {
     }
     const manifest = JSON.parse(row.manifest) as MintManifest & { voice?: string; voiceName?: string }
     manifest.states = Object.fromEntries(Object.keys(states).map((key) => [key, labels[key] ?? manifest.states?.[key] ?? key]))
+    if (Object.keys(nextTransparent).length === 0) {
+      if (manifest.transparent !== undefined) {
+        delete manifest.transparent
+        changed = true
+      }
+    } else if (JSON.stringify(manifest.transparent) !== JSON.stringify(nextTransparent)) {
+      manifest.transparent = nextTransparent
+      changed = true
+    }
     delete manifest.voice
     delete manifest.voiceName
     this.#db.raw
@@ -558,18 +760,31 @@ export class Defaults {
         const clips = JSON.parse(row.clips) as { portrait?: Record<string, string>; states?: Record<string, { url?: string; poster?: string }> }[]
         const portrait = clips[0]?.portrait
         const states = clips[0]?.states ?? {}
+        const alpha = alphaNames(manifest)
+        const alphaP = alphaPortrait(manifest)
         return {
           id: row.id,
           name: manifest.name,
           animal: manifest.attributes.animal ?? '',
           source: manifest.description,
-          portrait: portrait?.url ?? `/api/mint/media/items/${row.id}/portrait.png`,
-          clips: Object.entries(states).map(([key, state]) => ({
-            name: `${key}.mp4`,
-            url: state.url ?? `/api/mint/media/items/${row.id}/${key}.mp4`,
-            poster: state.poster ?? `/api/mint/media/items/${row.id}/${key}.jpg`,
-            ...(manifest.states?.[key] ? { label: manifest.states[key] } : {}),
-          })),
+          portrait: alphaP ? mediaUrl('items', row.id, alphaP.webp) : (portrait?.url ?? `/api/mint/media/items/${row.id}/portrait.png`),
+          ...(alphaP
+            ? {
+                portraitFallback: portrait?.url ?? `/api/mint/media/items/${row.id}/portrait.png`,
+                portraitAlpha: { png: mediaUrl('items', row.id, alphaP.png), webp: mediaUrl('items', row.id, alphaP.webp) },
+                transparentPortrait: true,
+              }
+            : {}),
+          clips: Object.entries(states).map(([key, state]) => {
+            const t = alpha?.[key]
+            return {
+              name: `${key}.mp4`,
+              url: state.url ?? `/api/mint/media/items/${row.id}/${key}.mp4`,
+              poster: state.poster ?? `/api/mint/media/items/${row.id}/${key}.jpg`,
+              ...(t?.webm ? { alpha: { webm: mediaUrl('items', row.id, t.webm), ...(t.hevc ? { hevc: mediaUrl('items', row.id, t.hevc) } : {}) } } : {}),
+              ...(manifest.states?.[key] ? { label: manifest.states[key] } : {}),
+            }
+          }),
           issued: row.issued,
           adopted: userId !== null && this.#adopted(db, userId, row.id),
         }
@@ -644,17 +859,30 @@ export class Defaults {
       const clips = JSON.parse(row.clips) as { portrait?: Record<string, string>; states?: Record<string, { url?: string; poster?: string }> }[]
       const portrait = clips[0]?.portrait
       const states = clips[0]?.states ?? {}
+      const alpha = alphaNames(manifest)
+      const alphaP = alphaPortrait(manifest)
       return [{
         id: row.id,
         name: manifest.name,
         animal: manifest.attributes.animal ?? '',
-        portrait: portrait?.url ?? `/api/mint/media/items/${row.id}/portrait.png`,
-        clips: Object.entries(states).map(([key, state]) => ({
-          name: `${key}.mp4`,
-          url: state.url ?? `/api/mint/media/items/${row.id}/${key}.mp4`,
-          poster: state.poster ?? `/api/mint/media/items/${row.id}/${key}.jpg`,
-          ...(manifest.states?.[key] ? { label: manifest.states[key] } : {}),
-        })),
+        portrait: alphaP ? mediaUrl('items', row.id, alphaP.webp) : (portrait?.url ?? `/api/mint/media/items/${row.id}/portrait.png`),
+        ...(alphaP
+          ? {
+              portraitFallback: portrait?.url ?? `/api/mint/media/items/${row.id}/portrait.png`,
+              portraitAlpha: { png: mediaUrl('items', row.id, alphaP.png), webp: mediaUrl('items', row.id, alphaP.webp) },
+              transparentPortrait: true,
+            }
+          : {}),
+        clips: Object.entries(states).map(([key, state]) => {
+          const t = alpha?.[key]
+          return {
+            name: `${key}.mp4`,
+            url: state.url ?? `/api/mint/media/items/${row.id}/${key}.mp4`,
+            poster: state.poster ?? `/api/mint/media/items/${row.id}/${key}.jpg`,
+            ...(t?.webm ? { alpha: { webm: mediaUrl('items', row.id, t.webm), ...(t.hevc ? { hevc: mediaUrl('items', row.id, t.hevc) } : {}) } } : {}),
+            ...(manifest.states?.[key] ? { label: manifest.states[key] } : {}),
+          }
+        }),
       }]
     })
     const owned = userId === null ? [] : this.#startersOf(db, userId)
@@ -674,7 +902,7 @@ export class Defaults {
   }
 
   /** Pick the one free starter cat; a user keeps exactly one starter for life. */
-  pick(mint: Mint, userId: string, characterId: string): Record<string, unknown> {
+  pick(mint: Mint, userId: string, characterId: string, onPicked?: (pet: { id: string; name: string }) => void): Record<string, unknown> {
     const db = mint.db
     if (!this.#starter(characterId)) throw new HttpError(400, 'invalid_input', '这只不是小花、小白、小灰')
     return mint.tx(() => {
@@ -693,6 +921,7 @@ export class Defaults {
       // The first chat greeting reads the agent name; use the cat's name while
       // it is still the filler default, but keep a name the user chose.
       db.updateAgent(userId, { activePetId: id, ...(db.agent(userId)?.name === '小助手' || db.agent(userId)?.name === '噜噜' ? { name: manifest.name } : {}) })
+      onPicked?.({ id, name: manifest.name })
       mint.ledger.append(at, { definitionId: characterId, petId: id, type: 'grant', to: userId })
       return viewPet(db, db.raw.prepare('SELECT * FROM pets WHERE id = ?').get(id) as never)
     })

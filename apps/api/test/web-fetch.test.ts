@@ -54,16 +54,16 @@ async function serve(): Promise<{ base: string; server: Server }> {
   return { base: `http://127.0.0.1:${(server.address() as { port: number }).port}`, server }
 }
 
-describe('web.fetch address guard', () => {
+describe('web_fetch address guard', () => {
   it('rejects loopback, private and metadata literals', async () => {
     for (const url of ['http://127.0.0.1:1/', 'http://192.168.56.1:1/', 'http://169.254.169.254/latest/meta-data']) {
-      await expect(executeTool('web.fetch', { url }, context())).rejects.toMatchObject({ category: 'blocked_address' })
+      await expect(executeTool('web_fetch', { url }, context())).rejects.toMatchObject({ category: 'blocked_address' })
     }
   })
 
   it('re-checks every redirect hop', async () => {
     const { base } = await serve()
-    await expect(executeTool('web.fetch', { url: `${base}/redirect-private` }, context(['127.0.0.0/8']))).rejects.toMatchObject({
+    await expect(executeTool('web_fetch', { url: `${base}/redirect-private` }, context(['127.0.0.0/8']))).rejects.toMatchObject({
       category: 'blocked_address',
     })
   })
@@ -72,13 +72,13 @@ describe('web.fetch address guard', () => {
   // reachable as a target; the resolver tests cover redirect handling.
   it('caps the redirect chain', async () => {
     const { base } = await serve()
-    const error = await executeTool('web.fetch', { url: `${base}/loop` }, context(['127.0.0.0/8'])).catch((failure: unknown) => failure)
+    const error = await executeTool('web_fetch', { url: `${base}/loop` }, context(['127.0.0.0/8'])).catch((failure: unknown) => failure)
     expect(error).toMatchObject({ category: 'blocked_address' })
   })
 
   it('blocks loopback even when the allowlist names it', async () => {
     const { base } = await serve()
-    const error = await executeTool('web.fetch', { url: base }, context(['127.0.0.0/8'])).catch((failure: unknown) => failure)
+    const error = await executeTool('web_fetch', { url: base }, context(['127.0.0.0/8'])).catch((failure: unknown) => failure)
     expect(error).toMatchObject({ category: 'blocked_address' })
   })
 })

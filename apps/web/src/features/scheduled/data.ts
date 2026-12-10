@@ -18,7 +18,7 @@ export function useSchedules() {
 export function useCreateSchedule() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (input: { prompt: string; title?: string; cron: string; timezone: string; sourceTaskId?: string }) =>
+    mutationFn: (input: { prompt: string; title?: string; cron: string; timezone: string; sourceTaskId?: string; once?: boolean }) =>
       api<{ schedule: Schedule }>('/api/schedules', { method: 'POST', body: input }),
     onSuccess: () => void client.invalidateQueries({ queryKey: schedulesKey }),
   })
@@ -27,7 +27,7 @@ export function useCreateSchedule() {
 export function useUpdateSchedule() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, ...body }: { id: string; status?: 'active' | 'paused'; title?: string; prompt?: string; cron?: string; timezone?: string }) =>
+    mutationFn: ({ id, ...body }: { id: string; status?: 'active' | 'paused'; title?: string; prompt?: string; cron?: string; timezone?: string; once?: boolean }) =>
       api<{ schedule: Schedule }>(`/api/schedules/${encodeURIComponent(id)}`, { method: 'PATCH', body }),
     onSettled: () => void client.invalidateQueries({ queryKey: schedulesKey }),
   })

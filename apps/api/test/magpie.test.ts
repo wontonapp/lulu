@@ -20,6 +20,12 @@ afterEach(async () => {
 })
 
 describe('magpie client', () => {
+  it('refuses before any request when the admin key is empty', async () => {
+    const fake = await gateway()
+    const client = new MagpieClient(fake.base, '')
+    await expect(client.presets()).rejects.toMatchObject({ category: 'model_service_down', message: '未启用自备模型网关' })
+  })
+
   it('lists presets', async () => {
     const fake = await gateway()
     const client = new MagpieClient(fake.base, fake.adminKey)
@@ -106,5 +112,16 @@ describe('modelFor', () => {
 
   it('counts an official snapshot as the platform paying', () => {
     expect(targetOf({ config }, { ...own, platform: true }).source).toBe('platform')
+  })
+})
+
+describe('a key made beside an old one of the same name', () => {
+  it('returns the new key, not the first with that name', async () => {
+    const fake = await gateway()
+    fake.addKey('u1')
+    const client = new MagpieClient(fake.base, fake.adminKey)
+    const made = await client.addGatewayKey('u1')
+    expect([...fake.keys.values()].filter((row) => row.name === 'u1')).toHaveLength(2)
+    expect(made.id).toBe([...fake.keys.values()].at(-1)?.id)
   })
 })

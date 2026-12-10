@@ -1,125 +1,67 @@
-import { createServer, type Server, type ServerResponse } from 'node:http'
+import { createServer, type Server } from 'node:http'
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { OpenAIImagesBackend } from '../src/gen/openai-images.js'
-import { BackendError, GpuBusyError, TransportError } from '../src/gen/types.js'
-
-const PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR4nGO8IyLCQApgIkn1qIZRDUNKAwBPPQEk9Gy6AQAAAABJRU5ErkJggg==',
-  'base64',
-)
+import { BackendError, TransportError } from '../src/gen/types.js'
 
 const servers: Server[] = []
 
-afterEach(() => {
-  for (const server of servers.splice(0)) server.close()
-})
-
-interface Captured {
-  path: string
-  contentType: string
-  body: string
-  auth: string
-}
-
-/** Records one request and answers with `reply`. */
-async function serve(reply: (response: ServerResponse) => void): Promise<{ url: string; captured: Captured[] }> {
-  const captured: Captured[] = []
-  const server = createServer((request, response) => {
-    let body = ''
-    request.on('data', (chunk: Buffer) => {
-      body += chunk.toString('latin1')
-    })
-    request.on('end', () => {
-      captured.push({ path: request.url ?? '', contentType: String(request.headers['content-type'] ?? ''), body, auth: String(request.headers.authorization ?? '') })
-      reply(response)
-    })
+async function backendFor(status: number): Promise<OpenAIImagesBackend> {
+  const server = createServer((_request, response) => {
+    response.writeHead(status, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ error: { code: 'x', message: 'upstream says no' } }))
   })
   servers.push(server)
-  const listening = Promise.withResolvers<void>()
-  server.listen(0, '127.0.0.1', listening.resolve)
-  await listening.promise
-  const address = server.address()
-  if (address === null || typeof address === 'string') throw new Error('no port')
-  return { url: `http://127.0.0.1:${address.port}`, captured }
+  const { promise, resolve } = Promise.withResolvers<void>()
+  server.listen(0, '127.0.0.1', resolve)
+  await promise
+  const port = (server.address() as { port: number }).port
+  return new OpenAIImagesBackend({ id: 'img', type: 'openai-images', baseUrl: `http://127.0.0.1:${port}/v1`, label: 'img', device: 'gpu', maxConcurrent: 1 })
 }
 
-function config(url: string, model: string, extra: Record<string, string | number>) {
-  return { id: 'img', type: 'openai-images' as const, baseUrl: url, model, extra, label: 'img', device: 'd', maxConcurrent: 1 }
-}
+it('fails at once when apiKeyFile is set but unreadable', () => {
+  expect(() => new OpenAIImagesBackend({ id: 'img', type: 'openai-images', baseUrl: 'http://127.0.0.1:1', apiKeyFile: '/nonexistent/key', label: 'img', device: 'gpu', maxConcurrent: 1 })).toThrow(/apiKeyFile/)
+})
 
-function backend(url: string, model: string, extra: Record<string, string | number>): OpenAIImagesBackend {
-  return new OpenAIImagesBackend({ ...config(url, model, extra), apiKey: 'secret' })
-}
+it('reads the gateway key from a file, not the environment', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'img-key-'))
+  const file = path.join(dir, 'k')
+  await writeFile(file, 'file-key\n')
+  let auth = ''
+  const server = createServer((request, response) => {
+    auth = String(request.headers.authorization ?? '')
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ data: [{ b64_json: Buffer.from('x').toString('base64') }] }))
+  })
+  servers.push(server)
+  const { promise, resolve } = Promise.withResolvers<void>()
+  server.listen(0, '127.0.0.1', resolve)
+  await promise
+  const port = (server.address() as { port: number }).port
+  const backend = new OpenAIImagesBackend({ id: 'img', type: 'openai-images', baseUrl: `http://127.0.0.1:${port}`, apiKeyFile: file, label: 'img', device: 'gpu', maxConcurrent: 1 })
+  await backend.generate('x')
+  expect(auth).toBe('Bearer file-key')
+})
 
-describe('OpenAI Images adapter', () => {
-  it('drives two different backends with the same code, standard fields plus extra', async () => {
-    const first = await serve((response) => {
-      response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }], seed: 7 }))
-    })
-    const second = await serve((response) => {
-      response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] }))
-    })
-    const a = await backend(first.url, 'model-a', { steps: 6 }).edit([{ name: 'ref.png', mime: 'image/png', bytes: PNG }], 'Edit this image.', { seed: '11' })
-    const b = await backend(second.url, 'model-b', { quality: 'high' }).generate('A plush head.')
-    expect(a.bytes.equals(PNG)).toBe(true)
-    expect(a.seed).toBe('7')
-    expect(b.bytes.length).toBeGreaterThan(0)
-    const edit = first.captured[0]!
-    expect(edit.path).toBe('/v1/images/edits')
-    expect(edit.contentType).toContain('multipart/form-data')
-    for (const key of ['prompt', 'size', 'n', 'response_format', 'model', 'steps', 'seed', 'image[]']) expect(edit.body).toContain(`name="${key}"`)
-    expect(edit.body).toContain('model-a')
-    expect(edit.auth).toBe('Bearer secret')
-    const gen = second.captured[0]!
-    expect(gen.path).toBe('/v1/images/generations')
-    expect(JSON.parse(gen.body)).toMatchObject({ prompt: 'A plush head.', model: 'model-b', quality: 'high', response_format: 'b64_json' })
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    server.close(() => resolve())
+    await promise
+  }
+})
+
+describe('image backend refusals', () => {
+  it.each([502, 504])('treats %i from the gateway as transport', async (status) => {
+    await expect((await backendFor(status)).generate('x')).rejects.toBeInstanceOf(TransportError)
   })
 
-  it('maps busy codes to a retry hint, backend_unavailable to transport, rest to backend errors', async () => {
-    let mode: 'busy' | 'down' | 'unknown' | 'bad' = 'busy'
-    const srv = await serve((response) => {
-      response.writeHead(mode === 'busy' || mode === 'down' || mode === 'unknown' ? 503 : 400, { 'content-type': 'application/json', ...(mode === 'busy' ? { 'retry-after': '60' } : {}) })
-      const code = mode === 'busy' ? 'gpu_busy_video' : mode === 'down' ? 'backend_unavailable' : mode === 'unknown' ? 'weird_code' : 'missing_prompt'
-      response.end(JSON.stringify({ error: { code, message: 'x' } }))
-    })
-    const back = backend(srv.url, 'm', {})
-    const busy = await back.generate('x').catch((error: unknown) => error)
-    expect(busy).toBeInstanceOf(GpuBusyError)
-    expect((busy as GpuBusyError).retryAfterMs).toBe(60_000)
-    mode = 'down'
-    await expect(back.generate('x')).rejects.toBeInstanceOf(TransportError)
-    mode = 'unknown'
-    await expect(back.generate('x')).rejects.toBeInstanceOf(TransportError)
-    mode = 'bad'
-    await expect(back.generate('x')).rejects.toBeInstanceOf(BackendError)
-    await expect(new OpenAIImagesBackend(config('http://127.0.0.1:9', 'm', {})).generate('x')).rejects.toBeInstanceOf(TransportError)
-  })
-
-  it('reports health from the service body', async () => {
-    let comfy = 'up'
-    const srv = await serve((response) => {
-      response.writeHead(comfy === 'up' ? 200 : 503, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ comfyui: comfy }))
-    })
-    const back = backend(srv.url, 'm', {})
-    expect(await back.health()).toBe(true)
-    comfy = 'down'
-    expect(await back.health()).toBe(false)
-  })
-
-  it('sends the configured size as-is and keeps the 1024 default', async () => {
-    const srv = await serve((response) => {
-      response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] }))
-    })
-    const source = { name: 'ref.png', mime: 'image/png', bytes: PNG }
-    await new OpenAIImagesBackend({ ...config(srv.url, 'm', {}), size: '2048x2048' }).edit([source], 'x')
-    expect(srv.captured[0]!.body).toContain('2048x2048')
-    await new OpenAIImagesBackend(config(srv.url, 'm', {})).edit([source], 'x')
-    expect(srv.captured[1]!.body).toContain('1024x1024')
+  it.each([401, 403])('calls %i a gateway auth problem', async (status) => {
+    await expect((await backendFor(status)).generate('x')).rejects.toBeInstanceOf(BackendError)
   })
 })

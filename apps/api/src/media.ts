@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -23,8 +23,8 @@ const MAGIC: readonly [Buffer, string][] = [
 ]
 
 /** Real media type from the first bytes; the extension alone is not trusted. */
-export async function sniffImage(file: string): Promise<string | undefined> {
-  const handle = await open(file, 'r')
+export async function sniffImage(file: string | FileHandle): Promise<string | undefined> {
+  const handle = typeof file === 'string' ? await open(file, 'r') : file
   try {
     const bytes = Buffer.alloc(16)
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
@@ -40,7 +40,7 @@ export async function sniffImage(file: string): Promise<string | undefined> {
     }
     return undefined
   } finally {
-    await handle.close()
+    if (typeof file === 'string') await handle.close()
   }
 }
 
@@ -49,11 +49,16 @@ export function isHeic(ext: string): boolean {
 }
 
 /** iPhone photos cannot be shown in Chrome and are not model-readable; decode to JPEG. */
-export async function heicToJpeg(file: string): Promise<Buffer | undefined> {
+export async function heicToJpeg(file: string, maxBytes = MAX_VISION_BYTES): Promise<Buffer | undefined> {
   const info = await stat(file)
   if (!info.isFile() || info.size > MAX_HEIC_BYTES) return undefined
-  const buffer = await convert({ buffer: await readFile(file), format: 'JPEG', quality: 0.82 })
-  return buffer.byteLength > MAX_VISION_BYTES ? undefined : Buffer.from(buffer)
+  return heicJpeg(await readFile(file), maxBytes)
+}
+
+/** Convert HEIC bytes already read through an open handle. */
+export async function heicJpeg(input: Buffer, maxBytes = MAX_VISION_BYTES): Promise<Buffer | undefined> {
+  const buffer = await convert({ buffer: input, format: 'JPEG', quality: 0.82 })
+  return buffer.byteLength > maxBytes ? undefined : Buffer.from(buffer)
 }
 
 /** Cached HEIC preview: repeated opens reuse the JPEG until the file changes. */

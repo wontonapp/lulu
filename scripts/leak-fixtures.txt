@@ -3,3 +3,4 @@ e4b7ad74d4d137286268e699cfba58cbd2c63bcc55dc262a63b658affc97e04a  apps/api/test/
 38d91102535302b7b1889bbcb3bc502aa7b18beecae210e9a30f4e3760fe4871  apps/api/test/fixtures/echo-root-key.pem
 540f56278aa85dbd399db1721fe54e8e5e67ec4001e1309b0aea3ab972bf7831  apps/api/test/fixtures/localhost-key.pem
 5a3ef44e8f54843623ba81b66e0d1227a3d1af6f7310c4af93e0db437e630a77  apps/api/test/fixtures/other-key.pem
+c328f39674152e08c993a59fc8d90451aa48fe71a78a145392abd5822ee9c813  apps/api/test/fixtures/mail-key.pem

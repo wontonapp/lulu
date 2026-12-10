@@ -1,4 +1,3 @@
-/** The platform-facing shape of a video backend; adapters hide the vendor API. */
 export interface GenCapabilities {
   maxDurationSec: number
   width: number
@@ -11,7 +10,6 @@ export interface VideoJob {
   prompt: string
   durationSec: number
   seed: string
-  /** Absolute path to the pet's portrait; sent as both keyframes. */
   portrait: string
 }
 
@@ -30,7 +28,6 @@ export interface PollResult {
   error?: string
 }
 
-/** Result of one reachability probe; `reason` is shown to admins when down. */
 export interface HealthProbe {
   ok: boolean
   reason?: string
@@ -43,9 +40,7 @@ export interface VideoBackend {
   /** Physical card; image backends on the same device wait their turn. */
   readonly device: string
   readonly capabilities: GenCapabilities
-  /** Detailed probe behind `health`; carries the reason for the admin page. */
   probe(): Promise<HealthProbe>
-  /** Ids currently in the backend's own queue, whoever submitted them. */
   foreignQueue(): Promise<string[]>
   submit(job: VideoJob): Promise<SubmitResult>
   poll(remoteId: string): Promise<PollResult>
@@ -74,7 +69,6 @@ export class GpuBusyError extends Error {
   }
 }
 
-/** The backend itself rejected or failed the job. */
 export class BackendError extends Error {
   constructor(message: string) {
     super(message)
@@ -82,8 +76,6 @@ export class BackendError extends Error {
   }
 }
 
-/** How many dispatches one job may use before it is given up. */
 export const MAX_JOB_ATTEMPTS = 3
-/** An attempt that produces no result in this long is failed. */
 export const JOB_TIMEOUT_BASE_MS = 120_000
 export const JOB_TIMEOUT_PER_SEC_MS = 20_000

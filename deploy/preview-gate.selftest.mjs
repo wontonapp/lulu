@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -32,6 +32,14 @@ await writeFile(path.join(pub, 'pic.svg'), '<svg xmlns="http://www.w3.org/2000/s
 const mapFile = path.join(root, 'previews.json');
 await writeFile(mapFile, '{}');
 await symlink('/etc/passwd', path.join(pub, 'outside.txt'));
+const blobId = 'a'.repeat(32);
+await mkdir(path.join(root, 'blobs', 'aa'), { recursive: true });
+await writeFile(path.join(root, 'blobs', 'aa', blobId), 'blob-body');
+await writeFile(path.join(root, 'blobs', 'aa', `${blobId}.json`), JSON.stringify({ type: 'image/png', name: '图.png' }));
+const svgBlob = 'c'.repeat(32);
+await mkdir(path.join(root, 'blobs', 'cc'), { recursive: true });
+await writeFile(path.join(root, 'blobs', 'cc', svgBlob), await readFile(new URL('./claude/test-page.html', import.meta.url)));
+await writeFile(path.join(root, 'blobs', 'cc', `${svgBlob}.json`), JSON.stringify({ type: 'image/svg+xml', name: 'a.svg' }));
 
 // Fake sandbox preview port for the upstream-priority case.
 const upstream = http.createServer((req, res) => {
@@ -164,12 +172,33 @@ try {
     assert.match(await res.text(), /preview/);
   });
 
-  await check('asset gets framing control only', async () => {
+  await check('asset also gets the sandbox CSP', async () => {
     const res = await call(host, urlFor('run-1', exp, '/app.js'));
     const csp = res.headers.get('content-security-policy') ?? '';
-    assert.match(csp, /^frame-ancestors /);
-    assert.doesNotMatch(csp, /sandbox/);
+    assert.match(csp, /^sandbox; default-src 'none'; frame-ancestors /);
+    assert.doesNotMatch(csp, /allow-same-origin/);
     assert.equal(res.headers.get('content-type'), 'text/javascript; charset=utf-8');
+  });
+
+  await check('page blob is served without a grant', async () => {
+    const res = await call(host, `/_blob/${blobId}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/png');
+    assert.equal(await res.text(), 'blob-body');
+    assert.match(res.headers.get('content-disposition') ?? '', /%E5%9B%BE\.png/);
+  });
+
+  await check('svg blob cannot run scripts', async () => {
+    const res = await call(host, `/_blob/${svgBlob}`);
+    assert.equal(res.status, 200);
+    const csp = res.headers.get('content-security-policy') ?? '';
+    assert.match(csp, /^sandbox/);
+    assert.doesNotMatch(csp, /allow-scripts/);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  });
+
+  await check('unknown blob 404', async () => {
+    assert.equal((await call(host, `/_blob/${'b'.repeat(32)}`)).status, 404);
   });
 
   await check('forged grant 403', async () => {

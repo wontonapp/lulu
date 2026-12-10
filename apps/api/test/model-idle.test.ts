@@ -54,7 +54,7 @@ async function fakeModel(mode: 'hang' | 'slow' | 'step-hang' | 'url' | 'empty'):
               index: 0,
               id: 'call_1',
               type: 'function',
-              function: { name: 'plan.update', arguments: '{"steps":["一","二"]}' },
+              function: { name: 'plan_update', arguments: '{"steps":["一","二"]}' },
             }],
           },
           finish_reason: null,

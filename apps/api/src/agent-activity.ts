@@ -9,7 +9,7 @@ interface Step {
   at: string
 }
 
-const FILE_TOOLS = new Set(['file.read', 'file.write', 'file.list', 'file.search', 'file.edit', 'file.mkdir', 'file.move', 'file.delete'])
+const FILE_TOOLS = new Set(['file_read', 'file_write', 'file_list', 'file_search', 'file_edit', 'file_mkdir', 'file_move', 'file_delete'])
 
 function domainOf(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -26,23 +26,30 @@ export function toolStep(name: string, args: Record<string, unknown>, connectorI
     const domain = domainOf(args.url)
     return { kind: 'browser', target: domain ? { kind: 'domain', value: domain } : null }
   }
-  if (name === 'web.search' || name === 'web_search') {
+  if (name === 'web_search') {
     return { kind: 'search', target: null }
   }
-  if (name === 'web.fetch' || name === 'web_fetch') {
+  if (name === 'web_fetch') {
     const domain = domainOf(args.url)
     return { kind: 'search', target: domain ? { kind: 'domain', value: domain } : null }
   }
-  if (FILE_TOOLS.has(name) || name.startsWith('file.')) {
+  if (FILE_TOOLS.has(name) || name.startsWith('file_')) {
     const raw = typeof args.path === 'string' ? args.path : typeof args.name === 'string' ? args.name : ''
-    const file = raw.split('/').filter(Boolean).at(-1)
+    // The Agent's own scratch folder: its file names mean nothing to the
+    // reader. Folded tool results under .work/context are it rereading the
+    // conversation, whatever extension they are stored with.
+    const parts = raw.split('/').filter((part) => part && part !== '.')
+    const work = parts.indexOf('.work')
+    if (work >= 0) return parts[work + 1] === 'context' ? { kind: 'context', target: null } : { kind: 'file', target: null }
+    const file = parts.at(-1)
     return { kind: 'file', target: file ? { kind: 'file', name: file.slice(0, 120) } : null }
   }
-  if (name === 'terminal' || name === 'env.request_resources' || name.startsWith('sandbox')) {
+  if (name === 'terminal' || name === 'env_request_resources' || name.startsWith('sandbox')) {
     return { kind: 'code', target: null }
   }
-  const connector = connectorId ?? name.split('/')[0]?.replace(/^connector:/, '') ?? name
-  return { kind: 'search', target: { kind: 'connector', name: connector.slice(0, 80) } }
+  if (connectorId) return { kind: 'search', target: { kind: 'connector', name: connectorId.slice(0, 80) } }
+  const connector = /^connector_(?:dir_)?([0-9a-f]{8})(?:_|$)/.exec(name)?.[1]
+  return connector ? { kind: 'search', target: { kind: 'connector', name: connector.slice(0, 80) } } : { kind: 'search', target: null }
 }
 
 /** A bounded in-memory trail of tool steps; raw arguments never leave this class. */
@@ -60,7 +67,7 @@ export class AgentActivity {
     if (kind !== 'tool.call') return
     const call = payload as EventPayloads['tool.call']
     const rows = this.#steps.get(userId) ?? []
-    rows.push({ roundId, ...toolStep(call.name, call.args), at: new Date().toISOString() })
+    rows.push({ roundId, ...toolStep(call.name, call.args, call.connectorId), at: new Date().toISOString() })
     if (rows.length > 30) rows.splice(0, rows.length - 30)
     this.#steps.set(userId, rows)
   }
@@ -83,7 +90,8 @@ export class AgentActivity {
     const cards = latestBatch
       ? (this.#db.raw.prepare('SELECT status FROM tasks WHERE user_id = ? AND batch_id = ? AND deleted_at IS NULL').all(userId, latestBatch.batch_id) as unknown as { status: string }[])
       : []
-    const batch: ActivityBatch | null = cards.length > 0 ? { total: cards.length, done: cards.filter((card) => ['done', 'failed', 'cancelled'].includes(card.status)).length } : null
+    const count = (...statuses: string[]): number => cards.filter((card) => statuses.includes(card.status)).length
+    const batch: ActivityBatch | null = cards.length > 0 ? { total: cards.length, done: count('done', 'failed', 'cancelled'), working: count('queued', 'running'), waiting: count('waiting_user') } : null
     const zone = this.#db.user(userId)?.pref_timezone || 'Asia/Shanghai'
     const states = this.#quota?.snapshot(userId, zone).checks ?? []
     const recent = this.#db.raw

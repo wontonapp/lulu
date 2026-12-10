@@ -1,6 +1,6 @@
 import type { AnalyticsEventName, PropsOf } from '@cellar/shared'
 
-import { ROUTES } from '@/routes'
+import { ROUTES, routeToRegex } from '@/routes'
 
 interface ClientEvent {
   name: string
@@ -13,14 +13,31 @@ const BATCH = 20
 const queue: ClientEvent[] = []
 let listening = false
 
-/** The route pattern, so task/page ids do not split one page into thousands. */
-export function routePattern(pathname: string): string {
-  for (const route of ROUTES) {
-    if (route.path === pathname) return route.path
-    const pattern = new RegExp(`^${route.path.replaceAll(/:[^/]+/g, '[^/]+')}$`)
-    if (pattern.test(pathname)) return route.path
+function routeScore(path: string): number {
+  let score = 0
+  for (const seg of path.split('/').filter(Boolean)) {
+    if (seg === '*') score -= 2
+    else if (seg.startsWith(':')) score += 3
+    else score += 10
   }
-  return pathname
+  return score
+}
+
+/** What an address outside every route is reported as: never the address itself, which can carry names. Starts with `/` because the server drops a path that does not. */
+const UNKNOWN_ROUTE = '/*'
+
+const ROUTE_MATCHERS = [...ROUTES]
+  .sort((a, b) => routeScore(b.path) - routeScore(a.path))
+  .map((route) => ({ path: route.path, pattern: routeToRegex(route.path) }))
+
+/** The route pattern, so task/page ids and nested paths do not leak or split one page into thousands. */
+export function routePattern(pathname: string): string {
+  // The router matches `/t/abc/` as `/t/abc`; left on, the slash would send a static page to a wildcard route.
+  const path = pathname.replace(/\/+$/, '') || (pathname.startsWith('/') ? '/' : pathname)
+  for (const route of ROUTE_MATCHERS) {
+    if (route.path === path || route.pattern.test(path)) return route.path
+  }
+  return UNKNOWN_ROUTE
 }
 
 function send(events: ClientEvent[]): void {
