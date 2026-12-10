@@ -7,7 +7,7 @@ import { HttpError } from '../tasks.js'
 import type { Mint } from '../mint/service.js'
 import { conditionKnown, conditionMet, type ActivityRow } from './conditions.js'
 import { shanghaiDay } from './day.js'
-import { grantRewards, parseRewards, validateRewards, type GrantedReward, type Reward } from './rewards.js'
+import { grantRewards, parseRewards, SIGNUP_ACTIVITY, validateRewards, type GrantedReward, type Reward } from './rewards.js'
 
 export interface ActivityView {
   id: string
@@ -28,11 +28,12 @@ const DEFAULT_ACTIVITIES: { id: string; kind: ActivityRow['kind']; title: string
   {
     id: 'daily-task',
     kind: 'daily_task',
-    title: '今天发一个任务',
+    title: '今天和噜噜聊一句',
     period: 'daily',
-    condition: 'task_used_today',
+    condition: 'message_today',
     rewards: [{ type: 'credits', amount: 1, tradable: true }],
   },
+  { id: SIGNUP_ACTIVITY, kind: 'campaign', title: '注册奖励', period: 'once', condition: null, rewards: [{ type: 'credits', amount: 10, tradable: true }] },
 ]
 
 export const NEWCOMER_ACTIVITY = 'newcomer-vouchers'
@@ -50,7 +51,6 @@ export class Activities {
     return this.#db.raw.prepare('SELECT * FROM activities WHERE id = ?').get(id) as unknown as ActivityRow | undefined
   }
 
-  /** Defaults and the retired newcomer campaign, by fixed id. */
   ensureDefaults(): void {
     const at = this.#mint.now()
     // Vouchers are gone. Strip them once from rows an older install keeps;
@@ -87,7 +87,6 @@ export class Activities {
       .get(row.id, userId, this.#periodKey(row, at)) !== undefined
   }
 
-  /** Auto campaigns and their claims are one tx. */
   ensureAutoGrants(userId: string): void {
     const at = this.#mint.now()
     const rows = this.#db.raw
@@ -103,9 +102,43 @@ export class Activities {
     }
   }
 
-  /** First access to credits/activities/minting gets the newcomer grant. */
+  /**
+   * Registration only queues the claim: the auth library may still hold a
+   * transaction, so the payout itself is attempted here and retried on first
+   * access when that transaction is still open.
+   */
+  grantSignup(userId: string): void {
+    const at = this.#mint.now()
+    this.#db.raw
+      .prepare("INSERT OR IGNORE INTO activity_claims (activity_id, user_id, period_key, rewards, created_at) VALUES (?, ?, 'once', '[]', ?)")
+      .run(SIGNUP_ACTIVITY, userId, at)
+    try {
+      this.#settleSignup(userId)
+    } catch (error) {
+      if (!String((error as Error).message).includes('within a transaction')) throw error
+    }
+  }
+
+  #settleSignup(userId: string): void {
+    const row = this.row(SIGNUP_ACTIVITY)
+    if (!row) return
+    this.#mint.tx(() => {
+      const claim = this.#db.raw
+        .prepare("SELECT rewards FROM activity_claims WHERE activity_id = ? AND user_id = ? AND period_key = 'once'")
+        .get(SIGNUP_ACTIVITY, userId) as { rewards: string } | undefined
+      if (!claim || claim.rewards !== '[]') return
+      const rewards = grantRewards(this.#mint, row, userId, this.#mint.now())
+      this.#db.raw
+        .prepare("UPDATE activity_claims SET rewards = ? WHERE activity_id = ? AND user_id = ? AND period_key = 'once'")
+        .run(JSON.stringify(rewards), SIGNUP_ACTIVITY, userId)
+    })
+  }
+
   onAccess(userId: string): void {
-    this.#mint.tx(() => this.#mint.ensureUser(userId))
+    this.#mint.tx(() => {
+      this.#mint.ensureUser(userId)
+      this.#settleSignup(userId)
+    })
     this.ensureAutoGrants(userId)
   }
 
@@ -114,7 +147,7 @@ export class Activities {
       .prepare("SELECT * FROM activities WHERE status = 'active' AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?) ORDER BY created_at")
       .all(at, at) as unknown as ActivityRow[]
   }
-  /** Item rewards carry their picture so the claim page needs no second lookup. */
+
   #rewards(row: ActivityRow): ActivityView['rewards'] {
     return parseRewards(row).map((reward) => {
       if (reward.type !== 'pet' && reward.type !== 'potion') return reward
@@ -132,7 +165,7 @@ export class Activities {
     const at = this.#mint.now()
     const rows = this.#live(at)
     return rows
-      .filter((row) => !row.auto_grant)
+      .filter((row) => !row.auto_grant && row.id !== SIGNUP_ACTIVITY)
       .map((row) => ({
         id: row.id,
         kind: row.kind,
@@ -148,7 +181,6 @@ export class Activities {
       }))
   }
 
-  /** Admin list: every activity, ended ones included, with its claim count. */
   adminList(status: 'active' | 'ended' | 'all' = 'all'): (ActivityView & { status: string; claims: number; createdBy: string; autoGrant: boolean })[] {
     const rows = (
       status === 'all'
@@ -262,7 +294,6 @@ export class Activities {
     return this.view(this.row(id)!, 'system')
   }
 
-  /** Everyone registered gets it once; repeat calls skip claimed users. */
   grantAll(id: string): { granted: number; skipped: number } {
     const row = this.row(id)
     if (!row) throw new HttpError(404, 'not_found', '活动不存在')
@@ -272,7 +303,6 @@ export class Activities {
     let skipped = 0
     for (const user of users) {
       this.#mint.tx(() => {
-        // A daily activity grants again on the next day; a once activity never.
         const key = this.#periodKey(row, at)
         const existing = this.#db.raw
           .prepare('SELECT 1 FROM activity_claims WHERE activity_id = ? AND user_id = ? AND period_key = ?')

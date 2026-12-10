@@ -20,7 +20,7 @@ const events = [
   event(1, 'task.created', 0),
   event(2, 'task.status', 0, { status: 'running' }),
   event(3, 'message.assistant', 10_000),
-  event(4, 'tool.call', 20_000, { name: 'shell.run' }),
+  event(4, 'tool.call', 20_000, { name: 'shell_run' }),
   event(5, 'deliverable', 30_000),
   event(6, 'task.status', 40_000, { status: 'done' }),
 ]

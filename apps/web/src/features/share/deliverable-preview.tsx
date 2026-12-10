@@ -6,9 +6,10 @@ import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
-import { deliverableUrl } from '@/features/chat/data-parts'
+import { deliverableUrl } from '@/lib/deliverable-url'
 import { HtmlFrame, selfContained } from '@/features/computer/html-frame'
 import { apiFetch } from '@/lib/api'
+import { useOverlayHistory } from '@/lib/overlay-history'
 import type { Deliverable } from '@/lib/types'
 
 const PICTURE = /\.(png|jpe?g|gif|webp|svg|avif)$/i
@@ -62,19 +63,20 @@ function Body({ deliverable, token }: { deliverable: Deliverable; token?: string
           {text.data}
         </Markdown>
       ) : (
-        <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{text.data}</pre>
+        <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap">{text.data}</pre>
       )}
     </div>
   )
 }
 
 export function DeliverablePreview({ deliverable, token, onClose }: { deliverable: Deliverable | null; token?: string; onClose: () => void }) {
+  const view = useOverlayHistory(!!deliverable, onClose)
   return (
-    <Dialog open={!!deliverable} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent aria-describedby={undefined} className="flex max-h-[90dvh] flex-col gap-3 sm:max-w-3xl">
+    <Dialog open={!!deliverable} onOpenChange={(open) => !open && view.close()}>
+      <DialogContent aria-describedby={undefined} className="flex flex-col gap-3 sm:max-w-3xl">
         {deliverable && (
           <>
-            <DialogHeader className="flex-row items-center gap-2 pr-8">
+            <DialogHeader className="flex-row items-center gap-2 pr-8 [--dialog-title-pl:0px] [--dialog-title-pr:0px]">
               <DialogTitle className="min-w-0 flex-1 truncate text-base">{nameOf(deliverable)}</DialogTitle>
               <Button variant="outline" size="sm" asChild>
                 <a href={deliverableUrl(deliverable, token)} download={nameOf(deliverable)}>

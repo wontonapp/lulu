@@ -9,6 +9,7 @@ import { srmP, twoProportionP, winProbability } from '../src/analytics/stats.js'
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async ({ hooks }: { hooks: { assistantToken(text: string): Promise<void>; setFinished(summary: string): void } }) => {
     hooks.setFinished('done')

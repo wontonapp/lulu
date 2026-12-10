@@ -51,7 +51,7 @@ describe('paths through symlinks', () => {
     await writeFile(path.join(taskDir, 'real.txt'), 'inside')
     await symlink(path.join(taskDir, 'real.txt'), path.join(taskDir, 'alias.txt'))
     expect((await paths.read('u1', 't1', 'alias.txt')).text).toBe('inside')
-    expect((await executeTool('file.read', { path: 'alias.txt' }, context(paths)) as { text: string }).text).toBe('inside')
+    expect((await executeTool('file_read', { path: 'alias.txt' }, context(paths)) as { text: string }).text).toBe('inside')
   })
 
   it('lists a link that stays inside and hides one that points outside', async () => {
@@ -64,11 +64,11 @@ describe('paths through symlinks', () => {
     expect(names).not.toContain('leak.txt')
   })
 
-  it('refuses file.read for a link that points outside', async () => {
+  it('refuses file_read for a link that points outside', async () => {
     const { paths, taskDir, canary } = await workspace()
     await symlink(canary, path.join(taskDir, 'leak.txt'))
-    await expect(executeTool('file.read', { path: 'leak.txt' }, context(paths))).rejects.toThrow(
-      'leak.txt 指向任务目录外面（符号链接），没有读；让用户重新上传一份，或把文件复制进任务。',
+    await expect(executeTool('file_read', { path: 'leak.txt' }, context(paths))).rejects.toThrow(
+      'leak.txt 指向文件夹外面（符号链接），没有读；让用户重新上传一份，或把文件复制进文件夹。',
     )
   })
 
@@ -105,10 +105,10 @@ describe('paths through symlinks', () => {
     expect(await readFile(path.join(taskDir, 'new.txt'), 'utf8')).toBe('ok')
   })
 
-  it('refuses file.read for a linked Office file before sniffing it', async () => {
+  it('refuses file_read for a linked Office file before sniffing it', async () => {
     const { paths, taskDir } = await workspace()
     const office = path.join(import.meta.dirname, 'fixtures', 'office.xlsx')
     await symlink(office, path.join(taskDir, '报价单.xlsx'))
-    await expect(executeTool('file.read', { path: '报价单.xlsx' }, context(paths))).rejects.toThrow('指向任务目录外面')
+    await expect(executeTool('file_read', { path: '报价单.xlsx' }, context(paths))).rejects.toThrow('指向文件夹外面')
   })
 })

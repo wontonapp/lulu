@@ -12,6 +12,7 @@ const risky = (max: number) =>
   fc.array(fc.constantFrom(...RISKY), { maxLength: 8 }).map((parts) => parts.join('').slice(0, max))
 
 const pickArbitrary: fc.Arbitrary<PreviewPick> = fc.record({
+  pageId: risky(64),
   path: risky(300),
   selector: risky(500),
   tag: fc.stringMatching(/^[a-z][a-z0-9-]{0,20}$/),

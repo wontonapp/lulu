@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronDown, Flask, RotateCw } from '@/components/icons'
+import { ChevronDown, Flask, RotateCw } from '@/components/icons'
 import { useEffect, useRef, useState } from 'react'
 import { useLive } from '@/features/events/live'
 import { Link, useParams } from 'react-router'
@@ -13,27 +13,15 @@ import { formatTime } from '@/lib/format'
 import { Spinner } from '@/components/ui/spinner'
 import { cn } from '@/lib/utils'
 
-import { useDrinkPotion, useLedger, usePet, usePotions, useRetryState } from './data'
-import { petError, LEDGER_TYPE, VIA } from './labels'
+import { useAgent, useUpdateAgent } from '@/features/agents/data'
+import { useDrinkPotion, useLedger, usePet, usePets, usePotions, useRetryState } from './data'
+import { petError, LEDGER_TYPE, originOf } from './labels'
+import { AssetActions } from './asset-actions'
+import { clipLabel } from './clip-label'
 import { Cover, Stage } from './media'
 import { usePetTap } from './sound'
 import type { Pet, Potion } from './types'
 import { Mono, Tag } from './ui'
-
-const CLIP_LABEL: Record<string, string> = {
-  idle: '待机',
-  working: '忙碌',
-  waiting: '等待',
-  speaking: '说话',
-  sleeping: '睡觉',
-  happy: '开心',
-  blink: '眨眼',
-  thinking: '思考',
-  sorry: '出错',
-}
-
-const clipLabel = (clip: { name: string; label?: string; action?: string }): string =>
-  clip.label ?? clip.action ?? CLIP_LABEL[clip.name.replace(/\.[^.]+$/, '')] ?? clip.name
 
 /** Seconds become the shortest honest wording; null means still estimating. */
 function etaText(seconds: number | null): string {
@@ -105,8 +93,8 @@ function DrinkOne({ potion, pet, onDone }: { potion: Potion; pet: Pet; onDone: (
           {error && <p className="text-xs text-destructive">{error}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)}>再看看</Button>
-            <Button disabled={drink.isPending} onClick={submit}>
-              {drink.isPending && <Spinner />} 给 {pet.name} 喝
+            <Button className="min-w-0 shrink" disabled={drink.isPending} onClick={submit}>
+              {drink.isPending && <Spinner />} <span className="min-w-0 truncate">给 {pet.name} 喝</span>
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -119,9 +107,12 @@ export function PetDetailPage() {
   const { petId } = useParams()
   const pet = usePet(petId)
   const potions = usePotions(Boolean(pet.data))
+  const pets = usePets(Boolean(pet.data))
   const ledger = useLedger(pet.data?.characterId)
   const [ledgerOpen, setLedgerOpen] = useState(false)
   const retry = useRetryState()
+  const agent = useAgent()
+  const updateAgent = useUpdateAgent()
   const sound = usePetTap(pet.data ? [...pet.data.clips, ...pet.data.unlocked.flatMap((one) => one.clips)] : [])
   const beforeDrink = useRef<number | null>(null)
   const generating = (potions.data ?? []).some((potion) => potion.status === 'generating')
@@ -143,15 +134,17 @@ export function PetDetailPage() {
     const one = added?.[0]
     if (one) sound.play(one)
   }, [pet.data])
+  // The route keeps the component between pets; a clip from the last cat must not play here.
+  useEffect(() => { sound.end() }, [petId])
 
   if (pet.isPending) return <div className="mx-auto max-w-5xl px-4 py-4"><Skeleton className="aspect-square max-w-md" /></div>
   if (pet.isError) return <div className="px-4 py-10"><ErrorState error={pet.error} onRetry={() => void pet.refetch()} /></div>
   if (!pet.data) {
     return (
       <div className="px-4 py-10">
-        <ErrorState copy={{ code: 'not_found', title: '找不到这只猫', hint: '可能已经不在了。', detail: undefined }} />
+        <ErrorState copy={{ code: 'not_found', title: '找不到这只噜噜', hint: '可能已经不在了。', detail: undefined }} />
         <div className="mt-4 text-center">
-          <Button variant="outline" asChild><Link to="/pets">回我的猫</Link></Button>
+          <Button variant="outline" asChild><Link to="/pets">回我的噜噜</Link></Button>
         </div>
       </div>
     )
@@ -159,10 +152,14 @@ export function PetDetailPage() {
 
   const row = pet.data
   const revoked = row.status === 'revoked'
+  const isActive = agent.data?.activePetId === row.id
+  const use = (): void => {
+    updateAgent.mutate({ activePetId: row.id }, { onSuccess: () => toast.success(`已经换成${row.name}`), onError: (failure) => toast.error(petError(failure).title, { description: petError(failure).hint }) })
+  }
   const availablePotions = (potions.data ?? []).filter((potion) => potion.status === 'unused' || potion.status === 'generating')
-  const stageClip = sound.clip ?? row.clips[0]
-  const latest = row.unlocked.at(-1)
   const playable = [...row.clips, ...row.unlocked.flatMap((one) => one.clips)]
+  const ownClip = sound.clip && playable.some((one) => one.url === sound.clip!.url) ? sound.clip : undefined
+  const stageClip = ownClip ?? row.clips[0]
   const broken = playable.filter((one) => one.failed === true)
   const signature = row.clips.find((one) => one.name.startsWith('signature'))
   const audition = (): void => {
@@ -171,24 +168,27 @@ export function PetDetailPage() {
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-4">
+      {!revoked && (
+        <div className="mb-3 max-w-md">
+          <AssetActions kind="pet" id={row.id} name={row.name} active={isActive} onUse={use} blocked={row.via === 'default' ? '初始默认噜噜不能转手' : (pets.data?.length ?? 2) <= 1 ? '最后一只噜噜不能转手' : null} />
+        </div>
+      )}
       <div className="mb-3 flex items-center gap-2">
-        <Button variant="ghost" size="sm" asChild>
-          <Link to="/pets"><ArrowLeft /> 回去</Link>
-        </Button>
-        <h2 className="min-w-0 flex-1 truncate text-base font-medium">{row.name}</h2>
-        {revoked && <Tag tone="danger">停用了</Tag>}
+        {revoked && <Tag tone="danger">已停用</Tag>}
         <Button size="sm" variant="outline" asChild disabled={revoked}>
           <Link to={`/pets/mint?basePetId=${row.id}`}>做新动作</Link>
         </Button>
       </div>
 
-      {revoked && <p className="mb-3 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">这只猫被冻住了，暂时不能玩。</p>}
+      {revoked && <p className="mb-3 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">这只噜噜已被停用，暂时不能使用。</p>}
 
       <div className="grid gap-5 md:grid-cols-2">
         <div>
           <Stage
             clip={stageClip}
             portrait={row.portrait}
+            portraitFallback={row.portraitFallback}
+            transparent={row.transparentPortrait}
             alt={row.name}
             onTap={audition}
             token={sound.token}
@@ -231,7 +231,10 @@ export function PetDetailPage() {
                       <RotateCw /> 重拍
                     </Button>
                   </div>
-                  <div className="mt-1"><ErrorDetails detail={one.error} /></div>
+                  <details className="mt-1">
+                    <summary data-plain className="cursor-pointer text-muted-foreground">详情</summary>
+                    <ErrorDetails detail={one.error} />
+                  </details>
                 </div>
               ))}
             </div>
@@ -259,28 +262,15 @@ export function PetDetailPage() {
             </section>
           )}
 
-          <section className={cn('rounded-lg border p-3', latest ? 'bg-card' : 'border-dashed')}>
-            <h3 className="mb-1 flex items-center gap-1.5 text-sm font-medium"><Flask className="size-3.5" /> 最近的动作</h3>
-            <p className="text-xs text-muted-foreground">
-              {latest ? (
-                '最近喝过一瓶，它已经会这一段了。'
-              ) : (
-                <>
-                  还没加过动作。
-                  <Link to="/pets/shop" className="ml-1 text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground">逛逛商店</Link>
-                </>
-              )}
-            </p>
-          </section>
 
           <details className="group rounded-lg border bg-card">
             <summary data-plain className="flex cursor-pointer items-center justify-between px-3 py-2 text-sm">
               详情 <ChevronDown className="size-4 transition-transform group-open:rotate-180" />
             </summary>
             <dl className="space-y-1.5 border-t px-3 py-2 text-xs text-muted-foreground">
-              <div className="flex justify-between"><dt>编号</dt><dd><Mono>{row.id}</Mono></dd></div>
-              <div className="flex justify-between"><dt>来历</dt><dd>{VIA[row.via] ?? row.via}</dd></div>
-              <div className="flex justify-between"><dt>到家</dt><dd>{formatTime(row.createdAt)}</dd></div>
+              <div className="flex justify-between gap-3"><dt className="shrink-0 whitespace-nowrap">编号</dt><dd className="min-w-0"><Mono>{row.id}</Mono></dd></div>
+              <div className="flex justify-between gap-3"><dt className="shrink-0 whitespace-nowrap">来历</dt><dd className="min-w-0">{originOf(row)}</dd></div>
+              <div className="flex justify-between gap-3"><dt className="shrink-0 whitespace-nowrap">到家</dt><dd className="min-w-0">{formatTime(row.createdAt)}</dd></div>
             </dl>
             <div className="flex gap-1.5 border-t p-2">
               <Button size="sm" variant="ghost" className="h-7" asChild>

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { parsePick, pickLabel, picksBlock, splitPicks, trustedPickMessage, type PreviewPick } from '../src/lib/pick'
 
 const pick: PreviewPick = {
+  pageId: 'p1',
   path: '/index.html',
   selector: 'button.buy',
   tag: 'button',
@@ -24,6 +25,7 @@ describe('preview picks', () => {
       classes: Array.from({ length: 30 }, (_, i) => `c${i}`.repeat(50)),
       html: '<b>'.repeat(2_000),
     })
+    expect(parsePick({ tag: 'button' })?.pageId).toBe('')
     expect(parsed?.selector).toHaveLength(500)
     expect(parsed?.text).toHaveLength(200)
     expect(parsed?.classes).toHaveLength(20)
@@ -47,6 +49,7 @@ describe('preview picks', () => {
     expect(parsed.picks[0]!.selector).toBe('button.buy')
     expect(parsed.picks[0]!.text).toBe('立即购买')
     expect(parsed.picks[0]!.truncated).toBe(false)
+    expect(parsed.picks[0]!.pageId).toBe('p1')
   })
 
   it('trusts only the preview window, whatever origin it reports', () => {

@@ -1,0 +1,235 @@
+/* Unread water: the palette, shapes and animation of the effect. The rest of
+   the feature lives beside this file; the read cursor and unread capsule are
+   outside it, at features/chat/seen-seq and friends. */
+:root {
+  /* Unread tint: a wash only, the bubble turns back to --bubble once seen. */
+  --read-tint-lulu: rgba(255, 196, 218, 0.3);
+  --read-tint-person: rgba(198, 205, 218, 0.34);
+  --read-tint-1: rgba(255, 193, 186, 0.3);
+  --read-tint-2: rgba(255, 204, 152, 0.3);
+  --read-tint-3: rgba(224, 219, 149, 0.3);
+  --read-tint-4: rgba(173, 233, 184, 0.3);
+  --read-tint-5: rgba(140, 235, 234, 0.3);
+  --read-tint-6: rgba(160, 224, 255, 0.3);
+  --read-tint-7: rgba(209, 208, 255, 0.3);
+  --read-tint-8: rgba(246, 196, 249, 0.3);
+  --tint-rgb-lulu: 255, 196, 218;
+  --tint-rgb-person: 198, 205, 218;
+  --tint-rgb-1: 255, 193, 186;
+  --tint-rgb-2: 255, 204, 152;
+  --tint-rgb-3: 224, 219, 149;
+  --tint-rgb-4: 173, 233, 184;
+  --tint-rgb-5: 140, 235, 234;
+  --tint-rgb-6: 160, 224, 255;
+  --tint-rgb-7: 209, 208, 255;
+  --tint-rgb-8: 246, 196, 249;
+  /* Water: the wash is a body of it; depth falls off toward the bottom. */
+  --water-depth-top: 0.23;
+  --water-depth-mid: 0.17;
+  --water-depth-bot: 0.12;
+  --water-back-alpha: 0.1;
+  --water-meniscus: rgba(255, 255, 255, 0.48);
+  --water-dot: rgba(255, 255, 255, 0.54);
+  --water-dot-ring: rgba(255, 255, 255, 0.3);
+}
+
+.dark {
+  --read-tint-lulu: rgba(140, 66, 98, 0.3);
+  --read-tint-person: rgba(88, 94, 104, 0.34);
+  --read-tint-1: rgba(145, 60, 50, 0.3);
+  --read-tint-2: rgba(155, 90, 12, 0.3);
+  --read-tint-3: rgba(125, 112, 8, 0.3);
+  --read-tint-4: rgba(36, 128, 66, 0.3);
+  --read-tint-5: rgba(0, 125, 125, 0.3);
+  --read-tint-6: rgba(26, 112, 166, 0.3);
+  --read-tint-7: rgba(94, 88, 170, 0.3);
+  --read-tint-8: rgba(140, 70, 145, 0.3);
+  --tint-rgb-lulu: 140, 66, 98;
+  --tint-rgb-person: 88, 94, 104;
+  --tint-rgb-1: 145, 60, 50;
+  --tint-rgb-2: 155, 90, 12;
+  --tint-rgb-3: 125, 112, 8;
+  --tint-rgb-4: 36, 128, 66;
+  --tint-rgb-5: 0, 125, 125;
+  --tint-rgb-6: 26, 112, 166;
+  --tint-rgb-7: 94, 88, 170;
+  --tint-rgb-8: 140, 70, 145;
+  --water-depth-top: 0.3;
+  --water-depth-mid: 0.23;
+  --water-depth-bot: 0.17;
+  --water-back-alpha: 0.16;
+  --water-meniscus: rgba(255, 255, 255, 0.17);
+  --water-dot: rgba(255, 255, 255, 0.19);
+  --water-dot-ring: rgba(255, 255, 255, 0.08);
+}
+
+/* Unread tint: the bubble holds a shallow layer of water that drains from its
+   surface down while the bubble is on screen; empty means read. The water is
+   clipped to the bubble shape, text sits above it and the 1px border above
+   that: overflow+radius on an animating child falls back to square corners on
+   WebKit, clip-path keeps every corner exact. */
+[data-read-tint] {
+  position: relative;
+  isolation: isolate;
+  --bubble-r: var(--radius-xl) var(--radius-xl) var(--radius-xl) 6px;
+  /* Any tint without a palette entry stays on the neutral wash, never black. */
+  --read-tint: var(--read-tint-person);
+  --tint-rgb: var(--tint-rgb-person);
+}
+[data-read-tint='lulu'] { --read-tint: var(--read-tint-lulu); --tint-rgb: var(--tint-rgb-lulu); }
+[data-read-tint='person'] { --read-tint: var(--read-tint-person); --tint-rgb: var(--tint-rgb-person); }
+[data-read-tint='1'] { --read-tint: var(--read-tint-1); --tint-rgb: var(--tint-rgb-1); }
+[data-read-tint='2'] { --read-tint: var(--read-tint-2); --tint-rgb: var(--tint-rgb-2); }
+[data-read-tint='3'] { --read-tint: var(--read-tint-3); --tint-rgb: var(--tint-rgb-3); }
+[data-read-tint='4'] { --read-tint: var(--read-tint-4); --tint-rgb: var(--tint-rgb-4); }
+[data-read-tint='5'] { --read-tint: var(--read-tint-5); --tint-rgb: var(--tint-rgb-5); }
+[data-read-tint='6'] { --read-tint: var(--read-tint-6); --tint-rgb: var(--tint-rgb-6); }
+[data-read-tint='7'] { --read-tint: var(--read-tint-7); --tint-rgb: var(--tint-rgb-7); }
+[data-read-tint='8'] { --read-tint: var(--read-tint-8); --tint-rgb: var(--tint-rgb-8); }
+/* Before the water starts (and while only partly on screen) the bubble still
+   wears the wash, so unread messages read as unread right away. */
+[data-read-tint]:not([data-read-tint-draining]):not([data-read-tint-fading]) {
+  background-color: var(--read-tint, var(--read-tint-person));
+}
+.bubble-water-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  -webkit-clip-path: inset(0 round var(--bubble-r));
+  clip-path: inset(0 round var(--bubble-r));
+  isolation: isolate;
+  pointer-events: none;
+  /* Below every child: the wash and the water sit over the bubble background,
+     the content stays on top without touching the children's positioning. */
+  z-index: -1;
+}
+[data-read-tint]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid var(--border);
+  pointer-events: none;
+  z-index: 2;
+}
+/* A non-text reply has no bubble of its own; the water goes over the card. */
+[data-read-tint-layer='over'] .bubble-water-clip {
+  z-index: 1;
+}
+[data-read-tint-bare]::after {
+  display: none;
+}
+.water-stage {
+  position: absolute;
+  inset: 0;
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+}
+[data-read-tint-draining] .water-stage {
+  animation: read-water-drain var(--read-drain-ms, 2.5s) linear forwards;
+}
+/* The back and the front sheet drift the same way; the front runs about a
+   third faster so the two crests slide against each other. */
+.water-wave {
+  position: absolute;
+  left: 0;
+  width: 200%;
+  height: calc(100% + 28px);
+  display: block;
+}
+.water-wave-back {
+  top: -12.2px;
+  fill: rgba(var(--tint-rgb, 211, 216, 224), var(--water-back-alpha));
+  animation: read-water-drift-back 11.8s linear infinite;
+  animation-delay: var(--wave-back-delay, -3.9s);
+}
+.water-wave-front {
+  top: -11px;
+  animation: read-water-drift-front 8.8s linear infinite;
+  animation-delay: var(--wave-front-delay, -0.8s);
+}
+.water-stop-top { stop-color: rgb(var(--tint-rgb, 211, 216, 224)); stop-opacity: var(--water-depth-top); }
+.water-stop-mid { stop-color: rgb(var(--tint-rgb, 211, 216, 224)); stop-opacity: var(--water-depth-mid); }
+.water-stop-bot { stop-color: rgb(var(--tint-rgb, 211, 216, 224)); stop-opacity: var(--water-depth-bot); }
+.water-meniscus {
+  fill: none;
+  stroke: var(--water-meniscus);
+  stroke-width: 1.25;
+}
+/* Micro-bubbles ride the water and are clipped with it. A rare bubble (see
+   tintFizz) gets a second, denser sheet: at most one extra layer. */
+.water-bubbles {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 2px;
+  bottom: -28px;
+  background-repeat: no-repeat;
+  background-image:
+    radial-gradient(circle 1.7px at 12% 16px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.35px at 31% 38px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.8px at 52% 22px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.35px at 71% 47px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.6px at 89% 27px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%);
+  animation: read-water-bubble 1.9s linear infinite;
+  animation-delay: var(--bubble-delay, 0s);
+}
+[data-read-tint-fizz] .water-bubbles::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+  background-image:
+    radial-gradient(circle 1.2px at 8% 58px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.6px at 22% 29px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.2px at 40% 62px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.7px at 61% 41px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.2px at 78% 19px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%),
+    radial-gradient(circle 1.4px at 94% 52px, var(--water-dot) 0 55%, var(--water-dot-ring) 82%, transparent 100%);
+  animation: read-water-bubble 1.6s linear infinite;
+  animation-delay: var(--bubble-delay-2, -0.7s);
+}
+/* Must come after the shorthands so pausing always wins. */
+[data-read-tint-paused] .water-stage,
+[data-read-tint-paused] .water-wave,
+[data-read-tint-paused] .water-bubbles,
+[data-read-tint-paused] .water-bubbles::after {
+  animation-play-state: paused !important;
+}
+[data-read-tint-paused][data-read-tint-fading] {
+  animation-play-state: paused !important;
+}
+/* Full water starts with the surface just above the top edge. */
+@keyframes read-water-drain {
+  from { transform: translate3d(0, -10px, 0); }
+  to { transform: translate3d(0, 100%, 0); }
+}
+@keyframes read-water-drift-back {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-50%, 0, 0); }
+}
+@keyframes read-water-drift-front {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-50%, 0, 0); }
+}
+/* Bubbles rise faster than the water falls, so they drift up ~7px/s on
+   screen and fade out before they could break the surface. */
+@keyframes read-water-bubble {
+  0% { transform: translate3d(0, 24px, 0); opacity: 0; }
+  12% { transform: translate3d(0.9px, 19.2px, 0); opacity: 1; }
+  52% { transform: translate3d(-0.9px, 3.2px, 0); opacity: 1; }
+  88% { transform: translate3d(0.7px, -10.8px, 0); opacity: 0.55; }
+  100% { transform: translate3d(0, -16px, 0); opacity: 0; }
+}
+/* Reduced motion: no water, the wash itself fades out. */
+[data-read-tint][data-read-tint-fading] {
+  animation: read-tint-fade 2.5s linear both;
+}
+@keyframes read-tint-fade {
+  from { background-color: var(--read-tint, var(--read-tint-person)); }
+  to { background-color: var(--bubble); }
+}
+:root[data-motion='reduced'] [data-read-tint][data-read-tint-fading] {
+  animation-duration: 2.5s !important;
+}

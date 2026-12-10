@@ -12,27 +12,20 @@ import type { SandboxdConfig } from './config.js'
  * `classify`).
  */
 const SAFE = [
-  // shell words
   ':', '.', '[', '[[', 'alias', 'basename', 'bg', 'break', 'cd', 'continue', 'dirs', 'echo',
   'eval', 'exec', 'exit', 'export', 'false', 'fg', 'getopts', 'hash', 'jobs', 'let', 'local',
   'popd', 'printf', 'pushd', 'pwd', 'read', 'readonly', 'return', 'set', 'shift', 'source',
   'test', 'times', 'trap', 'true', 'type', 'ulimit', 'umask', 'unalias', 'unset', 'wait',
   'which', 'declare', 'typeset', 'mapfile', 'readarray', 'shopt',
-  // mirage builtins: files
   'cat', 'cp', 'file', 'find', 'ln', 'ls', 'mkdir', 'mktemp', 'mv', 'readlink', 'realpath',
   'rm', 'rmdir', 'stat', 'touch', 'tree',
-  // text
   'awk', 'base64', 'cmp', 'column', 'comm', 'cut', 'diff', 'expand', 'fold', 'grep', 'head',
   'iconv', 'join', 'jq', 'md5', 'nl', 'numfmt', 'paste', 'patch', 'rev', 'rg', 'sed', 'seq',
   'shuf', 'sort', 'split', 'tail', 'tee', 'tr', 'unexpand', 'uniq', 'wc', 'xxd',
-  // archives (pure JS)
   'bzip2', 'bunzip2', 'gzip', 'gunzip', 'tar', 'unzip', 'xz', 'unxz', 'zcat', 'zip', 'zstd',
-  // system/misc (virtual)
   'arch', 'bc', 'date', 'df', 'du', 'env', 'expr', 'getconf', 'groups', 'hostid', 'hostname',
   'id', 'logname', 'nproc', 'pathchk', 'sleep', 'sync', 'tty', 'uname', 'users', 'who', 'yes',
-  // network, gated by the profile's domain allow-list
   'curl', 'wget',
-  // in-process interpreters
   'python', 'python3',
 ]
 
@@ -40,7 +33,6 @@ const KEYWORDS: Record<string, true> = Object.fromEntries(
   ['if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'function', 'select', 'in', '{', '}', '(', ')', '!', 'time'].map((name) => [name, true]),
 )
 
-/** Modules monty is known to carry without a native build; anything else runs on L1. */
 const MONTY_MODULES: Record<string, true> = Object.fromEntries([
   'abc', 'base64', 'bisect', 'cmath', 'codecs', 'collections', 'colorsys', 'copy', 'csv',
   'dataclasses', 'datetime', 'decimal', 'enum', 'fnmatch', 'fractions', 'functools', 'hashlib',
@@ -119,7 +111,6 @@ function classifyPython(command: string): Classification {
   if (/(?:^|\s)-[iq](?:\s|$)/.test(command)) return { tier: 'L1', reason: 'python flag' }
   const inline = /(?:^|\s)-c(?:\s|$)/.test(command)
   if (!inline) {
-    // A script path only; `python3 -` or extra words go to L1.
     const words = command.trim().split(/\s+/)
     const script = words.find((word) => word.endsWith('.py'))
     if (words.length > 2 || script === undefined) return { tier: 'L1', reason: 'python invocation' }
@@ -141,7 +132,6 @@ interface L0Options {
   containerId?: string
 }
 
-/** One task's in-process terminal: virtual shell over the host-backed VFS. */
 export class L0Sandbox {
   readonly workspace: Workspace
   readonly #session: Session
@@ -187,8 +177,7 @@ export class L0Sandbox {
       },
     })
     const session = await workspace.session('agent', { profile: 'agent' })
-    // Legacy tools address the tree as /workspace; the container binds both
-    // spellings, the L0 namespace aliases it.
+    // Legacy tools address the tree as /workspace; the container binds both spellings, the L0 namespace aliases it.
     await session.shell('mkdir -p /tmp; ln -sfn /task /workspace').catch(() => undefined)
     return new L0Sandbox(workspace, session, `l0-${Date.now().toString(36)}`)
   }

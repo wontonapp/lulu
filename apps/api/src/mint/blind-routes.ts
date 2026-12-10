@@ -2,7 +2,6 @@ import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
 
 import type { SessionUser } from '../auth.js'
 import { authGuards } from '../route-auth.js'
-import { HttpError } from '../tasks.js'
 import {
   assetsOf, buyResale, cancelResale, cancelTrade, decideTrade, getMachine, giftAsset,
   listMachines, offerTrade, openMachine, openRecords, resaleList, sellAsset, tradesFor,
@@ -41,10 +40,10 @@ export const blindRoutes: FastifyPluginAsync<BlindRouteOptions> = async (app, op
 
   app.get('/mint/opens', async (request) => ({ opens: openRecords(options.mint.db, user(request).id) }))
 
-  app.post<{ Body: { kind?: unknown; id?: unknown; to?: unknown; confirmActive?: unknown } }>('/mint/gift', async (request) => {
+  app.post<{ Body: { kind?: unknown; id?: unknown; to?: unknown } }>('/mint/gift', async (request) => {
     const me = member(request)
     const kind = request.body?.kind === 'potion' ? 'potion' : 'pet'
-    return giftAsset(options.mint, me.id, kind, String(request.body?.id ?? ''), request.body?.to, request.body?.confirmActive === true)
+    return giftAsset(options.mint, me.id, kind, String(request.body?.id ?? ''), request.body?.to)
   })
 
   app.get('/mint/resale', async (request) => ({ listings: resaleList(options.mint.db, user(request).id) }))

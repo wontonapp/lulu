@@ -1,36 +1,61 @@
 import { createServer, type Server, type Socket } from 'node:net'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import tls from 'node:tls'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
+import { ImapClient } from '../src/connectors/email.js'
+
+// The fake servers present a self-signed certificate.
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+
+// Local servers listen on loopback, which the connector rejects by design.
+vi.mock('../src/fetch-target.js', () => ({
+  resolveFetchTarget: async (url: URL) => ({ url, addresses: [{ address: '127.0.0.1', family: 4 }] }),
+  fetchErrorCategory: () => 'tool_failed',
+}))
+
+const cert = await readFile(path.join(import.meta.dirname, 'fixtures', 'localhost-cert.pem'))
+const key = await readFile(path.join(import.meta.dirname, 'fixtures', 'localhost-key.pem'))
+
+const BODY = 'From: sender@example.test\r\nSubject: 问候\r\nDate: Thu, 4 Dec 2026 10:00:00 +0000\r\n\r\n你好，这是一封信。\r\n'
+const HEADER = 'From: sender@example.test\r\nSubject: 问候\r\nDate: Thu, 4 Dec 2026 10:00:00 +0000\r\n'
 
 const closers: (() => Promise<void>)[] = []
 const servers: Server[] = []
 
-const BODY = 'From: sender@example.test\r\nSubject: 问候\r\nDate: Thu, 4 Dec 2026 10:00:00 +0000\r\n\r\n你好，这是一封信。\r\n'
+/** Upgrade one accepted socket; later writes and reads go through the TLS side. */
+function upgrade(plain: Socket, next: (secure: tls.TLSSocket) => void, pair: { key: Buffer; cert: Buffer } = { key, cert }): void {
+  const secure = new tls.TLSSocket(plain, { isServer: true, ...pair })
+  plain.removeAllListeners('data')
+  secure.on('error', () => undefined)
+  next(secure)
+}
 
-async function fakeImap(): Promise<{ port: number; commands: string[] }> {
+async function listen(server: Server): Promise<number> {
+  servers.push(server)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  return typeof address === 'object' && address ? address.port : 0
+}
+
+async function fakeImap(options: { failLogin?: boolean; pair?: { key: Buffer; cert: Buffer } } = {}): Promise<{ port: number; commands: string[] }> {
   const commands: string[] = []
-  const server = createServer((socket: Socket) => {
-    socket.write('* OK fake imap\r\n')
+  const server = createServer((plain) => {
+    let conn: Socket | tls.TLSSocket = plain
+    plain.write('* OK fake imap\r\n')
+    plain.on('error', () => undefined)
     let buffer = ''
-    let pendingLiteral: { size: number; rest: (text: string) => void } | null = null
-    socket.on('data', (chunk) => {
+    let literal: { size: number; got: number } | null = null
+    const onData = (chunk: Buffer): void => {
       buffer += chunk.toString('utf8')
-      if (pendingLiteral) {
-        const needed = pendingLiteral.size - (pendingLiteral as unknown as { got: number }).got
-        const got = Math.min(needed, Buffer.byteLength(buffer, 'utf8'))
-        ;(pendingLiteral as unknown as { got: number }).got += got
-        buffer = Buffer.from(buffer).subarray(got).toString('utf8')
-        if ((pendingLiteral as unknown as { got: number }).got >= pendingLiteral.size) {
-          const done = pendingLiteral
-          pendingLiteral = null
-          done.rest(buffer)
-          buffer = ''
-        }
+      if (literal) {
+        literal.got += Math.min(literal.size - literal.got, Buffer.byteLength(buffer, 'utf8'))
+        buffer = ''
+        if (literal.got >= literal.size) literal = null
         return
       }
       for (;;) {
@@ -41,49 +66,58 @@ async function fakeImap(): Promise<{ port: number; commands: string[] }> {
         commands.push(line)
         const tag = line.split(' ')[0] ?? 'A'
         const upper = line.toUpperCase()
-        if (upper.includes(' LOGIN ')) socket.write(`${tag} OK logged in\r\n`)
-        else if (upper.includes(' LIST ')) {
-          socket.write('* LIST (\\HasNoChildren) "/" "INBOX"\r\n')
-          socket.write('* LIST (\\HasNoChildren) "/" "Archive"\r\n')
-          socket.write(`${tag} OK done\r\n`)
+        if (upper.includes(' CAPABILITY')) {
+          conn.write('* CAPABILITY IMAP4rev1 STARTTLS\r\n')
+          conn.write(`${tag} OK done\r\n`)
+        } else if (upper.includes(' STARTTLS')) {
+          conn.write(`${tag} OK begin TLS\r\n`)
+          upgrade(plain, (secure) => {
+            conn = secure
+            secure.on('data', onData)
+          }, options.pair)
+        } else if (upper.includes(' LOGIN ') || upper.includes(' AUTHENTICATE ')) {
+          if (options.failLogin) conn.write(`${tag} NO [AUTHENTICATIONFAILED] bad auth code\r\n`)
+          else conn.write(`${tag} OK logged in\r\n`)
+        } else if (upper.includes(' LIST ')) {
+          conn.write('* LIST (\\HasNoChildren) "/" "INBOX"\r\n')
+          conn.write('* LIST (\\HasNoChildren) "/" "Archive"\r\n')
+          conn.write(`${tag} OK done\r\n`)
         } else if (upper.includes(' SELECT ')) {
-          socket.write('* 1 EXISTS\r\n')
-          socket.write(`${tag} OK [READ-WRITE] selected\r\n`)
-        } else if (upper.includes('UID SEARCH ALL')) {
-          socket.write('* SEARCH 10\r\n')
-          socket.write(`${tag} OK done\r\n`)
+          conn.write('* 1 EXISTS\r\n')
+          conn.write(`${tag} OK [READ-WRITE] selected\r\n`)
         } else if (upper.includes('HEADER.FIELDS')) {
-          socket.write('* 1 FETCH (UID 10 {71}\r\n')
-          socket.write('From: sender@example.test\r\nSubject: 问候\r\nDate: Thu, 4 Dec 2026 10:00:00 +0000\r\n)\r\n')
-          socket.write(`${tag} OK done\r\n`)
+          conn.write(`* 1 FETCH (UID 10 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {${Buffer.byteLength(HEADER)}}\r\n`)
+          conn.write(HEADER)
+          conn.write(')\r\n')
+          conn.write(`${tag} OK done\r\n`)
         } else if (upper.includes('BODY.PEEK[]')) {
-          socket.write(`* 1 FETCH (UID 10 {${Buffer.byteLength(BODY)}}\r\n`)
-          socket.write(BODY)
-          socket.write(')\r\n')
-          socket.write(`${tag} OK done\r\n`)
+          conn.write(`* 1 FETCH (UID 10 BODY[] {${Buffer.byteLength(BODY)}}\r\n`)
+          conn.write(BODY)
+          conn.write(')\r\n')
+          conn.write(`${tag} OK done\r\n`)
         } else if (upper.includes('LOGOUT')) {
-          socket.write('* BYE\r\n')
-          socket.end(`${tag} OK bye\r\n`)
+          conn.write('* BYE\r\n')
+          conn.end(`${tag} OK bye\r\n`)
         } else {
-          socket.write(`${tag} OK done\r\n`)
+          conn.write(`${tag} OK done\r\n`)
         }
       }
-    })
+    }
+    plain.on('data', onData)
   })
-  servers.push(server)
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address()
-  return { port: typeof address === 'object' && address ? address.port : 0, commands }
+  return { port: await listen(server), commands }
 }
 
-async function fakeSmtp(): Promise<{ port: number; messages: string[] }> {
+async function fakeSmtp(fixedPort = 0): Promise<{ port: number; messages: string[] }> {
   const messages: string[] = []
-  const server = createServer((socket: Socket) => {
-    socket.write('220 fake smtp\r\n')
+  const server = createServer((plain) => {
+    let conn: Socket | tls.TLSSocket = plain
+    plain.write('220 fake smtp\r\n')
+    plain.on('error', () => undefined)
     let buffer = ''
     let data = ''
     let inData = false
-    socket.on('data', (chunk) => {
+    const onData = (chunk: Buffer): void => {
       buffer += chunk.toString('utf8')
       for (;;) {
         const index = buffer.indexOf('\r\n')
@@ -95,24 +129,31 @@ async function fakeSmtp(): Promise<{ port: number; messages: string[] }> {
             inData = false
             messages.push(data)
             data = ''
-            socket.write('250 queued\r\n')
+            conn.write('250 queued\r\n')
           } else data += `${line}\r\n`
           continue
         }
-        if (line.startsWith('EHLO')) socket.write('250-fake\r\n250 AUTH PLAIN\r\n')
-        else if (line.startsWith('AUTH')) socket.write('235 ok\r\n')
+        if (line.startsWith('EHLO')) conn.write('250-fake\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n')
+        else if (line === 'STARTTLS') {
+          conn.write('220 ready\r\n')
+          upgrade(plain, (secure) => {
+            conn = secure
+            secure.on('data', onData)
+          })
+        } else if (line.startsWith('AUTH')) conn.write('235 ok\r\n')
         else if (line.startsWith('DATA')) {
           inData = true
-          socket.write('354 go\r\n')
+          conn.write('354 go\r\n')
         } else if (line.startsWith('QUIT')) {
-          socket.write('221 bye\r\n')
-          socket.end()
-        } else socket.write('250 ok\r\n')
+          conn.write('221 bye\r\n')
+          conn.end()
+        } else conn.write('250 ok\r\n')
       }
-    })
+    }
+    plain.on('data', onData)
   })
+  await new Promise<void>((resolve) => server.listen(fixedPort, '127.0.0.1', resolve))
   servers.push(server)
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   return { port: typeof address === 'object' && address ? address.port : 0, messages }
 }
@@ -161,7 +202,7 @@ afterEach(async () => {
 })
 
 describe('email connector', () => {
-  it('lists, reads and sends through IMAP/SMTP with the auth code kept back', async () => {
+  it('lists, reads and sends over STARTTLS with the auth code kept back', async () => {
     const imap = await fakeImap()
     const smtp = await fakeSmtp()
     const { built, cookie, userId } = await harness()
@@ -179,6 +220,7 @@ describe('email connector', () => {
     expect(preview.statusCode, preview.body).toBe(200)
     const previewBody = preview.json() as { previewId: string; tools: { name: string }[] }
     expect(previewBody.tools.map((tool) => tool.name)).toContain('mail.send')
+    expect(imap.commands.some((line) => line.includes('STARTTLS'))).toBe(true)
     const installed = await built.app.inject({ method: 'POST', url: '/api/connectors', headers: { cookie }, payload: { previewId: previewBody.previewId } })
     expect(installed.statusCode, installed.body).toBe(201)
     const id = (installed.json() as { id: string }).id
@@ -193,36 +235,87 @@ describe('email connector', () => {
 
     const row = await built.app.inject({ method: 'GET', url: '/api/connectors', headers: { cookie } })
     expect((row.json() as { connectors: { catalogId: string | null; hint: string }[] }).connectors.find((item) => item.catalogId === 'email')?.hint).toBe('••••1234')
-  })
+  }, 30_000)
+
+  it('fills the mail servers for a known provider when only regular fields are sent', async () => {
+    const { built, cookie } = await harness()
+    const preview = await built.app.inject({ method: 'POST', url: '/api/connectors/preview', headers: { cookie }, payload: { catalogId: 'email', fields: { email: 'owner@qq.com', authCode: 'authcode-1234' } } })
+    expect(preview.body).not.toContain('还差')
+  }, 30_000)
 
   it('rejects a bad auth code as token_invalid', async () => {
-    const imap = await fakeImap()
-    const smtp = await fakeSmtp()
+    const imap = await fakeImap({ failLogin: true })
     const { built, cookie } = await harness()
-    const original = await new Promise<void>((resolve) => {
-      // A second listener that always fails LOGIN.
-      const server = createServer((socket) => {
-        socket.write('* OK no\r\n')
-        socket.on('data', () => socket.write('A1 NO [AUTHENTICATIONFAILED] bad\r\n'))
-      })
-      servers.push(server)
-      server.listen(0, '127.0.0.1', () => {
-        imap.port = (server.address() as { port: number }).port
-        resolve()
-      })
-    })
-    await original
     const fields = {
       email: 'owner@example.test',
       authCode: 'bad',
       imapHost: '127.0.0.1',
       imapPort: String(imap.port),
       smtpHost: '127.0.0.1',
-      smtpPort: String(smtp.port),
+      smtpPort: '25',
       secure: '0',
     }
     const preview = await built.app.inject({ method: 'POST', url: '/api/connectors/preview', headers: { cookie }, payload: { catalogId: 'email', fields } })
     expect(preview.statusCode).toBe(422)
     expect((preview.json() as { error: { category: string } }).error.category).toBe('token_invalid')
+  }, 30_000)
+})
+
+describe('mail TLS identity', () => {
+  it('verifies the certificate against the name, and against the IP for a literal', async () => {
+    const ca = await readFile(path.join(import.meta.dirname, 'fixtures', 'mail-ca.pem'))
+    const pair = {
+      key: await readFile(path.join(import.meta.dirname, 'fixtures', 'mail-key.pem')),
+      cert: await readFile(path.join(import.meta.dirname, 'fixtures', 'mail-cert.pem')),
+    }
+    delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
+    try {
+      for (const host of ['localhost', '127.0.0.1']) {
+        const imap = await fakeImap({ pair })
+        const client = await ImapClient.open(
+          { email: 'owner@example.test', username: 'owner@example.test', authCode: 'x', imapHost: host, imapPort: imap.port, smtpHost: host, smtpPort: 25, secure: false },
+          { ca },
+        )
+        await expect(client.listMailboxes()).resolves.toContain('INBOX')
+        client.close()
+      }
+    } finally {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+    }
+  }, 30_000)
+})
+
+describe('mail provider defaults', () => {
+  it('puts the provider preset above a stale directory port', async () => {
+    const { mailValues } = await import('../src/connectors/service.js')
+    const { CATALOG } = await import('../src/connectors/catalog.js')
+    const fields = CATALOG.find((entry) => entry.id === 'email')!.fields
+    expect(mailValues(fields, { email: 'a@outlook.com', authCode: 'x', smtpPort: '465' }, true)).toMatchObject({
+      imapHost: 'outlook.office365.com',
+      imapPort: '993',
+      smtpHost: 'smtp.office365.com',
+      smtpPort: '587',
+      secure: '1',
+    })
+    expect(mailValues(fields, { email: 'a@example.test', authCode: 'x', imapHost: 'imap.mine.test' }, true)).toMatchObject({
+      imapHost: 'imap.mine.test',
+      smtpHost: '',
+    })
+  })
+
+  it('sends over STARTTLS on port 587 with secure on', async () => {
+    const smtp = await fakeSmtp()
+    const { sendMail } = await import('../src/connectors/email.js')
+    await sendMail({
+      email: 'owner@example.test',
+      username: 'owner@example.test',
+      authCode: 'x',
+      imapHost: 'imap.example.test',
+      imapPort: 993,
+      smtpHost: '127.0.0.1',
+      smtpPort: smtp.port,
+      secure: true,
+    }, { to: 'to@example.test', subject: '587 发信', text: '收到' })
+    expect(smtp.messages).toHaveLength(1)
   })
 })

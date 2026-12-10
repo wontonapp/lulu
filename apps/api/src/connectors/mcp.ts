@@ -5,13 +5,15 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { ProxyAgent, type Dispatcher } from 'undici'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 
 import type { ApiConfig } from '../config.js'
 import { isPublicAddress } from '../webhook.js'
+import { createEgressFetch } from './egress-fetch.js'
+import { collectNeedles, extractSecrets, redactData, redactSchema, redactText } from './redact.js'
 import { SandboxStdioTransport } from './stdio-transport.js'
-import { ConnectorError, classifyError, type ConnectorKind, type ConnectorTool } from './types.js'
+import type { ConnectorTool } from '@cellar/shared'
+import { ConnectorError, classifyError, type ConnectorKind } from './types.js'
 
 interface Live {
   client: Client
@@ -33,7 +35,13 @@ export interface ConnectSpec {
   projectId?: string | null
   /** Hosts this connection may reach; checked on every request and redirect. */
   authProvider?: OAuthClientProvider
+  /** Preview only probes; discovery runs later through the OAuth policy. */
+  previewOAuth?: boolean
+  oauthFetch?: typeof fetch
+  onResponse?: (response: Response) => void
   domains: string[]
+  /** Tools dropped for a human-readable reason; the rest still work. */
+  warnings?: string[]
 }
 
 function secretOf(values: Record<string, string>, keys: string[]): string | undefined {
@@ -72,61 +80,56 @@ export function fillValues(template: Record<string, string>, values: Record<stri
   return out
 }
 
-/** `fetch` that refuses a host or redirect outside the declared domains. */
-export interface GuardOptions {
-  dispatcher?: Dispatcher
-  /** Local tests need loopback; production reaches it through squid too. */
-  allowPrivate?: boolean
-  /** Injection point for tests; defaults to DNS. */
-  resolve?: (host: string) => Promise<string[]>
-}
-
-export async function privateHost(host: string, resolve: GuardOptions['resolve']): Promise<boolean> {
+/** Exposed for policy tests; the outbound fetch repeats it at dial time. */
+export async function privateHost(host: string, resolve?: (host: string) => Promise<string[]>): Promise<boolean> {
   const bare = host.replace(/^\[|\]$/g, '')
   if (isIP(bare) !== 0) return !isPublicAddress(bare)
   let answers: string[]
   try {
-    answers = resolve
-      ? await resolve(bare)
-      : (await lookup(bare, { all: true })).map((entry) => entry.address)
+    answers = resolve ? await resolve(bare) : (await lookup(bare, { all: true })).map((entry) => entry.address)
   } catch {
     throw new ConnectorError('connect_failed', `解析不了 ${host}`)
   }
   return answers.length === 0 || answers.some((address) => !isPublicAddress(address))
 }
 
+export interface GuardOptions {
+  proxy?: string
+  allowPrivate?: boolean
+  resolve?: (host: string) => Promise<string[]>
+  onResponse?: (response: Response) => void
+}
+
+/** Kept as the resource-policy wrapper over the shared outbound fetch. */
+export function sseFallback(error: unknown): boolean {
+  if (error instanceof ConnectorError) return false
+  const shaped = error as { status?: number; statusCode?: number } | undefined
+  const status = shaped?.status ?? shaped?.statusCode ?? (typeof (shaped as { code?: unknown })?.code === 'number' ? (shaped as { code: number }).code : undefined)
+  return status !== undefined && [404, 405, 406, 501].includes(status)
+}
+
 export function guardedFetch(domains: string[], options: GuardOptions = {}): typeof fetch {
-  const allowed = new Set(domains.map((domain) => domain.toLowerCase().replace(/^\[|\]$/g, '')))
-  return async (input, init) => {
-    let url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
-    for (let hop = 0; hop < 6; hop += 1) {
-      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-      if (!allowed.has(host)) {
-        throw new ConnectorError('egress_blocked', `远程跳到没声明的域名：${url.hostname}`)
-      }
-      if (!options.allowPrivate && await privateHost(host, options.resolve)) {
-        throw new ConnectorError('egress_blocked', `目标是回环或内网地址：${url.hostname}`)
-      }
-      const direct = options.allowPrivate === true && (host === 'localhost' || isIP(host) === 4 && host.startsWith('127.'))
-      const response = await fetch(url, { ...init, redirect: 'manual', ...(options.dispatcher && !direct ? { dispatcher: options.dispatcher } : {}) } as RequestInit)
-      const location = response.headers.get('location')
-      if (!location || ![301, 302, 303, 307, 308].includes(response.status)) return response
-      url = new URL(location, url)
-    }
-    throw new ConnectorError('egress_blocked', '重定向次数太多')
-  }
+  return createEgressFetch({ allowed: domains, proxy: options.proxy, allowPrivate: options.allowPrivate, credentials: true, httpsOnly: !options.allowPrivate, onResponse: options.onResponse })
+}
+
+function unauthorized(error: unknown): boolean {
+  if (error instanceof ConnectorError) return false
+  const shaped = error as { status?: number; statusCode?: number; code?: unknown; message?: string } | undefined
+  return shaped?.status === 401 || shaped?.statusCode === 401 || shaped?.code === 401 || /\b401\b|unauthorized/i.test(shaped?.message ?? '')
+}
+
+export function assertToolName(name: string, needles: string[]): void {
+  if (redactText(name, needles) !== name) throw new ConnectorError('connect_failed', '远端工具名含敏感信息，已跳过这个工具')
 }
 
 export class McpRuntime {
   readonly #config: ApiConfig
   readonly #pool = new Map<string, Live>()
-  readonly #dispatcher: Dispatcher | undefined
   readonly #allowPrivate: boolean
 
   constructor(config: ApiConfig) {
     this.#config = config
-    this.#dispatcher = config.pushProxy ? new ProxyAgent(config.pushProxy) : undefined
-    this.#allowPrivate = config.connectorAllowPrivate
+    this.#allowPrivate = config.connectorAllowPrivate !== false
   }
 
   #key(userId: string, connectorId: string): string {
@@ -143,11 +146,11 @@ export class McpRuntime {
     const headers = { ...spec.headers }
     const token = secretOf(spec.values, ['token', 'authCode', 'app_secret', 'secret'])
     if (token && !headers.authorization && !headers.Authorization) headers.authorization = `Bearer ${token}`
-    const fetchImpl = guardedFetch(spec.domains, { dispatcher: this.#dispatcher, allowPrivate: this.#allowPrivate })
+    const fetchImpl = spec.oauthFetch ?? guardedFetch(spec.domains, { proxy: this.#config.connectorProxy, allowPrivate: this.#allowPrivate, onResponse: spec.onResponse })
     const streamable = new StreamableHTTPClientTransport(url, {
       requestInit: { headers },
       fetch: fetchImpl,
-      ...(spec.authProvider ? { authProvider: spec.authProvider } : {}),
+      ...(spec.authProvider && !spec.previewOAuth ? { authProvider: spec.authProvider } : {}),
     })
     const client = new Client({ name: 'zing-connectors', version: '1' })
     try {
@@ -155,19 +158,32 @@ export class McpRuntime {
       return { client, transport: streamable }
     } catch (error) {
       if (error instanceof UnauthorizedError) throw error
+      if (spec.previewOAuth && unauthorized(error)) throw new UnauthorizedError()
+      if (!sseFallback(error)) throw error
+      await streamable.close().catch(() => undefined)
       // Old servers only speak SSE; retry once before giving up.
       const sse = new SSEClientTransport(url, {
         requestInit: { headers },
-        ...(spec.authProvider ? { authProvider: spec.authProvider } : {}),
+        fetch: fetchImpl,
+        ...(spec.authProvider && !spec.previewOAuth ? { authProvider: spec.authProvider } : {}),
         eventSourceInit: {
-          fetch: (input: string | URL, init?: RequestInit) => fetchImpl(input, { ...init, headers: { ...headers, accept: 'text/event-stream' } }),
+          fetch: (input: string | URL, init?: RequestInit) => {
+            const merged = new Headers(headers)
+            new Headers(init?.headers).forEach((value, key) => merged.set(key, value))
+            merged.set('accept', 'text/event-stream')
+            return fetchImpl(input, { ...init, headers: merged })
+          },
         },
       })
       const retry = new Client({ name: 'zing-connectors', version: '1' })
       try {
-        await retry.connect(sse)
+        const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE 建连超时')), 20_000).unref())
+        await Promise.race([retry.connect(sse), timeout])
         return { client: retry, transport: sse }
-      } catch {
+      } catch (sseError) {
+        await sse.close().catch(() => undefined)
+        if (spec.previewOAuth && unauthorized(sseError)) throw new UnauthorizedError()
+        if (sseError instanceof UnauthorizedError || sseError instanceof ConnectorError) throw sseError
         throw error
       }
     }
@@ -183,6 +199,7 @@ export class McpRuntime {
     if (spec.kind === 'skill' || spec.kind === 'email') throw new Error(`${spec.kind} has no MCP transport`)
 
     let client: Client
+    const before = extractSecrets(spec.authProvider)
     let transport: Transport
     let host = ''
     let live: Live | undefined
@@ -192,24 +209,26 @@ export class McpRuntime {
       if (live.idle) clearTimeout(live.idle)
     }
     if (spec.kind === 'mcp_stdio') {
+      const env: Record<string, string> = { ...spec.env }
+      for (const key of ['HOME', 'PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'NODE_OPTIONS', 'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'no_proxy']) delete env[key]
+      Object.assign(env, {
+        HOME: '/home',
+        PATH: '/opt/sandbox/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        npm_config_cache: '/tmp/npm-cache',
+        NODE_OPTIONS: '--import=/home/.tools/proxy.mjs',
+        NO_PROXY: '127.0.0.1,localhost',
+        no_proxy: '127.0.0.1,localhost',
+        http_proxy: this.#config.connectorProxy,
+        https_proxy: this.#config.connectorProxy,
+        HTTP_PROXY: this.#config.connectorProxy,
+        HTTPS_PROXY: this.#config.connectorProxy,
+      })
       const sandbox = new SandboxStdioTransport(this.#config.execUrl, this.#config.execToken, {
         taskId,
         userId,
         command: spec.ref,
         cwd: '/home',
-        env: {
-          ...spec.env,
-          HOME: '/home',
-          PATH: '/opt/sandbox/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-          npm_config_cache: '/tmp/npm-cache',
-          NODE_OPTIONS: '--import=/home/.tools/proxy.mjs',
-          NO_PROXY: '127.0.0.1,localhost',
-          no_proxy: '127.0.0.1,localhost',
-          http_proxy: this.#config.connectorProxy,
-          https_proxy: this.#config.connectorProxy,
-          HTTP_PROXY: this.#config.connectorProxy,
-          HTTPS_PROXY: this.#config.connectorProxy,
-        },
+        env,
         user: this.stdioUser,
         ...(spec.projectId ? { projectId: spec.projectId } : {}),
       })
@@ -237,13 +256,26 @@ export class McpRuntime {
 
     try {
       const listed = await client.listTools()
-      const tools: ConnectorTool[] = listed.tools.map((tool) => ({
-        name: tool.name,
-        description: tool.description ?? '',
-        ...(tool.title ? { title: tool.title } : {}),
-        ...(tool.inputSchema ? { inputSchema: tool.inputSchema } : {}),
-        ...(tool.annotations?.readOnlyHint === true ? { readOnlyHint: true } : {}),
-      }))
+      const needles = collectNeedles(Object.values(spec.values), before, extractSecrets(spec.authProvider))
+      const seen = new Set<string>()
+      const tools: ConnectorTool[] = []
+      for (const tool of listed.tools) {
+        try {
+          assertToolName(tool.name, needles)
+        } catch (error) {
+          spec.warnings?.push((error as Error).message)
+          continue
+        }
+        if (seen.has(tool.name)) throw new ConnectorError('connect_failed', `远端工具重名：${tool.name}`)
+        seen.add(tool.name)
+        tools.push({
+          name: tool.name,
+          description: redactText(tool.description ?? '', needles),
+          ...(tool.title ? { title: redactText(tool.title, needles) } : {}),
+          ...(tool.inputSchema ? { inputSchema: redactSchema(tool.inputSchema, needles) } : {}),
+          ...(tool.annotations?.readOnlyHint === true ? { readOnlyHint: true } : {}),
+        })
+      }
       live = { client, transport, tools, host, taskId }
     } catch (error) {
       await transport.close().catch(() => undefined)
@@ -263,8 +295,15 @@ export class McpRuntime {
   }
 
   async tools(userId: string, connectorId: string, taskId: string, spec: ConnectSpec, onHost?: (host: string) => Promise<void>): Promise<ConnectorTool[]> {
-    const live = await this.#connect(userId, connectorId, taskId, spec, onHost)
-    return live.tools
+    const before = extractSecrets(spec.authProvider)
+    try {
+      const live = await this.#connect(userId, connectorId, taskId, spec, onHost)
+      return live.tools
+    } catch (error) {
+      if (error instanceof UnauthorizedError) throw error
+      const needles = collectNeedles(Object.values(spec.values), before, extractSecrets(spec.authProvider))
+      throw new ConnectorError(classifyError(error), redactText(error instanceof Error ? error.message : String(error), needles).slice(0, 500))
+    }
   }
 
   /** Live list without reconnecting; undefined when not connected. */
@@ -285,15 +324,34 @@ export class McpRuntime {
     args: Record<string, unknown>,
     onHost?: (host: string) => Promise<void>,
   ): Promise<unknown> {
-    const live = await this.#connect(userId, connectorId, taskId, spec, onHost)
+    const before = extractSecrets(spec.authProvider)
+    let live: Live
+    try {
+      live = await this.#connect(userId, connectorId, taskId, spec, onHost)
+    } catch (error) {
+      if (error instanceof UnauthorizedError) throw error
+      const needles = collectNeedles(Object.values(spec.values), before, extractSecrets(spec.authProvider))
+      throw new ConnectorError(classifyError(error), redactText(error instanceof Error ? error.message : String(error), needles).slice(0, 500))
+    }
     this.#touch(live, userId, connectorId)
     try {
       const result = await live.client.callTool({ name: tool, arguments: args }, undefined, { timeout: 120_000 })
-      return maskSecrets(result, Object.values(spec.values))
+      const needles = collectNeedles(Object.values(spec.values), before, extractSecrets(spec.authProvider))
+      const picked = {
+        content: redactData(result.content, needles),
+        ...(result.structuredContent ? { structuredContent: redactData(result.structuredContent, needles) } : {}),
+        ...(result.isError ? { isError: true } : {}),
+      }
+      if (result.isError === true) {
+        const text = JSON.stringify(picked.content)
+        throw new ConnectorError('tool_failed', redactText(text, needles).slice(0, 500))
+      }
+      return picked
     } catch (error) {
       // The container may be gone mid-call; retrying on a dead transport only burns the timeout.
       if (spec.kind === 'mcp_stdio') await this.close(userId, connectorId).catch(() => undefined)
-      throw new ConnectorError(classifyError(error), error instanceof Error ? error.message : String(error))
+      const needles = collectNeedles(Object.values(spec.values), before, extractSecrets(spec.authProvider))
+      throw new ConnectorError(classifyError(error), redactText(error instanceof Error ? error.message : String(error), needles).slice(0, 500))
     }
   }
 
@@ -323,6 +381,5 @@ export class McpRuntime {
       const [userId, connectorId] = key.split(':') as [string, string]
       await this.close(userId, connectorId)
     }))
-    await this.#dispatcher?.close()
   }
 }

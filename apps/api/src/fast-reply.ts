@@ -9,6 +9,7 @@ import type { ApiConfig } from './config.js'
 import type { Db, TaskRow, UserRow } from './db.js'
 import type { Metrics } from './metrics.js'
 import type { ModelService } from './models/service.js'
+import type { Outbound } from './outbound/service.js'
 import { periodLabel, type QuotaService } from './quota.js'
 import type { UsageLedger } from './usage.js'
 import type { Analytics } from './analytics/service.js'
@@ -17,19 +18,16 @@ import type { Pending } from './tasks.js'
 export const FAST_INTENTS = ['answered', 'steer', 'stop', 'new_work'] as const
 export type FastIntent = (typeof FAST_INTENTS)[number]
 
-/** What the loop sees when it finally picks the message up. */
 export interface FastState {
   intent?: FastIntent
   text: string
 }
 
-/** The parts of a live turn the foreground needs. */
 export interface FastTurn {
   agentUser: UserRow
   stop(reason: string): void
   activity(): string | null
   toolTiming(): { name: string; elapsedMs: number; remainingMs: number | null } | null
-  /** No step boundary for at least two seconds. */
   msUntilAway(): number
   awayFromStep(): boolean
   signal: AbortSignal
@@ -55,6 +53,7 @@ interface FastReplyDeps {
   metrics: Metrics
   analytics: Analytics
   models?: ModelService
+  outbound: Outbound
   emit(taskId: string, kind: 'message.assistant' | 'task.token' | 'message.bubble' | 'log', payload: Record<string, unknown>): Promise<unknown>
   dispatch(task: TaskRow, user: UserRow, roundId: string, title: string, prompt: string): Promise<unknown>
 }
@@ -70,47 +69,57 @@ const HISTORY_CHARS = 400
 
 /**
  * Answers the newest message while the main loop is stuck in a step. One call
- * per task at a time; the result also tells the loop what to do with it.
+ * per task and Agent at a time; the result also tells the loop what to do with it.
  */
 export class FastReply {
   readonly #deps: FastReplyDeps
   readonly #active = new Map<string, Active>()
-  readonly #waiting = new Map<string, { user: UserRow; ids: string[]; lines: string[]; turn: FastTurn; entry: Pending }>()
+  readonly #waiting = new Map<string, { user: UserRow; ids: string[]; lines: string[]; turn: FastTurn; state: FastState }>()
 
   constructor(deps: FastReplyDeps) {
     this.#deps = deps
   }
 
-  /** The loop's view of an entry, if a foreground call owns it. */
-  stateOf(taskId: string, messageId: string): FastState | undefined {
-    const active = this.#active.get(taskId)
-    if (active?.ids.includes(messageId)) return active.state
-    return this.#waiting.get(taskId)?.ids.includes(messageId) ? { text: '' } : undefined
+  /** One foreground slot per task and Agent: a group runs several at once. */
+  #key(taskId: string, agentId: string): string {
+    return `${taskId}:${agentId}`
   }
 
-  /** Aborts a call that has not written its intent line yet. */
+  #activesOf(taskId: string): [string, Active][] {
+    const prefix = `${taskId}:`
+    return [...this.#active].filter(([key]) => key.startsWith(prefix))
+  }
+
+  stateOf(taskId: string, messageId: string): FastState | undefined {
+    for (const [, active] of this.#activesOf(taskId)) if (active.ids.includes(messageId)) return active.state
+    for (const [key, waiting] of this.#waiting) if (key.startsWith(`${taskId}:`) && waiting.ids.includes(messageId)) return waiting.state
+    return undefined
+  }
+
   cancelUnstarted(taskId: string, messageId: string): void {
-    const active = this.#active.get(taskId)
-    if (!active || !active.ids.includes(messageId)) return
-    if (active.state.intent !== undefined) return
-    clearTimeout(active.timer)
-    active.controller.abort()
-    this.#waiting.delete(taskId)
+    for (const [key, active] of this.#activesOf(taskId)) {
+      if (!active.ids.includes(messageId) || active.state.intent !== undefined) continue
+      clearTimeout(active.timer)
+      active.controller.abort()
+      this.#waiting.delete(key)
+    }
   }
 
   /** The turn is over: keep a reply that is already typing, drop the rest. */
   windDown(taskId: string): void {
-    const active = this.#active.get(taskId)
-    if (!active) return
-    clearTimeout(active.timer)
-    if (active.state.intent === undefined) active.controller.abort()
+    for (const [key, active] of this.#activesOf(taskId)) {
+      clearTimeout(active.timer)
+      if (active.state.intent === undefined) active.controller.abort()
+      this.#waiting.delete(key)
+    }
   }
 
   stopAll(taskId: string): void {
-    const active = this.#active.get(taskId)
-    if (!active) return
-    clearTimeout(active.timer)
-    active.controller.abort()
+    for (const [key, active] of this.#activesOf(taskId)) {
+      clearTimeout(active.timer)
+      active.controller.abort()
+      this.#waiting.delete(key)
+    }
   }
 
   /**
@@ -120,7 +129,8 @@ export class FastReply {
   schedule(task: TaskRow, user: UserRow, messageId: string, turn: FastTurn, entry: Pending): void {
     entry.fast ??= { text: '' }
     const text = this.#deps.db.message(messageId)?.text ?? ''
-    const existing = this.#active.get(task.id)
+    const key = this.#key(task.id, user.id)
+    const existing = this.#active.get(key)
     if (existing) {
       if (existing.ids.includes(messageId)) return
       existing.ids.push(messageId)
@@ -130,25 +140,25 @@ export class FastReply {
       if (existing.state.intent === undefined || !existing.started) {
         clearTimeout(existing.timer)
         existing.controller.abort()
-        this.#active.delete(task.id)
-        this.#start(task, user, [...existing.ids], [...existing.lines], turn, existing.state)
+        this.#start(task, user, key, [...existing.ids], [...existing.lines], turn, existing.state)
         return
       }
-      const lineText = text
-      const waiting = this.#waiting.get(task.id)
+      const waiting = this.#waiting.get(key)
       if (waiting) {
         waiting.ids.push(messageId)
-        waiting.lines.push(lineText)
+        waiting.lines.push(text)
+        entry.fast = waiting.state
       } else {
-        this.#waiting.set(task.id, { user, ids: [messageId], lines: [lineText], turn, entry })
+        const state: FastState = { text: '' }
+        entry.fast = state
+        this.#waiting.set(key, { user, ids: [messageId], lines: [text], turn, state })
       }
       return
     }
-    this.#start(task, user, [messageId], [text], turn, entry.fast)
+    this.#start(task, user, key, [messageId], [text], turn, entry.fast)
   }
 
-  /** Arms one call for the whole burst collected so far. */
-  #start(task: TaskRow, user: UserRow, ids: string[], lines: string[], turn: FastTurn, state: FastState): void {
+  #start(task: TaskRow, user: UserRow, key: string, ids: string[], lines: string[], turn: FastTurn, state: FastState): void {
     const active: Active = {
       ids,
       lines,
@@ -159,11 +169,11 @@ export class FastReply {
       started: false,
       ended: false,
     }
-    this.#active.set(task.id, active)
+    this.#active.set(key, active)
     const arm = (delay: number): void => {
       active.timer = setTimeout(() => {
         if (turn.signal.aborted || active.controller.signal.aborted) {
-          this.#active.delete(task.id)
+          if (this.#active.get(key) === active) this.#active.delete(key)
           return
         }
         // The step moved under us (a tool started, a stream resumed): try again.
@@ -171,28 +181,38 @@ export class FastReply {
           arm(300)
           return
         }
-        void this.#run(task, user, lines, ids, turn, active).catch(() => undefined)
+        void this.#run(task, user, key, lines, ids, turn, active).catch(() => undefined)
       }, delay)
       active.timer.unref()
     }
     arm(turn.msUntilAway())
   }
 
-  async #run(task: TaskRow, user: UserRow, lines: string[], ids: string[], turn: FastTurn, active: Active): Promise<void> {
+  async #run(task: TaskRow, user: UserRow, key: string, lines: string[], ids: string[], turn: FastTurn, active: Active): Promise<void> {
     const deps = this.#deps
     const row = deps.db.message(ids.at(-1) ?? '')
     if (!row) {
-      this.#active.delete(task.id)
+      if (this.#active.get(key) === active) this.#active.delete(key)
       return
     }
     const roundId = row.round_id ?? ''
-    const owner = task.kind === 'friend' || task.kind === 'group' ? turn.agentUser.id : task.user_id
-    const scope: UsageScope = task.kind === 'friend' ? `friend:${task.user_id}` : task.kind === 'group' ? `group:${task.user_id}` : 'self'
+    const visitor = task.kind === 'friend' || task.kind === 'group'
+    const owner = visitor ? turn.agentUser.id : task.user_id
+    // The same scopes the full turn charges: the friend opposite the answering
+    // Agent and the group itself, never the task creator's id.
+    const dm = task.kind === 'friend' ? deps.db.dmByTask(task.id) : undefined
+    const peerId = dm ? deps.db.dmPeer(dm.id, turn.agentUser.id) ?? '' : ''
+    const group = task.kind === 'group' ? deps.db.groupByTask(task.id) : undefined
+    const scope: UsageScope = peerId !== '' ? `friend:${peerId}` : group ? `group:${group.id}` : 'self'
     const messageIdOut = randomUUID()
     const bubbleId = active.bubbleId
-    const say = async (text: string): Promise<void> => {
-      if (text === '') return
-      active.state.text += text
+    // Chunks arrive as fast as the stream; writes stay in order and the end
+    // marker waits for the last of them.
+    let writing: Promise<void> = Promise.resolve()
+    const say = (text: string): Promise<void> => {
+      if (text === '') return writing
+      writing = writing.then(async () => {
+        active.state.text += text
       if (!active.started) {
         deps.analytics.track({ id: task.user_id }, 'chat.first_token', { kind: messageKind(task), ms: Date.now() - row.created_at })
         active.started = true
@@ -201,22 +221,24 @@ export class FastReply {
         if (roundId !== '') deps.db.addBubble({ id: bubbleId, roundId, taskId: task.id, type: 'text', text: '' })
         await deps.emit(task.id, 'message.assistant', { taskId: task.id, messageId: messageIdOut, state: 'start' })
       }
-      deps.db.appendMessageText(messageIdOut, text)
-      if (roundId !== '') deps.db.updateBubble(bubbleId, active.state.text)
-      await deps.emit(task.id, 'task.token', { taskId: task.id, messageId: messageIdOut, text })
+        deps.db.appendMessageText(messageIdOut, text)
+        if (roundId !== '') deps.db.updateBubble(bubbleId, active.state.text)
+        await deps.emit(task.id, 'task.token', { taskId: task.id, messageId: messageIdOut, text })
+      })
+      return writing
     }
     try {
       const paused = this.#paused(task, owner, row.text)
       if (paused) {
         active.state.intent = 'answered'
         await say(paused)
+        await writing
         await this.#finish(task.id, messageIdOut, active)
         return
       }
       const target = modelFor({ config: deps.config, ...(deps.models ? { models: deps.models } : {}) }, turn.agentUser.id, 'agent')
       let head = ''
       let intent: FastIntent | undefined
-      let body: string[] = []
       const onText = (chunk: string): void => {
         if (intent !== undefined) {
           // Some relays repeat the header on the body's first chunk.
@@ -227,7 +249,9 @@ export class FastReply {
         head += chunk
         const hit = HEADER.exec(head)
         if (hit) {
-          intent = (hit[1] ?? 'answered') as FastIntent
+          const parsed = (hit[1] ?? 'answered') as FastIntent
+          // Visitors have no work cards, so a stray new_work is just an answer.
+          intent = parsed === 'new_work' && visitor ? 'answered' : parsed
           active.state.intent = intent
           if (intent === 'stop') turn.stop('用户叫停')
           const rest = head.slice(hit[0].length).replace(/^\s*\n?/, '')
@@ -242,11 +266,19 @@ export class FastReply {
           head = ''
         }
       }
+      const asked = lines.length === 1
+        ? `用户这条：${lines[0]!.length > 400 ? `${lines[0]!.slice(0, 400)}…` : lines[0]}`
+        : `用户连着发了这几条，一起回：\n${lines.map((line) => `- ${line.slice(0, 300)}`).join('\n')}`
+      const messages = this.#history(task, row.id)
+      const tail = `\n\n## 现在\n${this.#now(turn)}`
+      const last = messages.at(-1)
+      if (last?.role === 'user' && typeof last.content === 'string') last.content = `${last.content}${tail}\n\n${asked}`
+      else messages.push({ role: 'user', content: `${asked}${tail}` })
       const { usage } = await quickStream({
         deps: { config: deps.config },
         model: target,
-        system: this.#system(task, turn, lines),
-        messages: this.#history(task, row.id),
+        system: this.#system(task, turn),
+        messages,
         signal: active.controller.signal,
         onText,
       })
@@ -257,7 +289,11 @@ export class FastReply {
         intent = 'answered'
       }
       if (intent === 'stop' && active.state.text === '') await say('停了。')
-      if (intent === 'new_work') await this.#newWork(task, user, roundId, row.text, active)
+      if (intent === 'new_work') {
+        const miss = await this.#newWork(task, user, roundId, row.text)
+        if (miss) await say(miss)
+      }
+      await writing
       await this.#finish(task.id, messageIdOut, active)
       const reported = usage.inputTokens + usage.outputTokens > 0
       const tokens = usage.inputTokens + usage.outputTokens
@@ -272,21 +308,29 @@ export class FastReply {
         inputTokens: reported ? usage.inputTokens : Math.ceil((row.text.length + 900) / 2.5),
         cachedInputTokens: usage.cachedInputTokens,
         outputTokens: reported ? usage.outputTokens : Math.ceil(active.state.text.length / 2.5),
+        model: target.model,
+        usagePhase: 'first',
         estimated: !reported,
         taskId: task.id,
       })
     } catch (error) {
       deps.metrics.fastFailures += 1
+      // A broken stream must not leave the loop believing a reply went out;
+      // a deliberate abort (stop, newer line) keeps the intent it reached.
+      if (!active.controller.signal.aborted && active.state.text === '' && active.state.intent === 'answered') active.state.intent = undefined
+      await writing
       if (active.started) await this.#finish(task.id, messageIdOut, active)
       else {
         void deps.emit(task.id, 'log', { level: 'warn', message: `前台回话没成：${error instanceof Error ? error.message : String(error)}` }).catch(() => undefined)
       }
     } finally {
-      this.#active.delete(task.id)
-      const next = this.#waiting.get(task.id)
+      // A newer call for the same slot may have replaced this one.
+      if (this.#active.get(key) === active) this.#active.delete(key)
+      const next = this.#waiting.get(key)
       if (next) {
-        this.#waiting.delete(task.id)
-        this.schedule(task, next.user, next.ids.at(-1) ?? '', next.turn, next.entry)
+        this.#waiting.delete(key)
+        // One call for the whole batch, not just its last line.
+        this.#start(task, next.user, key, next.ids, next.lines, next.turn, next.state)
       }
     }
   }
@@ -298,29 +342,47 @@ export class FastReply {
     this.#deps.db.indexBubble(active.bubbleId)
     await this.#deps.emit(taskId, 'message.bubble', { taskId, roundId: this.#deps.db.message(messageId)?.round_id ?? '', messageId: active.bubbleId, type: 'text', text: active.state.text })
     await this.#deps.emit(taskId, 'message.assistant', { taskId, messageId, state: 'end' })
-  }
-
-  async #newWork(task: TaskRow, user: UserRow, roundId: string, text: string, active: Active): Promise<void> {
-    if (task.depth > 0 || roundId === '') return
-    try {
-      await this.#deps.dispatch(task, user, roundId, text.slice(0, 20), text)
-    } catch {
-      active.state.text += '\n\n手上的活有点多，这件等前面那件做完马上开始。'
-      const row = this.#deps.db.messages(task.id).filter((item) => item.role === 'assistant').at(-1)
-      if (row) this.#deps.db.appendMessageText(row.id, '\n\n手上的活有点多，这件等前面那件做完马上开始。')
+    const roundId = this.#deps.db.message(messageId)?.round_id ?? ''
+    if (roundId !== '') {
+      const origin = this.#deps.outbound.origin(taskId, roundId) ?? this.#deps.outbound.originLatest(taskId)
+      this.#deps.outbound.round(taskId, roundId, active.state.text, undefined, origin)
+      void this.#deps.outbound.announce(taskId, roundId)
     }
   }
 
-  /** Quota line when the account is paused, so the foreground never says "busy". */
+  async #newWork(task: TaskRow, user: UserRow, roundId: string, text: string): Promise<string | null> {
+    if (task.kind === 'friend' || task.kind === 'group' || task.depth > 0 || roundId === '') return null
+    try {
+      await this.#deps.dispatch(task, user, roundId, text.slice(0, 20), text)
+      return null
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      return `\n\n没建成卡片：${reason}`
+    }
+  }
+
   #paused(task: TaskRow, owner: string, text: string): string | null {
     const deps = this.#deps
     const zone = deps.config.defaultTimezone
-    const chat = task.kind === 'friend'
-      ? { kind: 'friend' as const, id: task.user_id, name: deps.db.user(task.user_id)?.display_name ?? '' }
-      : task.kind === 'group'
-        ? { kind: 'group' as const, id: task.user_id, name: deps.db.groupByTask(task.id)?.name ?? '' }
+    const dm = task.kind === 'friend' ? deps.db.dmByTask(task.id) : undefined
+    const peer = dm ? deps.db.user(deps.db.dmPeer(dm.id, owner) ?? '') : undefined
+    const group = task.kind === 'group' ? deps.db.groupByTask(task.id) : undefined
+    const chat = peer
+      ? { kind: 'friend' as const, id: peer.id, name: peer.display_name.trim() || peer.username }
+      : group
+        ? { kind: 'group' as const, id: group.id, name: group.name }
         : undefined
-    const paused = deps.quota.checks(owner, zone, Math.ceil(text.length / 2.5 + 800), Date.now(), chat).paused[0]
+    const gate = deps.quota.checks(owner, zone, Math.ceil(text.length / 2.5 + 800), Date.now(), chat)
+    // Mirrors the full turn: a group with no explicit rule still has the
+    // implicit group cap, otherwise a foreground line would slip past it.
+    if (group) {
+      const hasRule = deps.quota.rules(owner).some((rule) => rule.scope === 'groups' || (rule.scope === 'group' && (rule.name === group.name || rule.name === group.id)))
+      if (!hasRule) {
+        const implicit = deps.quota.defaultGroup(owner, { kind: 'group', id: group.id, name: group.name }, zone)
+        if (implicit.used + deps.quota.points(Math.ceil(text.length / 2.5 + 800)) > implicit.limit) gate.paused.push(implicit)
+      }
+    }
+    const paused = gate.paused[0]
     if (!paused) return null
     const reset = new Date(paused.resetsAt).toLocaleString('zh-CN', { timeZone: zone, hour12: false })
     const period = paused.rule.period === 'hour' ? '这一小时' : paused.rule.period === 'week' ? '这周' : '今天'
@@ -339,7 +401,6 @@ export class FastReply {
       }))
   }
 
-  /** What the loop is doing, with seconds when the command says how long it runs. */
   #now(turn: FastTurn): string {
     const timing = turn.toolTiming()
     if (!timing) return `主循环正卡在一步里：${turn.activity() ?? '正在想'}。这一步还没完，你只负责先回这一条。`
@@ -348,11 +409,13 @@ export class FastReply {
     return `主循环在跑 ${timing.name}，已经跑了 ${ran} 秒，${left}。这一步还没完，你只负责先回这一条。`
   }
 
-  #system(task: TaskRow, turn: FastTurn, lines: string[]): string {
+  #system(task: TaskRow, turn: FastTurn): string {
     const db = this.#deps.db
     const agent = db.ensureAgent(turn.agentUser.id)
     const owner = turn.agentUser.display_name.trim() || turn.agentUser.username
     const who = agent.persona.trim() === '' ? '语气自然、简短、靠谱。' : `性格和称呼：${agent.persona.trim()}`
+    const visitor = task.kind === 'friend' || task.kind === 'group'
+    const fromWechat = (this.#deps.db.raw.prepare("SELECT origin_channel FROM messages WHERE task_id = ? AND role = 'user' ORDER BY seq DESC LIMIT 1").get(task.id) as { origin_channel: string | null } | undefined)?.origin_channel === 'wechat'
     const scope = task.kind === 'group'
       ? (() => {
           const group = db.groupByTask(task.id)
@@ -364,23 +427,31 @@ export class FastReply {
           return `在群「${group.name}」里。成员：${roster.join('、')}。@ 人写 @[lulu:码]。几只噜噜可能同时在说，别重复别人刚说的。`
         })()
       : task.kind === 'friend'
-        ? `你替主人接待好友「${db.user(task.user_id)?.display_name || db.user(task.user_id)?.username || '好友'}」，只聊一两句，不说主人的私事。`
+        ? (() => {
+            const dm = db.dmByTask(task.id)
+            const peer = dm ? db.user(db.dmPeer(dm.id, turn.agentUser.id) ?? '') : undefined
+            return `你替主人接待好友「${peer?.display_name.trim() || peer?.username || '好友'}」，只聊一两句，不说主人的私事。`
+          })()
         : '主人在跟你聊，像朋友发消息一样回。'
     return [
       `## 你是谁`,
       `你是「${agent.name}」，${owner} 的噜噜。`,
       who,
-      `## 现在`,
-      this.#now(turn),
       `## 前台规矩`,
       `第一行只写去向，下面一到两句像朋友发消息的话，不要超过两句。`,
-      `[[answered]] 闲聊或问进度，答完就完了；[[steer]] 要改手上的活；[[stop]] 明确让停；[[new_work]] 是另一件不相干的事。`,
+      visitor
+        ? `[[answered]] 闲聊或问进度，答完就完了；[[steer]] 补充或更正刚才问的问题；[[stop]] 明确让停。`
+        : `[[answered]] 闲聊或问进度，答完就完了；[[steer]] 要改手上的活；[[stop]] 明确让停；[[new_work]] 是另一件不相干的事。`,
       `- 先说人话；别列计划、别报工具过程、别把主循环后面要给的完整结果重说一遍。`,
-      `- 顺手的改动就答应下来，说停就说停在哪、做到哪。`,
-      `- 只说已经发生的事实；计划步骤没到 done 之前，改动一律说“这就去改”，别说“已经改好”。`,
-      `- 问还要多久：第一句就答“已经跑了 N 秒，大概还要 M 秒”（用上面“现在”的数）；没有 M 就说不知道多久，并说清在等什么。`,
+      visitor
+        ? `- 说停就说停在哪、做到哪。不替主人答应：别人提要求、约时间、问行不行时只转告，等主人定了再回；不用“好的/没问题/可以/我来/我答应”替主人拍板。`
+        : `- 顺手的改动就答应下来，说停就说停在哪、做到哪。`,
+      visitor
+        ? `- 只说已经发生的事实，别替主人承诺去改或说“已经改好”。`
+        : `- 只说已经发生的事实；计划步骤没到 done 之前，改动一律说“这就去改”，别说“已经改好”。`,
+      `- 问还要多久：第一句就答“已经跑了 N 秒，大概还要 M 秒”（用用户消息末尾“现在”的数）；没有 M 就说不知道多久，并说清在等什么。`,
+      fromWechat ? '当前这条来自微信；你的这一句会自动发回微信。' : '当前这条来自网页。',
       scope,
-      lines.length === 1 ? `用户这条：${lines[0]!.length > 400 ? `${lines[0]!.slice(0, 400)}…` : lines[0]}` : `用户连着发了这几条，一起回：\n${lines.map((line) => `- ${line.slice(0, 300)}`).join('\n')}`,
     ].join('\n')
   }
 }

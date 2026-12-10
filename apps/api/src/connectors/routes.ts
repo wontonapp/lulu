@@ -7,18 +7,30 @@ import { pipeline } from 'node:stream/promises'
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
 
 import type { SessionUser } from '../auth.js'
-import { HttpError } from '../tasks.js'
+import { authGuards } from '../route-auth.js'
+import { HttpError, type TaskManager } from '../tasks.js'
+import type { Db } from '../db.js'
+import { connected as platformConnected } from '../onboarding/checklist.js'
 import { CATALOG, catalogView } from './catalog.js'
 import type { ConnectorService } from './service.js'
 import { ConnectorError } from './types.js'
 import type { ConnectorStore } from './store.js'
 import type { Analytics } from '../analytics/service.js'
+import type { SpeechStyleService } from '../speech-style/service.js'
 
 export interface ConnectorRouteOptions {
   connectors: ConnectorService
   store: ConnectorStore
   resolveUser: (request: FastifyRequest) => SessionUser | null
   analytics: Analytics
+  db: Db
+  tasks: TaskManager
+  styles: SpeechStyleService
+  onboardingFinished?: () => void
+}
+
+function stringMap(value: unknown): value is Record<string, string> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every((entry) => typeof entry === 'string')
 }
 
 function str(value: unknown): string | undefined {
@@ -26,15 +38,11 @@ function str(value: unknown): string | undefined {
 }
 
 export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async (app, options) => {
-  const user = (request: FastifyRequest): SessionUser => {
-    const found = options.resolveUser(request)
-    if (!found) throw new HttpError(401, 'unauthorized', '登录后才能用')
-    return found
-  }
+  const { user } = authGuards(options.resolveUser)
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof ConnectorError) {
-      return reply.code(422).send({ error: { code: 'connector_error', category: error.category, message: error.message } })
+      return reply.code(error.category === 'invalid_input' ? 400 : 422).send({ error: { code: 'connector_error', category: error.category, message: error.message } })
     }
     const failure = error as Error & { statusCode?: number; code?: string }
     const status = error instanceof HttpError ? error.statusCode : failure.statusCode ?? 500
@@ -50,6 +58,7 @@ export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async 
   app.post<{ Body: Record<string, unknown> }>('/connectors/preview', async (request) => {
     const me = user(request)
     const body = request.body ?? {}
+    if (body.fields !== undefined && !stringMap(body.fields)) throw new ConnectorError('invalid_input', 'fields 要是字符串对象')
     return options.connectors.preview(me.id, {
       catalogId: str(body.catalogId),
       url: str(body.url),
@@ -93,6 +102,15 @@ export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async 
     else {
       options.analytics.track(me, 'connector.connected', { catalog: result.catalogId || 'unknown' })
       if (result.catalogId === 'wecom') options.analytics.track(me, 'wechat.bound', { catalog: result.catalogId || 'unknown' })
+      const platform = platformConnected(options.db, me.id, result.catalogId)
+      if (platform.resolved) {
+        if (platform.finished) {
+          options.analytics.track(me, 'onboarding.step', { step: 'completed' })
+          options.analytics.track(me, 'onboarding.completed', {})
+          options.onboardingFinished?.()
+        }
+        await options.tasks.message(me, options.db.ensureMainTask(me.id).id, '连好了')
+      }
     }
     return reply.code(201).send(result)
   })
@@ -102,9 +120,14 @@ export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async 
     async (request) => {
       const me = user(request)
       const body = request.body ?? {}
+      if (body.values !== undefined && !stringMap(body.values)) throw new ConnectorError('invalid_input', 'values 要是字符串对象')
+      if (body.domains !== undefined && (!Array.isArray(body.domains) || !body.domains.every((entry) => typeof entry === 'string'))) throw new ConnectorError('invalid_input', 'domains 要是字符串数组')
       if (typeof body.enabled === 'boolean') {
-        const connector = options.connectors.setEnabled(me.id, request.params.id, body.enabled)
-        if (!body.enabled) options.analytics.track(me, 'connector.disconnected', { catalog: connector.catalogId ?? 'unknown' })
+        const connector = await options.connectors.setEnabled(me.id, request.params.id, body.enabled)
+        if (!body.enabled) {
+          options.analytics.track(me, 'connector.disconnected', { catalog: connector.catalogId ?? 'unknown' })
+          options.styles.clear(me.id, request.params.id)
+        }
         return { connector }
       }
       if (body.values && Object.keys(body.values).length > 0) {
@@ -123,6 +146,7 @@ export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async 
     const me = user(request)
     const catalogId = options.store.view(me.id, request.params.id)?.catalogId
     const removed = await options.connectors.disconnect(me.id, request.params.id)
+    options.styles.clear(me.id, request.params.id)
     if (removed) options.analytics.track(me, 'connector.disconnected', { catalog: catalogId || 'unknown' })
     return { removed }
   })
@@ -148,6 +172,7 @@ export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async 
   app.post<{ Params: { id: string } }>('/connectors/:id/update', async (request) => {
     const me = user(request)
     await options.connectors.update(me.id, request.params.id)
+    if (options.styles.view(me.id)?.connectorId === request.params.id) void options.styles.refresh(me.id).catch(() => undefined)
     return { connector: options.store.view(me.id, request.params.id) }
   })
 
@@ -173,8 +198,19 @@ export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async 
     const me = user(request)
     const source = str(request.body?.source)
     const ref = str(request.body?.ref)
+    if (request.body?.fields !== undefined && !stringMap(request.body.fields)) throw new ConnectorError('invalid_input', 'fields 要是字符串对象')
     if (!source || !ref) throw new ConnectorError('connect_failed', '缺来源或条目')
     return options.connectors.preview(me.id, { source, ref, fields: request.body?.fields ?? {}, oauthId: str(request.body?.oauthId) })
+  })
+
+  /** A real click on a recommendation card approves one item for that task. */
+  app.post<{ Params: { id: string }; Body: { source?: string; ref?: string; taskId?: string } }>('/connectors/catalog/proposals/:id/confirm', async (request) => {
+    const me = user(request)
+    const source = str(request.body?.source)
+    const ref = str(request.body?.ref)
+    const taskId = str(request.body?.taskId)
+    if (!source || !ref || !taskId) throw new ConnectorError('invalid_input', '缺来源、条目或对话')
+    return { text: options.connectors.confirmProposal(me.id, taskId, request.params.id, source, ref) }
   })
 
   app.get('/connectors/oauth/client.json', async (_request, reply) => {
@@ -201,9 +237,16 @@ export const connectorRoutes: FastifyPluginAsync<ConnectorRouteOptions> = async 
     return { authUrl: await options.connectors.startOauth(me.id, me.sessionId, previewId), previewId }
   })
 
+  app.post<{ Body: { previewId?: string } }>('/connectors/oauth/resume', async (request) => {
+    const me = user(request)
+    const previewId = str(request.body?.previewId)
+    if (!previewId || !me.sessionId) throw new ConnectorError('connect_failed', '缺预览或会话')
+    return options.connectors.resumeOauth(me.id, me.sessionId, previewId)
+  })
+
   app.get<{ Querystring: { code?: string; state?: string; iss?: string } }>('/connectors/oauth/callback', async (request, reply) => {
     const origin = options.connectors.oauthOrigin
-    const back = `${origin}/settings/connectors`
+    const back = `${origin}/settings/connect/oauth`
     try {
       const code = str(request.query.code)
       const state = str(request.query.state)

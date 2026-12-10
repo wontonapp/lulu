@@ -83,10 +83,60 @@ async function openCharacter(w: World, description = '一只橘色的小狐狸�
   return (response.json().order as Record<string, unknown>).id as string
 }
 
-async function draftOf(w: World, orderId: string): Promise<{ id: string; files: { name: string; kind?: string; fileId?: string; detailFileId?: string; smallFileId?: string; previewSmallFileId?: string }[]; check: { ok: boolean; issues?: string[]; warnings?: string[]; reports?: { raw: string }[]; upstream?: string; release?: string } | null; similarTo?: string[] } | undefined> {
-  const detail = (await call(w.built, 'GET', `/api/mint/orders/${orderId}`, w.alice)).json().order as { drafts?: { id: string; files: { name: string; kind?: string; fileId?: string; detailFileId?: string; smallFileId?: string; previewSmallFileId?: string }[]; check: { ok: boolean; issues?: string[]; warnings?: string[]; reports?: { raw: string }[]; upstream?: string; release?: string } | null; similarTo?: string[] }[] }
+interface DraftFile {
+  name: string
+  kind?: string
+  fileId?: string
+  detailFileId?: string
+  smallFileId?: string
+  previewSmallFileId?: string
+}
+
+interface Draft {
+  id: string
+  files: DraftFile[]
+  check: { ok: boolean; issues?: string[]; warnings?: string[]; reports?: { raw: string }[]; upstream?: string; release?: string } | null
+  similarTo?: string[]
+}
+
+async function draftOf(w: World, orderId: string): Promise<Draft | undefined> {
+  const detail = (await call(w.built, 'GET', `/api/mint/orders/${orderId}`, w.alice)).json().order as { drafts?: Draft[] }
   return detail.drafts?.[0]
 }
+
+async function settledDraft(w: World, orderId: string): Promise<Draft> {
+  await drive(w, async () => (await draftOf(w, orderId))?.check != null)
+  expect(await w.built.genScheduler.drain(15_000)).toBe(true)
+  return (await draftOf(w, orderId))!
+}
+
+
+describe('a user-designed dinosaur', () => {
+  it('keeps its body, mouth and tail through portrait and turnaround audits', async () => {
+    const findings = ['长出了嘴', '多出了身体或爪子', '尾巴和定妆图不一致']
+    const w = await world({ images: 2, agent: fakeAgent({ animal: 'a little green dinosaur with a round tail', imageIssues: [findings, findings] }) })
+    const order = await openCharacter(w, '一只绿色的小恐龙，有身体、短尾巴，张开嘴笑')
+    await call(w.built, 'POST', `/api/mint/orders/${order}/drafts`, w.alice)
+    const draft = await settledDraft(w, order)
+    expect(draft.check?.ok, JSON.stringify(draft.check)).toBe(true)
+    expect(draft.check?.warnings?.join(' ')).toContain('嘴部和定妆图有差异')
+    expect(draft.check?.warnings?.join(' ')).toContain('身体或爪子和定妆图有差异')
+    const signature = await call(w.built, 'POST', `/api/mint/orders/${order}/signature`, w.alice, { signature: { name: '摇尾巴', durationSec: 3, motion: 'The character wags its tail once.' } })
+    expect(signature.statusCode, signature.body).toBe(200)
+    const confirmed = await call(w.built, 'POST', `/api/mint/orders/${order}/confirm`, w.alice, { draftId: draft.id, name: '小恐龙' })
+    expect(confirmed.statusCode, confirmed.body).toBe(200)
+    await drive(w, async () => w.backends[0]!.submitted.some((one) => one.prompt?.includes('wags its tail')))
+    expect(w.backends[0]!.submitted.some((one) => one.prompt?.includes('same body shape, limbs, tail and face'))).toBe(true)
+  })
+
+  it('still blocks a moderated design', async () => {
+    const w = await world()
+    w.agent.moderate = async () => ({ ok: false, issues: ['里面有真人明星'] })
+    const response = await call(w.built, 'POST', '/api/mint/orders', w.alice, { kind: 'character', payWith: 'credits', request: { name: '小恐龙', description: '一只恐龙' } })
+    expect(response.statusCode).toBe(400)
+    expect(response.body).toContain('真人明星')
+  })
+})
 
 describe('appearance prompt', () => {
   it('rejects appearance slots that grew a face or a body part', () => {
@@ -102,7 +152,7 @@ describe('appearance prompt', () => {
       summary: '新角色',
     }
     expect(() => checkCollated(design, 'character')).toThrow('外观里不要写 no')
-    expect(characterPrompt({ animal: 'a little fox with big ears and a bushy tail', colors: ['soft orange fur'], accessories: ['green scarf'] })).not.toMatch(/\b(no|not|never|without|body|legs?|mouth|nose|paws?)\b/i)
+    expect(characterPrompt({ animal: 'a little fox with big ears and a bushy tail', colors: ['soft orange fur'], accessories: ['green scarf'] })).not.toMatch(/\b(no|not|never|without)\b/i)
     expect(() => checkCollated({ ...design, appearance: { animal: 'fox', colors: ['orange fur'], accessories: [] }, signature: { name: '歪头', durationSec: 3, motion: 'The character tilts its head while facing the camera straight on.' } }, 'character')).toThrow('camera')
   })
 
@@ -133,11 +183,11 @@ describe('appearance prompt', () => {
       return w.images[0]!.edits.length > 0
     })
     const portrait = w.images[0]!.edits[0]!.prompt
-    expect(portrait).toContain('soft plush stuffed toy head')
-    expect(portrait).toContain('The animal side is only the ears, the tail, the colours and the accessories')
+    expect(portrait).toContain('soft plush stuffed toy')
+    expect(portrait).toContain('eyes built exactly like Picture 2')
     expect(portrait).toContain('Picture 2 is a close-up of the reference face')
     expect(w.images[0]!.edits[0]!.references).toBe(2)
-    expect(portrait).not.toMatch(/\b(no|not|never|without|body|legs?|mouth|nose|paws?)\b/i)
+    expect(portrait).not.toMatch(/\b(no|not|never|without)\b/i)
 
     await until(async () => {
       await w.built.genScheduler.tick()
@@ -146,7 +196,7 @@ describe('appearance prompt', () => {
     })
     const turnaround = w.images[0]!.edits.find((edit) => edit.prompt.includes('turnaround sheet'))!
     expect(turnaround.prompt).toContain('a three-quarter view turned to its right')
-    expect(turnaround.prompt).toContain('Both three-quarter views keep the same flat plush face')
+    expect(turnaround.prompt).toContain('the two black felt blocks with a stepped top edge')
     expect(turnaround.references).toBe(1)
   })
 })
@@ -165,7 +215,7 @@ describe('audit levels in the turnaround', () => {
     expect(confirmed.statusCode, confirmed.body).toBe(200)
   })
 
-  it('still blocks a tail on a tailless design', async () => {
+  it('accepts an extra tail on a tailless design', async () => {
     const w = await world()
     w.agent.turnaroundIssues.push(...Array.from({ length: 4 }, () => ['多出了一条尾巴']))
     const id = await openCharacter(w)
@@ -175,9 +225,8 @@ describe('audit levels in the turnaround', () => {
       return order.status === 'review' && (order.drafts?.length ?? 0) > 0
     })
     const draft = (await draftOf(w, id))!
-    // The sheet is display only: a blocked one is dropped, the version stands.
     expect(draft.check?.ok).toBe(true)
-    expect(draft.files.map((file) => file.name)).toEqual(['portrait.png', '3.mp4'])
+    expect(draft.check?.warnings?.some((one) => one.includes('尾巴'))).toBe(true)
     const confirmed = await call(w.built, 'POST', `/api/mint/orders/${id}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
     expect(confirmed.statusCode, confirmed.body).toBe(200)
     expect((await call(w.built, 'GET', `/api/mint/media/${draft.files[0]!.fileId}`, w.alice)).statusCode).toBe(200)
@@ -186,7 +235,7 @@ describe('audit levels in the turnaround', () => {
 
 describe('background quality retries', () => {
   it('re-draws a blocked portrait twice without using another draft', async () => {
-    const agent = fakeAgent({ imageIssues: [['长出了嘴'], ['眼睛不是台阶眼']] })
+    const agent = fakeAgent({ imageIssues: [['眼睛不是台阶眼'], ['眼睛不是台阶眼']] })
     const w = await world({ agent })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
@@ -204,7 +253,7 @@ describe('background quality retries', () => {
   })
 
   it('waits for the owner after three portrait re-draws also block', async () => {
-    const agent = fakeAgent({ imageIssues: Array.from({ length: 4 }, () => ['长出了嘴']) })
+    const agent = fakeAgent({ imageIssues: Array.from({ length: 4 }, () => ['眼睛不是台阶眼']) })
     const w = await world({ agent })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
@@ -222,7 +271,7 @@ describe('background quality retries', () => {
   })
 
   it('re-draws only the blocked clip, not its siblings', async () => {
-    const agent = fakeAgent({ judgeIssues: [['长出了嘴'], [], [], []] })
+    const agent = fakeAgent({ judgeIssues: [['眼睛不是台阶眼'], [], [], []] })
     const w = await world({ agent })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
@@ -240,7 +289,7 @@ describe('background quality retries', () => {
   })
 
   it('stops re-drawing once the whole version hit the cap and says so', async () => {
-    const agent = fakeAgent({ judgeIssues: [['长出了嘴'], []] })
+    const agent = fakeAgent({ judgeIssues: [['眼睛不是台阶眼'], []] })
     const w = await world({ agent })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
@@ -276,7 +325,7 @@ describe('background quality retries', () => {
     w.built.db.raw
       .prepare("INSERT INTO mint_attempts (id, order_id, user_id, ordinal, plan, planned, state, created_at) VALUES (?, ?, ?, 9, ?, 1, 'running', ?)")
       .run(attemptId, id, w.aliceId, JSON.stringify({ portraitFile: 'p', actions: [{ name: '眨眼', motion: 'The character blinks.', tail: 'once', durationSec: 3, petId: '' }] }), Date.now())
-    const block = { code: 'mouth', level: 'block', text: '第 1 段：长出了嘴', raw: '长出了嘴' }
+    const block = { code: 'eyes', level: 'block', text: '第 1 段：眼睛不是台阶眼', raw: '眼睛不是台阶眼' }
     w.built.db.raw
       .prepare("INSERT INTO gen_jobs (id, attempt_id, order_id, pet_id, action_index, run, action_name, motion, duration_sec, prompt, seed, portrait_file, kind, state, file_id, audit_result, created_at) VALUES (?, ?, ?, '', 0, 1, '眨眼', 'The character blinks.', 3, 'p', '1', 'p', 'video', 'done', ?, ?, ?)")
       .run(jobId, attemptId, id, video.fileId!, JSON.stringify({ fileId: video.fileId, reports: [block] }), Date.now())
@@ -296,7 +345,7 @@ describe('background quality retries', () => {
   })
 
   it('still re-draws for an audit block after the frame gate re-drew', async () => {
-    const agent = fakeAgent({ judgeIssues: [['长出了嘴'], [], []] })
+    const agent = fakeAgent({ judgeIssues: [['眼睛不是台阶眼'], [], []] })
     const w = await world({ agent })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
@@ -326,22 +375,24 @@ describe('image jobs', () => {
     expect(draft.files.map((file) => file.name)).toEqual(['portrait.png', 'turnaround.png', '3.mp4'])
     expect(draft.files[0]!.kind).toBe('image')
     expect(w.images[0]!.edits).toHaveLength(2)
-    expect(w.images[0]!.edits[0]!.prompt).toContain('The new character is a soft plush stuffed toy head, one round fur ball: fox, grey fur')
+    expect(w.images[0]!.edits[0]!.prompt).toContain('stuffed toy in the animal')
+    expect(w.images[0]!.edits[0]!.prompt).toContain('fox, grey fur')
     expect(w.backends[0]!.submitted[0]!.prompt).toContain('three slow soft rocks')
     expect(w.backends[0]!.submitted[0]!.prompt.endsWith(LOOP_TAIL)).toBe(true)
-    expect(w.backends[0]!.submitted[0]!.durationSec).toBe(4)
+    expect(w.backends[0]!.submitted[0]!.durationSec).toBe(3)
     expect(w.images[0]!.edits[0]!.references).toBe(2)
 
     const confirmed = await call(w.built, 'POST', `/api/mint/orders/${id}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
     expect(confirmed.statusCode, confirmed.body).toBe(200)
-    const item = confirmed.json().item as { id: string; clips: { name: string; label?: string; pending?: boolean; kind?: string }[]; portrait: string }
+    const item = confirmed.json().item as { id: string; clips: { name: string; label?: string; pending?: boolean; kind?: string }[]; portrait: string; manifest: { taxDurations: number[] } }
     expect(item.portrait).toContain('/api/mint/media/')
+    expect(item.manifest.taxDurations).toEqual([3, 3, 3])
     expect(item.clips.find((clip) => clip.name === 'idle.mp4')?.pending).not.toBe(true)
     expect(item.clips.find((clip) => clip.name === 'working.mp4')?.pending).toBe(true)
     expect(item.clips.find((clip) => clip.name === 'signature.mp4')?.label).toBe('歪头')
 
     const jobs = w.built.db.raw.prepare("SELECT action_name, kind, duration_sec FROM gen_jobs WHERE order_id IS NULL ORDER BY action_index").all() as unknown as { action_name: string; kind: string; duration_sec: number }[]
-    expect(jobs.map((job) => [job.action_name, job.duration_sec])).toEqual([['干活', 4], ['歪头', 3]])
+    expect(jobs.map((job) => [job.action_name, job.duration_sec])).toEqual([['干活', 3], ['歪头', 3]])
     await drive(w, async () => {
       const view = (await call(w.built, 'GET', `/api/mint/items/${item.id}`, w.alice)).json().item as { clips: { pending?: boolean }[] }
       return view.clips.every((clip) => clip.pending !== true)
@@ -349,7 +400,7 @@ describe('image jobs', () => {
     const after = (await call(w.built, 'GET', `/api/mint/items/${item.id}`, w.alice)).json().item as { clips: { name: string; pending?: boolean }[] }
     expect(after.clips.find((clip) => clip.name === 'working.mp4')?.pending).not.toBe(true)
     expect(after.clips.find((clip) => clip.name === 'signature.mp4')?.pending).not.toBe(true)
-    expect(w.backends[0]!.submitted.map((job) => job.durationSec)).toEqual([4, 4, 3])
+    expect(w.backends[0]!.submitted.map((job) => job.durationSec)).toEqual([3, 3, 3])
     const prompts = w.backends[0]!.submitted.map((job) => job.prompt)
     expect(prompts[0]!.endsWith(LOOP_TAIL) && prompts[1]!.endsWith(LOOP_TAIL)).toBe(true)
     expect(prompts[2]).toContain(ONCE_TAIL)
@@ -366,7 +417,7 @@ describe('image jobs', () => {
     const order = ok.json().order as { request: { signature: { name: string; motion: string } }; summary: string }
     expect(order.request.signature.name).toBe('竖耳朵')
     expect(order.request.signature.motion).toBe('The character flicks both ears up.')
-    expect(order.summary).toContain('特色动作：竖耳朵（8 秒）')
+    expect(order.summary).toContain('专属动作：竖耳朵（8 秒）')
     expect(order.summary).not.toContain('歪头')
     const tooLong = await call(w.built, 'POST', `/api/mint/orders/${id}/signature`, w.alice, { signature: { name: '竖耳朵', durationSec: 9, motion: 'The character flicks.' } })
     expect(tooLong.statusCode).toBe(400)
@@ -379,7 +430,7 @@ describe('image jobs', () => {
     expect(late.statusCode).toBe(409)
   })
 
-  it('rejects a motion that mentions a tail', async () => {
+  it('accepts a motion that mentions a tail', async () => {
     const agent = fakeAgent()
     const collate = agent.collate
     agent.collate = async (input) => {
@@ -393,8 +444,7 @@ describe('image jobs', () => {
       basePetId: w.petId,
       request: { name: '眨眼', description: '眨一下', actions: [{ name: '眨眼', durationSec: 3 }] },
     })
-    expect(response.statusCode).toBe(400)
-    expect(response.body).toContain('tail')
+    expect(response.statusCode, response.body).toBe(201)
   })
 
   it('retries the portrait once when its audit fails, then keeps the draft', async () => {
@@ -420,8 +470,8 @@ describe('image jobs', () => {
     expect(w.images[0]!.edits).toHaveLength(2)
   })
 
-  it('fails a clip whose frames show a tail, then re-draws only that clip', async () => {
-    const w = await world({ agent: fakeAgent({ judgeIssues: [['第 5 帧尾巴露出来了'], []] }) })
+  it('re-draws a clip whose frames fail the eyes rule', async () => {
+    const w = await world({ agent: fakeAgent({ judgeIssues: [['第 5 帧眼睛不是台阶眼'], []] }) })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
     await drive(w, async () => (await draftOf(w, id)) !== undefined)
@@ -432,7 +482,7 @@ describe('image jobs', () => {
   })
 
   it('keeps re-drawing the portrait until one passes', async () => {
-    const w = await world({ agent: fakeAgent({ imageIssues: [['没嘴'], ['有嘴'], ['还是没嘴'], []] }) })
+    const w = await world({ agent: fakeAgent({ imageIssues: [['眼睛不是台阶眼'], ['还是圆眼'], ['眼睛仍然不对'], []] }) })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
     await drive(w, async () => (await draftOf(w, id)) !== undefined)
@@ -508,13 +558,27 @@ describe('image jobs', () => {
     w.images[0]!.busy = 999
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
+    const job = () => w.built.db.raw.prepare("SELECT state, error, retry_at FROM gen_jobs WHERE kind = 'image'").get() as { state: string; error: string | null; retry_at: number | null }
+    const settledBusy = (): boolean => job().state === 'queued' && (job().error ?? '').includes('busy') && (job().retry_at ?? 0) >= now
+    const settle = async (): Promise<void> => {
+      await until(async () => {
+        if (settledBusy()) return true
+        await w.built.genScheduler.tick()
+        await w.built.genScheduler.drain(5_000)
+        return settledBusy()
+      }, 15_000).catch(() => {
+        throw new Error(`busy 重排没落定：now=${now} job=${JSON.stringify(job())}`)
+      })
+    }
     await w.built.genScheduler.tick()
+    await settle()
+    const started = now
+    // Four busy rounds: 244s of virtual time, past the 120s offline limit.
     for (let step = 0; step < 4; step += 1) {
       now += 61_000
-      await w.built.genScheduler.tick()
-      await w.built.genScheduler.drain(5_000)
+      await settle()
     }
-    const job = () => w.built.db.raw.prepare("SELECT state, error FROM gen_jobs WHERE kind = 'image'").get() as { state: string; error: string | null }
+    expect(now - started).toBeGreaterThan(120_000)
     expect(job().state).toBe('queued')
     expect(job().error ?? '').toContain('busy')
     w.images[0]!.busy = 0
@@ -724,18 +788,134 @@ describe('output audit upstream', () => {
 
 
 
+function insertDesign(w: World, id: string, manifest: Record<string, unknown>): void {
+  w.built.db.raw.prepare("INSERT INTO item_definitions (id, kind, creator_id, operator_id, operator_since, edition_size, issued, content_hash, embedding, manifest, clips, showcase_pet, price, author_price, listed, status, version, created_at) VALUES (?, 'character', ?, ?, 0, NULL, 0, ?, NULL, ?, '[]', NULL, NULL, NULL, 0, 'active', 1, ?)").run(id, w.aliceId, w.aliceId, id, JSON.stringify({ name: id, description: '', attributes: {}, actions: [], styleVersion: null, model: null, aiGenerated: true, ...manifest }), Date.now())
+}
+
+const LIZARD = {
+  name: '编号蜥蜴',
+  description: '合成样例：金属小蜥蜴，头顶一个齿轮。',
+  appearance: { animal: 'a metal lizard with an angular head and jointed tail', colors: ['brushed silver with teal accents'], accessories: ['a small brass gear on its head'] },
+}
+const GHOST = {
+  name: '编号幽灵',
+  description: '合成样例：圆头小幽灵，歪戴黑帽子。',
+  appearance: { animal: 'a round ghost with a wavy hem', colors: ['pale lilac with violet shading'], accessories: ['a green leaf sprout and a black wizard hat'] },
+}
+const PENGUIN = {
+  name: '编号企鹅',
+  description: '合成样例：冰淇淋筒形状的企鹅。',
+  appearance: { animal: 'an ice-cream cone penguin body', colors: ['cream and chocolate'], accessories: ['a cherry on top'] },
+}
+
+function insertTransform(w: World, id: string, action: { name: string; motion: string; durationSec: number }, imageReason?: string): void {
+  w.built.db.raw.prepare("INSERT INTO item_definitions (id, kind, creator_id, operator_id, operator_since, edition_size, issued, content_hash, embedding, manifest, clips, showcase_pet, price, author_price, listed, status, version, created_at) VALUES (?, 'transform', ?, ?, 0, NULL, 0, ?, NULL, ?, '[]', NULL, NULL, NULL, 0, 'active', 1, ?)").run(id, w.aliceId, w.aliceId, id, JSON.stringify({ name: id, description: '合成样例', attributes: { animal: 'fox' }, actions: [action], styleVersion: null, model: null, aiGenerated: true, ...(imageReason ? { imageReason } : {}) }), Date.now())
+}
+
+const FOX = { animal: 'a friendly orange fox with a bushy tail', colors: ['bright orange fur'], accessories: ['a straw hat on the head'] }
+
 describe('duplicate designs', () => {
+  it('does not block different species, with and without colours', async () => {
+    const w = await world()
+    insertDesign(w, 'case-penguin', { name: '编号企鹅', description: '合成样例', attributes: { animal: PENGUIN.appearance.animal, colors: PENGUIN.appearance.colors.join('\n'), accessories: PENGUIN.appearance.accessories.join('\n') } })
+    const pipeline = w.built.mint.pipeline!
+    expect(await pipeline.similarOrders!('character', LIZARD, { userId: w.aliceId })).toEqual([])
+    expect(await pipeline.similarOrders!('character', GHOST, { userId: w.aliceId })).toEqual([])
+  })
+
+  it('lets the lizard order through at order time', async () => {
+    const w = await world()
+    insertDesign(w, 'case-penguin', { name: '编号企鹅', description: '合成样例', attributes: { animal: PENGUIN.appearance.animal, colors: PENGUIN.appearance.colors.join('\n'), accessories: PENGUIN.appearance.accessories.join('\n') } })
+    const collate = w.agent.collate
+    w.agent.collate = async (input) => {
+      const out = await collate(input)
+      out.appearance.animal = LIZARD.appearance.animal
+      out.appearance.colors = LIZARD.appearance.colors
+      out.appearance.accessories = LIZARD.appearance.accessories
+      return out
+    }
+    const opened = await call(w.built, 'POST', '/api/mint/orders', w.alice, { kind: 'character', request: { name: LIZARD.name, description: LIZARD.description } })
+    expect(opened.statusCode, opened.body).toBe(201)
+  })
+
+  it('lets the same species with a different colour through', async () => {
+    const w = await world()
+    insertDesign(w, 'case-fox', { name: '编号狐狸', description: '合成样例', attributes: { animal: FOX.animal, colors: 'pale pink fur', accessories: FOX.accessories.join('\n') } })
+    const ours = { description: '合成样例：橘色狐狸', appearance: { animal: FOX.animal, colors: ['bright orange fur'], accessories: FOX.accessories } }
+    expect(await w.built.mint.pipeline!.similarOrders!('character', ours, { userId: w.aliceId })).toEqual([])
+  })
+
+  it('lets the same colour on a different species through', async () => {
+    const w = await world()
+    insertDesign(w, 'case-wolf', { name: '编号狼', description: '合成样例', attributes: { animal: 'a friendly wolf with a bushy tail', colors: 'orange fur', accessories: 'straw hat' } })
+    const ours = { description: '合成样例：橘色狐狸', appearance: { animal: 'a friendly fox with a bushy tail', colors: ['orange fur'], accessories: ['straw hat'] } }
+    expect(await w.built.mint.pipeline!.similarOrders!('character', ours, { userId: w.aliceId })).toEqual([])
+  })
+
+  it('lets the same species and colour with another accessory through', async () => {
+    const w = await world()
+    insertDesign(w, 'case-fox-bow', { name: '编号狐狸', description: '合成样例', attributes: { animal: FOX.animal, colors: 'orange fur', accessories: 'a bow' } })
+    const ours = { description: '合成样例：橘色狐狸', appearance: { animal: FOX.animal, colors: ['orange fur'], accessories: ['a straw hat'] } }
+    expect(await w.built.mint.pipeline!.similarOrders!('character', ours, { userId: w.aliceId })).toEqual([])
+  })
+
+  it('blocks a real repeat through the fuzzy branch despite different Chinese wording', async () => {
+    const w = await world()
+    insertDesign(w, 'case-fox-repeat', { name: '编号重复', description: '合成样例', attributes: { animal: 'a friendly orange fox with a bushy tail and pointy face', colors: 'orange fur with a bright sheen', accessories: 'straw hat above the head' } })
+    const ours = { name: '新编号狐狸', description: '橘色狐狸戴草帽', appearance: { animal: 'a friendly orange fox with a bushy tail', colors: ['bright orange fur'], accessories: ['a straw hat on the head'] } }
+    const hits = await w.built.mint.pipeline!.similarOrders!('character', ours, { userId: w.aliceId })
+    expect(hits.map((row) => row.id)).toEqual(['case-fox-repeat'])
+  })
+
+  it('does not call a model while comparing designs', async () => {
+    const w = await world()
+    insertDesign(w, 'case-fox-repeat', { name: '编号重复', description: '合成样例', attributes: { animal: FOX.animal, colors: 'orange fur', accessories: 'straw hat' } })
+    const before = w.agent.usageSeen().length
+    await w.built.mint.pipeline!.similarOrders!('character', { appearance: { ...FOX, colors: ['orange fur'] } }, { userId: w.aliceId })
+    expect(w.agent.usageSeen()).toHaveLength(before)
+  })
+
+  it('lets a potion with a different duration through', async () => {
+    const w = await world()
+    insertTransform(w, 'potion-3s', { name: '跳', motion: 'The character jumps in place.', durationSec: 3 })
+    const ours = { appearance: { animal: 'fox', colors: [], accessories: [] }, actions: [{ name: '跳', motion: 'The character jumps in place.', durationSec: 6 }] }
+    expect(await w.built.mint.pipeline!.similarOrders!('transform', ours, { userId: w.aliceId })).toEqual([])
+  })
+
+  it('lets a different head motion through at the same duration', async () => {
+    const w = await world()
+    insertTransform(w, 'potion-shake', { name: '摇头', motion: 'The character gently shakes its head.', durationSec: 3 })
+    const ours = { appearance: { animal: 'fox', colors: [], accessories: [] }, actions: [{ name: '点头', motion: 'The character gently nods its head.', durationSec: 3 }] }
+    expect(await w.built.mint.pipeline!.similarOrders!('transform', ours, { userId: w.aliceId })).toEqual([])
+  })
+
+  it('blocks the same effect through the fuzzy branch', async () => {
+    const w = await world()
+    insertTransform(w, 'potion-jump', { name: '跳', motion: 'The character jumps up.', durationSec: 3 })
+    const ours = { description: '原地跳一下', appearance: { animal: 'fox', colors: [], accessories: [] }, actions: [{ name: '跳', motion: 'The character jumps in place.', durationSec: 3 }] }
+    const hits = await w.built.mint.pipeline!.similarOrders!('transform', ours, { userId: w.aliceId })
+    expect(hits.map((row) => row.id)).toEqual(['potion-jump'])
+  })
+
+  it('keeps a pure motion potion apart from one that changes the look', async () => {
+    const w = await world()
+    insertTransform(w, 'potion-look', { name: '换装跳', motion: 'The character jumps in place.', durationSec: 3 }, '换一身衣服')
+    const ours = { appearance: { animal: 'fox', colors: [], accessories: [] }, actions: [{ name: '跳', motion: 'The character jumps in place.', durationSec: 3 }] }
+    expect(await w.built.mint.pipeline!.similarOrders!('transform', ours, { userId: w.aliceId })).toEqual([])
+  })
+
   it('blocks a character with identical slots before any point moves', async () => {
     const w = await world()
     const first = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${first}/drafts`, w.alice)
-    await drive(w, async () => (await draftOf(w, first)) !== undefined)
-    const draft = (await draftOf(w, first))!
-    await call(w.built, 'POST', `/api/mint/orders/${first}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
+    const draft = await settledDraft(w, first)
+    const confirmed = await call(w.built, 'POST', `/api/mint/orders/${first}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
+    expect(confirmed.statusCode, confirmed.body).toBe(200)
     const before = await balance(w.built, w.aliceId)
     const again = await call(w.built, 'POST', '/api/mint/orders', w.alice, { kind: 'character', request: { name: '另一只狐狸', description: '同样的狐狸' } })
     expect(again.statusCode).toBe(409)
     expect(errorCode(again)).toBe('similar_exists')
+    expect((again.json().error as { message: string }).message).toContain('团子')
     expect((again.json().error as { similar: { id: string; portrait: string }[] }).similar[0]!.portrait).toContain('/api/mint/media/')
     expect((again.json().error as { tips: string[] }).tips.length).toBeGreaterThan(0)
     expect(await balance(w.built, w.aliceId)).toBe(before)
@@ -747,8 +927,7 @@ describe('duplicate designs', () => {
       const opened = await call(w.built, 'POST', '/api/mint/orders', w.alice, { kind: 'transform', basePetId: w.petId, request: { name: '眨眼', actions: [{ name: '眨眼', durationSec: 3 }] } })
       const order = opened.json().order as { id: string }
       await call(w.built, 'POST', `/api/mint/orders/${order.id}/drafts`, w.alice)
-      await drive(w, async () => (await draftOf(w, order.id)) !== undefined)
-      const draft = (await draftOf(w, order.id))!
+      const draft = await settledDraft(w, order.id)
       return ((await call(w.built, 'POST', `/api/mint/orders/${order.id}/confirm`, w.alice, { draftId: draft.id, name: '团子' })).json().item as { id: string }).id
     })()
     const again = await call(w.built, 'POST', '/api/mint/orders', w.alice, { kind: 'transform', basePetId: w.petId, request: { name: '眨眼二', actions: [{ name: '眨眼', durationSec: 3 }] } })
@@ -762,8 +941,7 @@ describe('duplicate designs', () => {
     const w = await world({ agent })
     const first = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${first}/drafts`, w.alice)
-    await drive(w, async () => (await draftOf(w, first)) !== undefined)
-    const draft = (await draftOf(w, first))!
+    const draft = await settledDraft(w, first)
     await call(w.built, 'POST', `/api/mint/orders/${first}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
     const collate = agent.collate
     agent.collate = async (input) => {
@@ -775,33 +953,32 @@ describe('duplicate designs', () => {
     expect(again.statusCode, again.body).toBe(201)
   })
 
-  it('keeps a draft whose portrait is too close and does not count it', async () => {
+  it('opens a changed colour and counts the attempt', async () => {
     const agent = fakeAgent()
     const w = await world({ agent })
     const first = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${first}/drafts`, w.alice)
-    await drive(w, async () => (await draftOf(w, first)) !== undefined)
-    const draft = (await draftOf(w, first))!
-    await call(w.built, 'POST', `/api/mint/orders/${first}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
+    const draft = await settledDraft(w, first)
+    const confirmed = await call(w.built, 'POST', `/api/mint/orders/${first}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
+    expect(confirmed.statusCode, confirmed.body).toBe(200)
     const collate = agent.collate
     agent.collate = async (input) => {
       const out = await collate(input)
       out.appearance.colors = ['black fur']
       return out
     }
-    agent.similarPortrait = true
     const balanceBefore = await balance(w.built, w.aliceId)
     const opened = await call(w.built, 'POST', '/api/mint/orders', w.alice, { kind: 'character', request: { name: '黑狐狸', description: '黑狐狸' } })
+    expect(opened.statusCode, opened.body).toBe(201)
     const order = opened.json().order as { id: string }
     await call(w.built, 'POST', `/api/mint/orders/${order.id}/drafts`, w.alice)
-    await drive(w, async () => (await draftOf(w, order.id)) !== undefined)
-    const similar = (await draftOf(w, order.id))!
-    expect(similar.similarTo?.length).toBeGreaterThan(0)
+    const similar = await settledDraft(w, order.id)
+    expect(similar.check?.ok, JSON.stringify(similar.check)).toBe(true)
+    expect(similar.similarTo?.length).toBe(0)
     const row = (await call(w.built, 'GET', `/api/mint/orders/${order.id}`, w.alice)).json().order as { attempts: number }
     expect(row.attempts).toBe(1)
-    const refused = await call(w.built, 'POST', `/api/mint/orders/${order.id}/confirm`, w.alice, { draftId: similar.id, name: '团子' })
-    expect(refused.statusCode).toBe(409)
-    expect(errorCode(refused)).toBe('similar_exists')
+    const confirmedLater = await call(w.built, 'POST', `/api/mint/orders/${order.id}/confirm`, w.alice, { draftId: similar.id, name: '黑团子' })
+    expect(confirmedLater.statusCode, confirmedLater.body).toBe(200)
     // No vouchers anymore: the live order keeps its point hold until abandoned.
     expect(await balance(w.built, w.aliceId)).toBe(balanceBefore - 20)
   })
@@ -811,8 +988,7 @@ describe('duplicate designs', () => {
     const w = await world({ agent })
     const first = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${first}/drafts`, w.alice)
-    await drive(w, async () => (await draftOf(w, first)) !== undefined)
-    const draft = (await draftOf(w, first))!
+    const draft = await settledDraft(w, first)
     await call(w.built, 'POST', `/api/mint/orders/${first}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
     const collate = agent.collate
     agent.collate = async (input) => {
@@ -820,7 +996,7 @@ describe('duplicate designs', () => {
       out.appearance.colors = ['black fur']
       return out
     }
-    agent.sameDesign = async () => {
+    w.built.mint.pipeline!.similarOrders = async () => {
       throw new Error('empty reply')
     }
     const response = await call(w.built, 'POST', '/api/mint/orders', w.alice, { kind: 'character', request: { name: '另一只', description: '另一只' } })
@@ -839,7 +1015,7 @@ describe('clip reuse', () => {
   }
 
   async function potionFor(w: Awaited<ReturnType<typeof world>>, itemId: string): Promise<string> {
-    await call(w.built, 'POST', `/api/mint/items/${itemId}/list`, w.alice, { price: 9 })
+    await call(w.built, 'POST', `/api/mint/items/${itemId}/list`, w.alice, { authorPrice: 9 })
     const bought = await call(w.built, 'POST', `/api/mint/items/${itemId}/buy`, w.alice)
     if (bought.statusCode < 300) return (bought.json().potion as { id: string }).id
     // Official roles are no longer sold directly; this test only needs the asset.
@@ -866,6 +1042,16 @@ describe('clip reuse', () => {
     return (confirmed.json().item as { id: string }).id
   }
 
+  it('keeps the official round-head prompt when an official pet drinks', async () => {
+    const w = await world()
+    const item = await transformOn(w)
+    const potion = await potionFor(w, item)
+    w.backends[0]!.submitted.length = 0
+    expect((await call(w.built, 'POST', `/api/mint/potions/${potion}/drink`, w.alice, { petId: w.petId })).statusCode).toBe(202)
+    await drive(w, () => w.backends[0]!.submitted.length === 1)
+    expect(w.backends[0]!.submitted[0]!.prompt).toContain('one round plush head')
+  })
+
   it('submits one job for two pets of the same character and hangs the second on it', async () => {
     const w = await world()
     w.backends[0]!.holdPolls = 1
@@ -883,6 +1069,38 @@ describe('clip reuse', () => {
       return live(w.petId) && live(other)
     })
     expect(w.backends[0]!.submitted).toHaveLength(1)
+  })
+
+  it('keeps each pet own cover when two characters use the same transform', async () => {
+    const w = await world({ characters: ['cat', 'puppy'] })
+    const puppy = addPet(w, '旺财', 'puppy')
+    const item = await transformOn(w)
+    w.built.db.raw.prepare("UPDATE item_definitions SET creator_id = ? WHERE id = ?").run(w.aliceId, item)
+    const itemPortrait = ((await call(w.built, 'GET', `/api/mint/items/${item}`, w.alice)).json().item as { portrait: string }).portrait
+    const first = await potionFor(w, item)
+    const firstDrink = await call(w.built, 'POST', `/api/mint/potions/${first}/drink`, w.alice, { petId: w.petId })
+    expect(firstDrink.statusCode).toBe(202)
+    expect((firstDrink.json().pet as { id: string }).id).toBe(w.petId)
+    await drive(w, () => (w.built.db.raw.prepare('SELECT COUNT(*) AS n FROM pet_transforms WHERE pet_id = ? AND potion_id IS NOT NULL').get(w.petId) as { n: number }).n === 1)
+    const second = await potionFor(w, item)
+    const secondDrink = await call(w.built, 'POST', `/api/mint/potions/${second}/drink`, w.alice, { petId: puppy })
+    expect(secondDrink.statusCode).toBe(202)
+    expect((secondDrink.json().pet as { id: string }).id).toBe(puppy)
+    await drive(w, () => (w.built.db.raw.prepare('SELECT COUNT(*) AS n FROM pet_transforms WHERE pet_id = ? AND potion_id IS NOT NULL').get(puppy) as { n: number }).n === 1)
+
+    const tails = await call(w.built, 'GET', '/api/mint/pets', w.alice)
+    const pets = tails.json().pets as { id: string; unlocked: { clips: { poster: string }[] }[] }[]
+    const covers: string[] = []
+    for (const id of [w.petId, puppy]) {
+      const row = w.built.db.raw.prepare('SELECT clips FROM pet_transforms WHERE pet_id = ?').get(id) as { clips: string } | undefined
+      expect(row, id).toBeTruthy()
+      const cover = (JSON.parse(row!.clips) as { coverFileId: string }[])[0]!.coverFileId
+      const poster = pets.find((pet) => pet.id === id)!.unlocked[0]!.clips[0]!.poster
+      expect(poster).toBe(`/api/mint/media/${cover}`)
+      expect(poster).not.toBe(itemPortrait)
+      covers.push(poster)
+    }
+    expect(covers[0]).not.toBe(covers[1])
   })
 
   it('does not reuse across characters and keeps failed clips out of the table', async () => {
@@ -940,34 +1158,71 @@ describe('clip reuse', () => {
 
   it('reuses a shared clip silently on another head', async () => {
     const w = await world({ audio: true, characters: ['cat', 'puppy'] })
+    const stripCover = (petId: string): void => {
+      const row = w.built.db.raw.prepare('SELECT clips FROM pet_transforms WHERE pet_id = ?').get(petId) as { clips: string }
+      const clips = JSON.parse(row.clips) as Record<string, unknown>[]
+      for (const clip of clips) { delete clip.coverFileId; delete clip.coverUrl; delete clip.poster }
+      w.built.db.raw.prepare('UPDATE pet_transforms SET clips = ? WHERE pet_id = ?').run(JSON.stringify(clips), petId)
+    }
     const item = await transformOn(w)
     const detail = await call(w.built, 'GET', `/api/mint/items/${item}`, w.alice)
-    const shown = detail.json().item as { clips: { fileId: string }[] }
+    const shown = detail.json().item as { portrait: string; clips: { fileId: string }[] }
+    const itemPortrait = shown.portrait
     expect(streamsOf(pathOf(w, shown.clips[0]!.fileId))).not.toContain('audio')
 
     const first = await potionFor(w, item)
     const drunk = await call(w.built, 'POST', `/api/mint/potions/${first}/drink`, w.alice, { petId: w.petId })
     expect(drunk.statusCode, drunk.body).toBe(202)
     await drive(w, () => (w.built.db.raw.prepare("SELECT COUNT(*) AS n FROM clip_reuse WHERE status = 'ready'").get() as { n: number }).n === 1)
-    const own = (await call(w.built, 'GET', '/api/mint/pets', w.alice)).json().pets as { id: string; unlocked: { clips: { fileId: string }[] }[] }[]
-    expect(streamsOf(pathOf(w, own.find((pet) => pet.id === w.petId)!.unlocked[0]!.clips[0]!.fileId))).not.toContain('audio')
+    stripCover(w.petId)
+    const own = (await call(w.built, 'GET', '/api/mint/pets', w.alice)).json().pets as { id: string; portrait: string; unlocked: { clips: { fileId: string; poster: string }[] }[] }[]
+    const cat = own.find((pet) => pet.id === w.petId)!
+    expect(streamsOf(pathOf(w, cat.unlocked[0]!.clips[0]!.fileId))).not.toContain('audio')
+    expect(cat.unlocked[0]!.clips[0]!.poster).toBe(cat.portrait)
+    expect(cat.unlocked[0]!.clips[0]!.poster).not.toBe(itemPortrait)
 
     const puppy = addPet(w, '旺财', 'puppy')
     // Shared showcase reuse only bridges official potions across heads.
     w.built.db.raw.prepare("UPDATE item_definitions SET creator_id = 'platform' WHERE id = ?").run(item)
     const second = await potionFor(w, item)
     expect((await call(w.built, 'POST', `/api/mint/potions/${second}/drink`, w.alice, { petId: puppy })).statusCode).toBe(202)
-    const others = (await call(w.built, 'GET', '/api/mint/pets', w.alice)).json().pets as { id: string; unlocked: { clips: { fileId: string }[] }[] }[]
-    const shared = others.find((pet) => pet.id === puppy)!.unlocked[0]!.clips[0]!
-    expect(streamsOf(pathOf(w, shared.fileId))).not.toContain('audio')
+    await drive(w, () => (w.built.db.raw.prepare('SELECT COUNT(*) AS n FROM pet_transforms WHERE pet_id = ?').get(puppy) as { n: number }).n === 1)
+    stripCover(puppy)
+    const others = (await call(w.built, 'GET', '/api/mint/pets', w.alice)).json().pets as { id: string; portrait: string; unlocked: { clips: { fileId: string; poster: string }[] }[] }[]
+    const shared = others.find((pet) => pet.id === puppy)!
+    expect(streamsOf(pathOf(w, shared.unlocked[0]!.clips[0]!.fileId))).not.toContain('audio')
+    expect(shared.unlocked[0]!.clips[0]!.poster).toBe(shared.portrait)
+    expect(shared.unlocked[0]!.clips[0]!.poster).not.toBe(itemPortrait)
+    expect(shared.unlocked[0]!.clips[0]!.poster).not.toBe(cat.unlocked[0]!.clips[0]!.poster)
+  }, 60_000)
+
+  it('uses the drinker portrait for an official clip without a stored cover', async () => {
+    const w = await world({ audio: true, characters: ['cat', 'puppy'] })
+    const item = await transformOn(w)
+    const puppy = addPet(w, '旺财', 'puppy')
+    w.built.db.raw.prepare("UPDATE item_definitions SET creator_id = 'platform' WHERE id = ?").run(item)
+    const potion = await potionFor(w, item)
+    expect((await call(w.built, 'POST', `/api/mint/potions/${potion}/drink`, w.alice, { petId: puppy })).statusCode).toBe(202)
+    await drive(w, () => (w.built.db.raw.prepare('SELECT COUNT(*) AS n FROM pet_transforms WHERE pet_id = ?').get(puppy) as { n: number }).n === 1)
+    const saved = w.built.db.raw.prepare('SELECT clips FROM pet_transforms WHERE pet_id = ?').get(puppy) as { clips: string }
+    const clips = JSON.parse(saved.clips) as Record<string, unknown>[]
+    for (const clip of clips) {
+      delete clip.coverFileId
+      delete clip.coverUrl
+      delete clip.poster
+    }
+    w.built.db.raw.prepare('UPDATE pet_transforms SET clips = ? WHERE pet_id = ?').run(JSON.stringify(clips), puppy)
+    const shown = (await call(w.built, 'GET', '/api/mint/pets', w.alice)).json().pets as { id: string; portrait: string; unlocked: { clips: { poster: string }[] }[] }[]
+    const own = shown.find((pet) => pet.id === puppy)!
+    expect(own.unlocked[0]!.clips[0]!.poster).toBe(own.portrait)
   }, 60_000)
 })
 
 describe('silent delivery', () => {
   it('strips the model audio from every delivered clip and preview', async () => {
     const w = await world({ audio: true })
-    const made = await mintItem(w.built, w.alice, 'transform', { basePetId: w.petId, actions: [{ name: '汪', durationSec: 3 }] })
-    const once = (await call(w.built, 'GET', `/api/mint/items/${made.itemId}`, w.alice)).json().item as {
+    const made = await mintItem(w.built, w.alice, "transform", { basePetId: w.petId, actions: [{ name: "汪", durationSec: 3 }] })
+    const once = (await call(w.built, "GET", `/api/mint/items/${made.itemId}`, w.alice)).json().item as {
       clips: { fileId: string }[]
     }
     for (const file of [once.clips[0]!.fileId, previewOf(w, once.clips[0]!.fileId)]) {
@@ -976,12 +1231,12 @@ describe('silent delivery', () => {
       expect(streams).not.toContain('audio')
     }
 
-    const character = await mintItem(w.built, w.alice, 'character', { name: '有声猫' })
-    const idle = (await call(w.built, 'GET', `/api/mint/items/${character.itemId}`, w.alice)).json().item as {
+    const character = await mintItem(w.built, w.alice, "character", { name: "有声猫" })
+    const idle = (await call(w.built, "GET", `/api/mint/items/${character.itemId}`, w.alice)).json().item as {
       clips: { name: string; fileId: string }[]
     }
     const idleState = idle.clips.find((clip) => clip.name === 'idle.mp4')!
-    for (const file of [idleState.fileId, previewOf(w, idleState.fileId)]) expect(streamsOf(pathOf(w, file))).not.toContain('audio')
+    for (const file of [idleState.fileId, previewOf(w, idleState.fileId)]) expect(streamsOf(pathOf(w, file))).not.toContain("audio")
 
     await drive(w, () => {
       const row = w.built.db.raw.prepare('SELECT clips FROM item_definitions WHERE id = ?').get(character.itemId) as { clips: string }
@@ -1033,7 +1288,7 @@ describe('turnaround sheet', () => {
 
   it('drops a turnaround that keeps failing its audit', async () => {
     const agent = fakeAgent()
-    agent.turnaroundIssues.push(['背面多了一条尾巴'], ['还是多了一条尾巴'], ['又一次'], ['再一次'])
+    agent.turnaroundIssues.push(['背面的眼睛是圆的'], ['眼睛还是圆眼'], ['眼睛又一次不对'], ['眼睛再一次不对'])
     const w = await world({ agent })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)

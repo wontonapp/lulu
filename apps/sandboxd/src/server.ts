@@ -1,12 +1,9 @@
-import { randomUUID } from 'node:crypto'
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import type {
   AcquireRequest,
-  AcquireResponse,
   ErrorBody,
   ExecResult,
   ExecStreamEvent,
@@ -19,7 +16,6 @@ import type {
   Tier,
 } from '@atelier/sandbox'
 import websocket from '@fastify/websocket'
-import { createLimit, LimitBusy } from '@cellar/shared'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import { WebSocket } from 'ws'
 
@@ -27,7 +23,6 @@ import type { SandboxdConfig } from './config.js'
 import { DockerBox } from './docker.js'
 import { ExecCancelled, type ExecHandle } from './exec.js'
 import { classify } from './l0.js'
-import { cleanLogs, convertible, OfficeError, PROFILE_XCU, readProduced, readProducedText } from './office.js'
 import { prometheus } from './metrics.js'
 import { CapacityError, NotFoundError, Pool } from './pool.js'
 
@@ -54,14 +49,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.register(websocket)
 
+  const keyDigest = createHash('sha256').update(config.key).digest()
+  const same = (candidate: string | undefined): boolean =>
+    candidate !== undefined && candidate !== '' && timingSafeEqual(createHash('sha256').update(candidate).digest(), keyDigest)
+
   app.addHook('onRequest', async (request, reply) => {
-    // Health and the office converter stay open on loopback; browser routes
-    // need the key because the page CDP itself carries no headers.
-    if (request.url.startsWith('/healthz') || request.url.startsWith('/office/convert')) return
-    const key = request.headers['x-sandbox-key']
+    // Only the probe stays open; everything else needs the key, including
+    // browser routes because the page CDP itself carries no headers.
+    if (request.url === '/healthz' || request.url.startsWith('/healthz?')) return
+    const raw = request.headers['x-sandbox-key']
+    const key = Array.isArray(raw) ? raw[0] : raw
     const auth = request.headers.authorization
     const bearer = auth?.startsWith('Bearer ') ? auth.slice(7) : undefined
-    if (key !== config.key && bearer !== config.key) {
+    if (!same(key) && !same(bearer)) {
       return fail('unauthorized', 'bad or missing x-sandbox-key', 401, reply)
     }
   })
@@ -167,115 +167,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return mapError(error, reply)
     }
   })
-
-  // Office preview: the API has no Docker socket any more, so it hands us one
-  // file and gets a PDF or text back. The converter runs in a throwaway gVisor
-  // container with no network and only this file mounted read-only. Two run at
-  // a time; the rest wait briefly and are refused once the queue is full.
-  const officeLimit = createLimit(2, 8, 15_000)
-  app.post<{ Querystring: { name?: string; to?: string } }>(
-    '/office/convert',
-    { bodyLimit: 64 * 1024 * 1024 },
-    async (request, reply) => {
-      const raw = request.body
-      if (!Buffer.isBuffer(raw) || raw.length === 0) return fail('invalid_input', 'empty office file', 400, reply)
-      const ext = path.extname(String(request.query.name ?? '')).toLowerCase()
-      if (ext === '' || !convertible(`x${ext}`)) return fail('invalid_input', 'unsupported file extension', 400, reply)
-      const toText = request.query.to === 'txt'
-      try {
-        const result = await officeLimit(() => convert(raw, ext, toText, reply))
-        if (result.text !== undefined) return reply.header('content-type', 'text/plain; charset=utf-8').send(result.text)
-        return reply.header('content-type', 'application/pdf').header('content-length', result.pdf!.length).send(result.pdf)
-      } catch (error) {
-        if (error instanceof LimitBusy) return fail('busy', 'office preview busy', 503, reply)
-        if (error instanceof OfficeError) return fail(error.code, error.message, error.code === 'unopenable' ? 422 : error.code === 'timeout' ? 504 : 502, reply)
-        return fail('internal', error instanceof Error ? error.message : String(error), 502, reply)
-      }
-    },
-  )
-
-  async function convert(
-    raw: Buffer,
-    ext: string,
-    toText: boolean,
-    reply: FastifyReply,
-  ): Promise<{ pdf?: Buffer; text?: string }> {
-    const dir = await mkdtemp(path.join(tmpdir(), 'office-'))
-    const inputDir = path.join(dir, 'in')
-    const outputDir = path.join(dir, 'out')
-    let container: Awaited<ReturnType<typeof docker.raw.createContainer>> | undefined
-    let closed = false
-    // A client that goes away must not keep a converter slot for 90 s.
-    reply.raw.once('close', () => {
-      if (closed || reply.raw.writableFinished) return
-      closed = true
-      void container?.kill().catch(() => undefined)
-    })
-    try {
-      // 0700 on the parent keeps other host users out even though the mounted
-      // children need 0755/0777 for the container's uid.
-      await chmod(dir, 0o700)
-      const { mkdir } = await import('node:fs/promises')
-      await Promise.all([mkdir(inputDir), mkdir(outputDir)])
-      await Promise.all([chmod(inputDir, 0o755), chmod(outputDir, 0o777)])
-      const profileDir = path.join(dir, 'profile')
-      await mkdir(profileDir)
-      await chmod(profileDir, 0o777)
-      await writeFile(path.join(profileDir, 'registrymodifications.xcu'), PROFILE_XCU, { mode: 0o644 })
-      const input = path.join(inputDir, `source${ext}`)
-      await writeFile(input, raw, { mode: 0o644 })
-      const filter = toText ? (/^\.(xlsx?|ods)$/.test(ext) ? 'csv:Text - txt - csv (StarCalc):44,34,76' : 'txt:Text') : 'pdf'
-      container = await docker.raw.createContainer({
-        Image: config.image,
-        Cmd: [
-          'soffice', '--headless', '--norestore', '--nolockcheck', '--nodefault',
-          '-env:UserInstallation=file:///profile',
-          '--convert-to', filter, '--outdir', '/out', `/in/${path.basename(input)}`,
-        ],
-        User: `${config.sandboxUid}:${config.sandboxUid}`,
-        HostConfig: {
-          Runtime: config.runtimes.L1,
-          NetworkMode: 'none',
-          ReadonlyRootfs: true,
-          Tmpfs: { '/tmp': 'rw,size=256m,mode=1777' },
-          Binds: [`${inputDir}:/in:ro`, `${outputDir}:/out:rw`, `${profileDir}:/profile:rw`],
-          Memory: 1024 * 1024 * 1024,
-          NanoCpus: 1_000_000_000,
-          PidsLimit: 256,
-          CapDrop: ['ALL'],
-          SecurityOpt: ['no-new-privileges'],
-        },
-      })
-      await container.start()
-      const result = await Promise.race([
-        container.wait() as Promise<{ StatusCode?: number }>,
-        new Promise<{ StatusCode: number }>((resolve) => setTimeout(() => resolve({ StatusCode: -1 }), 90_000)),
-      ])
-      const timedOut = result.StatusCode === -1
-      if (timedOut) await container.kill().catch(() => undefined)
-      const produced = path.join(outputDir, toText ? `source.${/^\.(xlsx?|ods)$/.test(ext) ? 'csv' : 'txt'}` : 'source.pdf')
-      const name = path.basename(produced)
-      if (result.StatusCode !== 0 || timedOut) {
-        const logs = Buffer.from(await container.logs({ stdout: true, stderr: true }).catch(() => Buffer.alloc(0)))
-        if (timedOut) throw new OfficeError('timeout', 'conversion timed out')
-        throw new OfficeError('internal', cleanLogs(logs, dir).slice(-800) || `soffice exit ${result.StatusCode}`)
-      }
-      try {
-        if (toText) return { text: await readProducedText(outputDir, name) }
-        return { pdf: await readProduced(outputDir, name) }
-      } catch (error) {
-        // Status 0 but no usable file: usually an encrypted or corrupt document;
-        // LibreOffice prints its reason and still exits 0.
-        const logs = Buffer.from(await container.logs({ stdout: true, stderr: true }).catch(() => Buffer.alloc(0)))
-        const reason = cleanLogs(logs, dir)
-        throw new OfficeError('unopenable', reason ? `这个文件打不开：${reason.slice(-500)}` : '这个文件打不开，可能是坏了或者加了密码')
-      }
-    } finally {
-      closed = true
-      await container?.remove({ force: true }).catch(() => undefined)
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
-    }
-  }
 
   app.post<{ Body: ResizeRequest }>('/resize', async (request, reply) => {
     try {
@@ -431,7 +322,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return { ok: true }
   })
 
-  app.post('/egress/reload', async () => ({ ok: await pool.reloadEgress() }))
+  app.post('/egress/reload', async (_request, reply) => {
+    const ok = await pool.reloadEgress()
+    if (!ok) return reply.code(502).send({ ok: false, error: 'squid rejected the ACLs' })
+    return { ok: true }
+  })
 
   app.post<{ Body: { callId: string } }>('/cancel', async (request, reply) => {
     const controller = calls.get(request.body.callId)

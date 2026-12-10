@@ -39,7 +39,7 @@ export function SandboxFrame({
 }
 
 /** Pick mode and the probe that tells whether the page loaded its picker. */
-export function usePickBridge(frameRef: RefObject<HTMLIFrameElement | null>, url: string, onPick?: (pick: PreviewPick) => void) {
+export function usePickBridge(frameRef: RefObject<HTMLIFrameElement | null>, url: string, pageId: string | undefined, onPick?: (pick: PreviewPick) => void) {
   const [picking, setPicking] = useState(false)
   const [support, setSupport] = useState<Support>('unknown')
   const [note, setNote] = useState<string | null>(null)
@@ -70,9 +70,10 @@ export function usePickBridge(frameRef: RefObject<HTMLIFrameElement | null>, url
       }
       if (data.type !== 'zing:picked' || !pickingRef.current) return
       const pick = parsePick(data.pick)
+      if (pick && pageId) pick.pageId = pageId
       setPicking(false)
       if (!pick) {
-        setNote('选中的元素读不出来，再选一次')
+        setNote('没选上这块内容，再选一次')
         return
       }
       setNote(null)
@@ -112,7 +113,7 @@ export function usePickBridge(frameRef: RefObject<HTMLIFrameElement | null>, url
       return
     }
     if (support !== 'yes') {
-      setNote('这个页面不支持选取（脚本被页面自己的 CSP 挡住了）')
+      setNote('这个网页暂不支持点选')
       return
     }
     setNote(null)

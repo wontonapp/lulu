@@ -13,7 +13,7 @@ self.addEventListener('push', (event) => {
         icon: '/icon-192.png',
         badge: '/favicon-32.png',
         tag: data.tag || undefined,
-        data: { url: data.url || '/' },
+        data: { url: data.url || '/notifications' },
       })
     })(),
   )
@@ -21,7 +21,7 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const target = event.notification.data?.url || '/'
+  const target = event.notification.data?.url || '/notifications'
   event.waitUntil(
     (async () => {
       const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })

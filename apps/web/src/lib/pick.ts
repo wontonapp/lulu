@@ -3,6 +3,7 @@
  * field is bounded here before it reaches React, the composer or the Agent.
  */
 export interface PreviewPick {
+  pageId: string
   path: string
   selector: string
   tag: string
@@ -36,7 +37,9 @@ export function parsePick(raw: unknown): PreviewPick | null {
   const classes = Array.isArray(value.classes)
     ? value.classes.filter((item): item is string => typeof item === 'string').slice(0, 20).map((item) => item.slice(0, 80))
     : []
+  const pageId = text(value.pageId, 64)
   return {
+    pageId,
     path: text(value.path, 300),
     selector: text(value.selector, 500),
     tag,
@@ -99,6 +102,7 @@ function parseBlock(body: string): PreviewPick[] {
     const path = /页面：([^\n]*)/.exec(chunk)?.[1] ?? ''
     const label = /文字：([^\n]*)/.exec(chunk)?.[1] ?? ''
     picks.push({
+      pageId: '',
       path,
       selector,
       tag: tag.toLowerCase(),

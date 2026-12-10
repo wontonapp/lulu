@@ -5,7 +5,7 @@ import type { CobuildRole } from '@cellar/shared'
 import type { ApiConfig } from '../config.js'
 import type { Db } from '../db.js'
 import { ModelError } from '../models/types.js'
-import type { ModelService, ResolvedModel } from '../models/service.js'
+import { gatewayFetch, type ModelService, type ResolvedModel } from '../models/service.js'
 import type { ModelStore } from '../models/store.js'
 
 export interface OfficialSnapshot {
@@ -39,18 +39,18 @@ export class OfficialModels {
     this.#store = deps.store
   }
 
-  roles(): (RoleRow & { providerName: string })[] {
+  async roles(): Promise<(RoleRow & { providerName: string })[]> {
     const rows = this.#db.raw.prepare('SELECT * FROM cobuild_models').all() as unknown as RoleRow[]
-    return rows.map((row) => {
-      const provider = row.provider_id ? this.#db.raw.prepare('SELECT name FROM model_providers WHERE id = ?').get(row.provider_id) as { name: string } | undefined : undefined
+    return Promise.all(rows.map(async (row) => {
+      const provider = row.provider_id ? await this.#models.provider('platform', row.provider_id) : undefined
       return { ...row, providerName: provider?.name ?? '' }
-    })
+    }))
   }
 
   /** Freeze the role choice; a later admin change only affects new sessions. */
   snapshot(role: CobuildRole): OfficialSnapshot {
     const row = this.#db.raw.prepare('SELECT * FROM cobuild_models WHERE role = ?').get(role) as unknown as RoleRow | undefined
-    if (row?.provider_id && row.model) {
+    if (this.#models.enabled && row?.provider_id && row.model) {
       return {
         kind: 'provider',
         providerId: row.provider_id,
@@ -70,13 +70,12 @@ export class OfficialModels {
   }
 
   resolve(snapshot: OfficialSnapshot): { model: ResolvedModel; providerName: string } {
-    if (snapshot.kind === 'provider') {
-      const provider = this.#store.raw('platform', snapshot.providerId!)
-      return { model: this.#models.resolvePlatform({ providerId: snapshot.providerId!, model: snapshot.model, contextWindow: snapshot.contextWindow, maxOutput: snapshot.maxOutput }), providerName: provider?.name ?? '' }
+    if (snapshot.kind === 'provider' && this.#models.enabled) {
+      return { model: this.#models.resolvePlatform({ providerId: snapshot.providerId!, model: snapshot.model, contextWindow: snapshot.contextWindow, maxOutput: snapshot.maxOutput }), providerName: snapshot.providerId ?? '' }
     }
     if (!this.#config.modelApiKey) throw new ModelError('key_invalid', '平台默认模型没有 key')
     return {
-      model: { source: 'own', platform: true, baseUrl: this.#config.modelBaseUrl, key: this.#config.modelApiKey, model: snapshot.model, contextWindow: snapshot.contextWindow, maxOutput: snapshot.maxOutput, fetch: fetch },
+      model: { source: 'own', platform: true, baseUrl: this.#config.modelBaseUrl, key: this.#config.modelApiKey, model: this.#config.modelName, contextWindow: this.#config.modelContextWindow, maxOutput: this.#config.modelMaxOutputTokens, fetch: gatewayFetch },
       providerName: '平台默认',
     }
   }
@@ -89,11 +88,11 @@ export class OfficialModels {
     return id
   }
 
-  save(role: CobuildRole, input: { providerId?: unknown; model?: unknown; contextWindow?: unknown; maxOutput?: unknown; supportsVision?: unknown }, adminId: string): void {
+  async save(role: CobuildRole, input: { providerId?: unknown; model?: unknown; contextWindow?: unknown; maxOutput?: unknown; supportsVision?: unknown }, adminId: string): Promise<void> {
     const providerId = typeof input.providerId === 'string' ? input.providerId : ''
     const model = typeof input.model === 'string' ? input.model.trim() : ''
     if (!providerId || !model) throw new ModelError('upstream_error', '要选服务商和模型')
-    if (!this.#store.raw('platform', providerId)) throw new ModelError('upstream_error', '没有这个平台服务商')
+    if (!(await this.#models.provider('platform', providerId))) throw new ModelError('upstream_error', '没有这个平台服务商')
     const contextWindow = Number(input.contextWindow)
     const maxOutput = Number(input.maxOutput)
     if (!Number.isFinite(contextWindow) || contextWindow < 2_000) throw new ModelError('upstream_error', '上下文窗口至少 2000')
@@ -104,10 +103,10 @@ export class OfficialModels {
       .run(role, providerId, model, Math.round(contextWindow), Math.round(maxOutput), input.supportsVision === true ? 1 : 0, adminId, Date.now())
   }
 
-  removeProvider(id: string): void {
+  async removeProvider(id: string): Promise<void> {
     const used = this.#db.raw.prepare('SELECT role FROM cobuild_models WHERE provider_id = ?').get(id) as { role: string } | undefined
     if (used) throw new ModelError('upstream_error', `「${used.role}」还在用这个服务商`)
-    if (!this.#store.remove('platform', id)) throw new ModelError('upstream_error', '没有这个平台服务商')
+    if (!(await this.#models.remove('platform', id))) throw new ModelError('upstream_error', '没有这个平台服务商')
   }
 
   createProvider(input: { name?: unknown; baseUrl?: unknown; key?: unknown }): Promise<unknown> {

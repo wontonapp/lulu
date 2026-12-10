@@ -10,6 +10,7 @@ const state = { calls: 0, signal: null as AbortSignal | null, startedAt: 0, abor
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async ({ hooks }: { hooks: { signal: AbortSignal; setFinished(summary: string): void } }) => {
     state.calls += 1

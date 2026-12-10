@@ -10,6 +10,7 @@ import type { ExecClient } from '../src/exec.js'
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async () => ({ status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }),
 }))
@@ -22,13 +23,33 @@ let cookie: string
 let userId: string
 let sideTask: string
 let claimId: string
+let testFails = false
+let testHangs = false
 
 const fake = {
   sandboxHeaders: () => ({ 'x-sandbox-key': 'k' }),
   async destroy() {},
   async pause() {},
-  async run() {
-    return { exitCode: 0, stdout: '', stderr: '', mode: 'sandboxd', timedOut: false }
+  async run(input: { taskId: string; userId: string; command: string; cwd?: string; timeoutMs?: number; signal?: AbortSignal }) {
+    if (testFails && input.command.includes('node --test')) return { exitCode: 1, stdout: 'not ok 1', stderr: '', mode: 'sandboxd', timedOut: false }
+    if (testHangs && input.command.includes('node --test')) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ exitCode: 1, stdout: 'hung', stderr: '', mode: 'sandboxd', timedOut: true }), 5_000)
+        input.signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          resolve({ exitCode: 1, stdout: 'hung', stderr: '', mode: 'sandboxd', timedOut: true })
+        }, { once: true })
+      })
+    }
+    const dir = built.tasks.deps.paths.task(input.userId, input.taskId)
+    const command = input.command.replaceAll('/task', dir)
+    try {
+      const result = await run('bash', ['-lc', command], { cwd: input.cwd ? path.join(dir, input.cwd) : dir, timeout: input.timeoutMs })
+      return { exitCode: 0, stdout: result.stdout, stderr: result.stderr, mode: 'sandboxd', timedOut: false }
+    } catch (error) {
+      const failure = error as { code?: number; stdout?: string; killed?: boolean }
+      return { exitCode: failure.code ?? 1, stdout: failure.stdout ?? '', stderr: '', mode: 'sandboxd', timedOut: failure.killed === true }
+    }
   },
   async browserAction(_taskId: string, _userId: string, action: string) {
     if (action === 'open') return { status: 200, title: '棋', url: 'http://x' }
@@ -63,6 +84,7 @@ beforeAll(async () => {
       adminPasswordFile: passwordFile,
       modelApiKey: 'test',
       testDefaults: true,
+      cobuildMaxAttempts: 20,
     },
     exec: fake,
     logger: false,
@@ -77,14 +99,15 @@ beforeAll(async () => {
     .prepare("INSERT INTO cobuilds (id, title, brief, mode, opens_at, status, card_md, created_at, updated_at) VALUES (?, '一起下棋', '', 'long', 0, 'live', '目标：做棋', 0, 0)")
     .run(buildId)
   built.db.raw
-    .prepare("INSERT INTO cobuild_cards (id, build_id, proposer_id, type, title, goal, acceptance, paths, status, created_at) VALUES ('c1', ?, ?, 'feature', '加提示', '提示可走格', '高亮正确', '[\"public/**\"]', 'open', 0)")
+    .prepare("INSERT INTO cobuild_cards (id, build_id, proposer_id, type, title, goal, acceptance, paths, status, created_at) VALUES ('c1', ?, ?, 'bugfix', '加提示', '提示可走格', '高亮正确', '[\"public/**\",\"tests/**\",\"package.json\"]', 'open', 0)")
     .run(buildId, userId)
   const template = path.join(built.config.storageRoot, 'cobuild', buildId, 'template')
   await mkdir(path.join(template, 'public'), { recursive: true })
   await mkdir(path.join(template, 'tests'), { recursive: true })
   await writeFile(path.join(template, 'public/index.html'), '<html><body>棋盘</body></html>')
+  await writeFile(path.join(template, 'tests/a.test.js'), "import test from 'node:test'\ntest('x', () => {})\n")
   await writeFile(path.join(template, 'package.json'), '{"type":"module"}')
-  await run('git', ['init', '-q'], { cwd: template })
+  await run('git', ['init', '-q', '-b', 'main'], { cwd: template })
   await run('git', ['config', 'user.email', 'a@b'], { cwd: template })
   await run('git', ['config', 'user.name', 'a'], { cwd: template })
   await run('git', ['add', '-A'], { cwd: template })
@@ -105,7 +128,7 @@ describe('checks', () => {
     const dir = built.tasks.deps.paths.task(userId, sideTask)
     await writeFile(path.join(dir, 'public/index.html'), '<html><body>棋盘 e2</body></html>')
     const res = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '加了提示' } })
-    expect(res.statusCode, res.body).toBe(200)
+    expect(res.statusCode, res.body).toBe(202)
     const id = res.json().submissionId as string
     await waitStatus(id, ['reviewing', 'check_failed'])
     const row = built.db.raw.prepare('SELECT * FROM cobuild_submissions WHERE id = ?').get(id) as Record<string, unknown>
@@ -122,11 +145,93 @@ describe('checks', () => {
     expect(claimId).toBeTruthy()
   })
 
+  it('keeps existing tests and package files read-only', async () => {
+    const dir = built.tasks.deps.paths.task(userId, sideTask)
+    await writeFile(path.join(dir, 'tests/a.test.js'), "import test from 'node:test'\ntest('y', () => {})\n")
+    const modified = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '改测试' } })
+    expect(modified.statusCode, modified.body).toBe(403)
+    expect(modified.json().error.code).toBe('protected')
+    await writeFile(path.join(dir, 'tests/a.test.js'), "import test from 'node:test'\ntest('x', () => {})\n")
+    await writeFile(path.join(dir, 'package.json'), '{"type":"module","x":1}')
+    const pkg = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '改包' } })
+    expect(pkg.statusCode, pkg.body).toBe(403)
+    expect(pkg.json().error.code).toBe('protected')
+    await writeFile(path.join(dir, 'package.json'), '{"type":"module"}')
+  })
+
+  it('requires IP hosts and rejects reserved ports', async () => {
+    const dir = built.tasks.deps.paths.task(userId, sideTask)
+    await writeFile(path.join(dir, 'public/.artifact.json'), JSON.stringify({ capabilities: { network: { origins: ['http://example.com'] } } }))
+    const host = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '域名' } })
+    expect(host.statusCode, host.body).toBe(202)
+    const first = host.json().submissionId as string
+    await waitStatus(first, ['reviewing', 'check_failed'])
+    const firstStep = built.db.raw.prepare("SELECT status FROM cobuild_checks WHERE submission_id = ? AND step = 'network'").get(first) as { status: string }
+    expect(firstStep.status).toBe('fail')
+
+    await writeFile(path.join(dir, 'public/.artifact.json'), JSON.stringify({ capabilities: { network: { origins: ['http://192.0.2.10:3020'] } } }))
+    const port = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '保留端口' } })
+    const second = port.json().submissionId as string
+    await waitStatus(second, ['reviewing', 'check_failed'])
+    const secondStep = built.db.raw.prepare("SELECT status FROM cobuild_checks WHERE submission_id = ? AND step = 'network'").get(second) as { status: string }
+    expect(secondStep.status).toBe('fail')
+
+    await writeFile(path.join(dir, 'public/.artifact.json'), JSON.stringify({ capabilities: { network: { origins: ['https://192.0.2.10:3999'] } } }))
+    const ok = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '合法地址' } })
+    expect(ok.statusCode, ok.body).toBe(202)
+    await waitStatus(ok.json().submissionId as string, ['reviewing', 'check_failed'])
+    const okRow = built.db.raw.prepare('SELECT status FROM cobuild_submissions WHERE id = ?').get(ok.json().submissionId as string) as { status: string }
+    expect(okRow.status).toBe('reviewing')
+  })
+
+  it('times out a hanging test without publishing', async () => {
+    const dir = built.tasks.deps.paths.task(userId, sideTask)
+    await writeFile(path.join(dir, 'public/index.html'), '<html><body>超时</body></html>')
+    testHangs = true
+    const before = built.config.cobuildTestTimeoutMs
+    built.config.cobuildTestTimeoutMs = 500
+    try {
+      const res = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '卡住' } })
+      expect(res.statusCode, res.body).toBe(202)
+      await waitStatus(res.json().submissionId as string, ['reviewing', 'check_failed'])
+      const row = built.db.raw.prepare('SELECT status, preview_key FROM cobuild_submissions WHERE id = ?').get(res.json().submissionId as string) as { status: string; preview_key: string | null }
+      expect(row.status).toBe('check_failed')
+      expect(row.preview_key).toBeNull()
+    } finally {
+      testHangs = false
+      built.config.cobuildTestTimeoutMs = before
+    }
+  })
+
   it('rejects an outside path before queuing a check', async () => {
     const dir = built.tasks.deps.paths.task(userId, sideTask)
     await writeFile(path.join(dir, 'outside.txt'), 'x')
     const res = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '越界' } })
     expect(res.statusCode, res.body).toBe(403)
     expect(res.json().error.code).toBe('outside_scope')
+    await rm(path.join(dir, 'outside.txt'))
+  })
+
+
+  it('does not mint a preview when the tests fail', async () => {
+    const dir = built.tasks.deps.paths.task(userId, sideTask)
+    await writeFile(path.join(dir, 'public/fail.test.js'), "import test from 'node:test'\ntest('x', () => { throw new Error('x') })\n")
+    testFails = true
+    try {
+      const res = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '测试挂了' } })
+      expect(res.statusCode, res.body).toBe(202)
+      const id = res.json().submissionId as string
+      await waitStatus(id, ['reviewing', 'check_failed'])
+      const row = built.db.raw.prepare('SELECT * FROM cobuild_submissions WHERE id = ?').get(id) as { status: string; preview_key: string | null }
+      expect(row.status).toBe('check_failed')
+      expect(row.preview_key).toBeNull()
+      const step = built.db.raw.prepare("SELECT status FROM cobuild_checks WHERE submission_id = ? AND step = 'test'").get(id) as { status: string }
+      expect(step.status).toBe('fail')
+      const notice = built.db.raw.prepare("SELECT title FROM notifications WHERE user_id = ? AND kind = 'cobuild_check_failed'").get(userId) as { title: string }
+      expect(notice.title).toBe('共建提交检查没过')
+      expect(row).toHaveProperty('status')
+    } finally {
+      testFails = false
+    }
   })
 })

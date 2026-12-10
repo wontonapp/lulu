@@ -4,9 +4,11 @@ import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
+import { filterCobuildTools } from '../src/cobuild/toolsets.js'
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async () => ({ status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }),
 }))
@@ -97,5 +99,13 @@ describe('cards', () => {
     await built.app.inject({ method: 'POST', url: `/api/cobuild/${buildId}/cards/${id}/notes`, headers: { cookie }, payload: { text: 'x'.repeat(300) } })
     const notes = await built.app.inject({ method: 'GET', url: `/api/cobuild/cards/${id}/notes`, headers: { cookie } })
     expect(notes.json().notes[0].text).toHaveLength(200)
+  })
+
+  it('hides official tools from a participant task', () => {
+    const all = ['shell_run', 'cobuild_merge', 'cobuild_submit', 'cobuild_sync', 'cobuild_status', 'cobuild_rollback']
+    expect(filterCobuildTools(all, { cobuild_role: null, cobuild_claim_id: null, toolset: null })).toEqual(['shell_run'])
+    expect(filterCobuildTools(all, { cobuild_role: null, cobuild_claim_id: 'c', toolset: null })).toEqual(['shell_run', 'cobuild_submit', 'cobuild_sync', 'cobuild_status'])
+    expect(filterCobuildTools(all, { cobuild_role: 'lead', cobuild_claim_id: null, toolset: null })).toEqual(all)
+    expect(filterCobuildTools(all, { cobuild_role: 'lead', cobuild_claim_id: null, toolset: 'cobuild-review' })).not.toContain('cobuild_rollback')
   })
 })

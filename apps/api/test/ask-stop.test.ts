@@ -25,7 +25,7 @@ function call(index: number, id: string, name: string, args: unknown): Record<st
   return { index, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }
 }
 
-/** First step: plan.update and ask.user together, or a direct finish. */
+/** First step: plan_update and ask_user together, or a direct finish. */
 async function fakeModel(): Promise<{ baseUrl: string; requests: () => number }> {
   let requests = 0
   const server = http.createServer((request, response) => {
@@ -35,8 +35,9 @@ async function fakeModel(): Promise<{ baseUrl: string; requests: () => number }>
     })
     request.on('end', () => {
       requests += 1
-      const messages = (JSON.parse(body || '{}').messages ?? []) as { role: string; content: unknown }[]
-      const prompt = String(messages.find((message) => message.role === 'user')?.content ?? '')
+      const all = (JSON.parse(body || '{}').messages ?? []) as { role: string; content: unknown }[]
+      const messages = all.filter((message) => !(message.role === 'assistant' && /背景已读|按最新用户消息办/.test(String(message.content))))
+      const prompt = String(messages.filter((message) => message.role === 'user').at(-1)?.content ?? '')
       const answered = messages.some((message) => message.role === 'assistant')
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
       response.flushHeaders()
@@ -44,11 +45,11 @@ async function fakeModel(): Promise<{ baseUrl: string; requests: () => number }>
         response.write(chunk({ content: '问题：页面用什么颜色？\n1. 暖色\n2. 冷色' }))
       } else if (prompt.includes('直接完成')) {
         response.write(chunk({ content: '做好了。' }))
-        response.write(chunk({ tool_calls: [call(0, 'call_finish', 'task.finish', { summary: '做好了' })] }))
+        response.write(chunk({ tool_calls: [call(0, 'call_finish', 'task_finish', { summary: '做好了' })] }))
       } else {
         response.write(chunk({ tool_calls: [
-          call(0, 'call_plan', 'plan.update', { steps: ['选颜色', '做网页'] }),
-          call(1, 'call_ask', 'ask.user', { question: '页面用什么颜色？', options: ['暖色', '冷色'] }),
+          call(0, 'call_plan', 'plan_update', { steps: ['选颜色', '做网页'] }),
+          call(1, 'call_ask', 'ask_user', { question: '页面用什么颜色？', options: ['暖色', '冷色'] }),
         ] }))
       }
       response.write(chunk({}, 'stop'))
@@ -127,7 +128,7 @@ async function statusOf(built: BuiltApp, cookie: string, taskId: string): Promis
   return response.json().task.status as string
 }
 
-describe('ask.user', () => {
+describe('ask_user', () => {
   it('runs the rest of the step, then ends the turn without a second model call', async () => {
     const model = await fakeModel()
     const { built, admin } = await harness(model.baseUrl)
@@ -138,9 +139,9 @@ describe('ask.user', () => {
     expect(model.requests()).toBe(1)
     const detail = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie } })
     expect(detail.json().task.status).toBe('waiting_user')
-    // The assistant message exists but stays empty: no restated question in the body.
+    // The empty draft stays in the database but is not a rendered line.
     const assistants = (detail.json().messages as { role: string; text: string }[]).filter((row) => row.role === 'assistant')
-    expect(assistants.map((row) => row.text)).toEqual([''])
+    expect(assistants).toEqual([])
     expect(built.db.steps(taskId).map((step) => step.title)).toEqual(['选颜色', '做网页'])
 
     const events = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/events/history`, headers: { cookie } })
@@ -153,7 +154,7 @@ describe('ask.user', () => {
     expect(String(result?.payload.result)).not.toContain('暖色')
   })
 
-  it('stops right after task.finish instead of asking for another step', async () => {
+  it('stops right after task_finish instead of asking for another step', async () => {
     const model = await fakeModel()
     const { built, admin } = await harness(model.baseUrl)
     const { cookie, taskId } = await startTask(built, admin, '这个直接完成')

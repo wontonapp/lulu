@@ -5,9 +5,10 @@ import { useEffect, useRef, useState } from 'react'
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
 import { usePickBridge } from '@/features/pages/page-frame'
+import { useMe } from '@/features/auth/session'
 import { PageShell } from '@/features/pages/page-shell'
 import { usePage } from '@/features/pages/data'
 import { useIsMobile } from '@/hooks/use-media'
@@ -20,16 +21,19 @@ import type { TaskView } from '@/lib/task-view'
 import { cn } from '@/lib/utils'
 
 /** Signed preview links last an hour (PREVIEW_TTL_SECONDS); older tasks need a fresh one. */
-function useLivePreviewUrl(taskId: string | null, preview: NonNullable<TaskView['preview']>, origin: string | undefined) {
+export function useLivePreviewUrl(taskId: string | null, preview: NonNullable<TaskView['preview']>, origin: string | undefined) {
   const expired = preview.expiresAt > 0 && preview.expiresAt < Date.now() + 30_000
   const fresh = useQuery({
-    queryKey: ['preview', taskId, preview.path],
+    queryKey: ['preview', preview.pageId ?? taskId, preview.path],
     queryFn: () =>
-      api<{ url: string; expiresAt: number }>(`/api/tasks/${encodeURIComponent(taskId ?? '')}/preview`, {
-        method: 'POST',
-        body: preview.path ? { file: preview.path } : {},
-      }),
-    enabled: expired && !!taskId,
+      api<{ url: string; expiresAt: number }>(
+        preview.pageId ? `/api/pages/${encodeURIComponent(preview.pageId)}/preview` : `/api/tasks/${encodeURIComponent(taskId ?? '')}/preview`,
+        {
+          method: 'POST',
+          body: { file: preview.path, ...(origin ? { origin } : {}) },
+        },
+      ),
+    enabled: expired && !!(preview.pageId ?? taskId),
     staleTime: 30 * 60_000,
     retry: false,
   })
@@ -51,12 +55,14 @@ function LivePreview({ taskId, preview, onPick }: { taskId: string | null; previ
   const url = reminted ?? live.url
   const expired = live.expired && reminted === null
   const fresh = live.fresh
-  const pick = usePickBridge(frameRef, url ?? '', onPick)
+  const pick = usePickBridge(frameRef, url ?? '', preview.pageId, onPick)
   const health = usePreviewHealth(origin, url)
   const page = usePage(preview.pageId)
-  const capabilities = page.data?.capabilities ?? { storage: false, model: false, network: false, networkOrigins: [] }
+  const me = useMe()
+  const capabilities = page.data?.capabilities ?? { db: false, user: true, userScopes: [], sample: false, artifact: false, artifactPublish: false, assets: false, assetsUpload: 'admin', downloads: false, permissions: false, comments: false, network: false, networkOrigins: [] }
   const remint = async (): Promise<void> => {
-    const next = await api<{ url: string }>(`/api/tasks/${encodeURIComponent(taskId ?? '')}/preview`, { method: 'POST', body: { file: preview.path } })
+    if (!preview.pageId) return
+    const next = await api<{ url: string }>(`/api/pages/${encodeURIComponent(preview.pageId ?? '')}/preview`, { method: 'POST', body: { file: preview.path, ...(origin ? { origin } : {}) } })
     setReminted(next.url)
   }
 
@@ -97,7 +103,7 @@ function LivePreview({ taskId, preview, onPick }: { taskId: string | null; previ
             <p className="truncate px-2 py-1.5 font-mono text-[11px] text-muted-foreground">{url ?? preview.path}</p>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => setNonce((n) => n + 1)} disabled={!url}><RotateCw /> 刷新</DropdownMenuItem>
-            <DropdownMenuItem onSelect={pick.toggle} disabled={!url || pick.support === 'no'}><Crosshair /> {pick.picking ? '退出选取' : '选取元素'}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={pick.toggle} disabled={!url || pick.support === 'no'}><Crosshair /> {pick.picking ? '退出点选' : '点选内容'}</DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setPermissions(true)}><ShieldQuestionMark /> 网页权限</DropdownMenuItem>
             {url && (
               <DropdownMenuItem asChild>
@@ -117,7 +123,7 @@ function LivePreview({ taskId, preview, onPick }: { taskId: string | null; previ
           size="icon"
           className={cn('size-7', pick.support === 'no' && 'text-muted-foreground/50')}
           onClick={pick.toggle}
-          aria-label={pick.picking ? '退出选取' : '选取元素'}
+          aria-label={pick.picking ? '退出点选' : '点选内容'}
           aria-pressed={pick.picking}
           disabled={!url || pick.support === 'no'}
         >
@@ -137,7 +143,7 @@ function LivePreview({ taskId, preview, onPick }: { taskId: string | null; previ
       )}
       {(pick.picking || pick.note) && (
         <div className={cn('shrink-0 border-b px-3 py-1 text-[11px]', pick.picking ? 'bg-info/8 text-info' : 'bg-warn/10 text-warn')}>
-          {pick.picking ? '选取中：点页面上的元素，Esc 或再按准星退出' : pick.note}
+          {pick.picking ? '点一下页面里想改的地方，再点一次按钮退出' : pick.note}
         </div>
       )}
       {!url ? (
@@ -147,21 +153,24 @@ function LivePreview({ taskId, preview, onPick }: { taskId: string | null; previ
           copy={{
             code: 'preview_down',
             title: '这个网页暂时打不开',
-            hint: '预览服务没起来，或者没允许从这个地址打开。过一会儿再试。',
+            hint: '预览还没准备好，过一会儿再试。',
             detail: health.error ? String((health.error as Error).message) : `预览服务返回 ${health.data?.status ?? 0}（${origin}）`,
           }}
           onRetry={retry}
         />
       ) : preview.pageId ? (
-        <PageShell
+        page.data ? <PageShell
           key={nonce}
           pageId={preview.pageId}
+          version={page.data.version}
           url={url}
           title="网页预览"
           capabilities={capabilities}
+          viewer={page.data.viewer}
+          me={{ id: me.data?.id ?? '', name: me.data?.displayName || me.data?.username || '' }}
+          onArtifact={() => void page.refetch()}
           frameRef={frameRef}
           picking={pick.picking}
-          bare
           permissionsOpen={permissions}
           onPermissionsOpenChange={setPermissions}
           onLoad={() => {
@@ -169,16 +178,17 @@ function LivePreview({ taskId, preview, onPick }: { taskId: string | null; previ
             pick.probe()
           }}
           onUrlStale={() => void remint()}
-        />
-      ) : (
+        /> : <Skeleton className="m-3 flex-1" />) : (
         <PageShell
           pageId=""
+          version={1}
           url={url}
           title="网页预览"
-          capabilities={{ storage: false, model: false, network: false, networkOrigins: [] }}
+          capabilities={{ db: false, user: true, userScopes: [], sample: false, artifact: false, artifactPublish: false, assets: false, assetsUpload: 'admin', downloads: false, permissions: false, comments: false, network: false, networkOrigins: [] }}
+          viewer={{ id: me.data?.id ?? '', level: 'owner', isOwner: true, canEdit: true }}
+          me={{ id: me.data?.id ?? '', name: me.data?.displayName || me.data?.username || '' }}
           frameRef={frameRef}
           picking={pick.picking}
-          bare
           permissionsOpen={permissions}
           onPermissionsOpenChange={setPermissions}
           onLoad={() => {

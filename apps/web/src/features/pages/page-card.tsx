@@ -55,7 +55,7 @@ export function PageCard({ page, onOpen, className }: { page: PageRef; onOpen?: 
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{title}</span>
-        <span className="block text-[11px] text-muted-foreground">
+        <span className="block truncate text-[11px] text-muted-foreground">
           {pageTypeLabel(page)} · 第 {version} 版
         </span>
       </span>

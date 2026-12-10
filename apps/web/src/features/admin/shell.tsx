@@ -1,9 +1,8 @@
-import { ArrowLeft, ChartBar, Package, Clock, ListChecks, ListVideo, Paw, Server, Users } from '@/components/icons'
+import { ChartBar, MessagesSquare, Package, Clock, ListChecks, ListVideo, Paw, Server, Users } from '@/components/icons'
 import { useEffect, useRef } from 'react'
-import { Link } from 'react-router'
 
 import { Wordmark } from '@/components/brand'
-import { Button } from '@/components/ui/button'
+import { BackButton, StickyBar } from '@/components/page-header'
 import { cn } from '@/lib/utils'
 
 const SECTIONS = [
@@ -11,11 +10,21 @@ const SECTIONS = [
   { value: 'analytics', label: '分析', icon: ChartBar },
   { value: 'sandboxes', label: '沙箱', icon: Package },
   { value: 'users', label: '用户与配额', icon: Users },
-  { value: 'tasks', label: '全部任务', icon: ListChecks },
+  { value: 'tasks', label: '全部对话', icon: ListChecks },
   { value: 'queue', label: '设计队列', icon: ListVideo },
-  { value: 'schedules', label: '定时任务', icon: Clock },
+  { value: 'schedules', label: '定时', icon: Clock },
   { value: 'pets', label: '噜噜', icon: Paw },
+  { value: 'feedback', label: '反馈', icon: MessagesSquare },
 ]
+
+/** Route for one admin section. */
+export function adminPath(value: string): string {
+  if (value === 'pets') return '/admin/pets'
+  if (value === 'analytics') return '/admin/analytics'
+  if (value === 'feedback') return '/admin/feedback'
+  if (value === 'overview') return '/admin'
+  return `/admin?tab=${value}`
+}
 
 /** One header and section bar for the admin area. */
 export function AdminShell({ section, onSection, children }: { section: string; onSection: (value: string) => void; children: React.ReactNode }) {
@@ -26,18 +35,11 @@ export function AdminShell({ section, onSection, children }: { section: string; 
   }, [section])
   return (
     <div className="min-h-dvh">
-      <header className="sticky top-0 z-10 border-b bg-background/85 backdrop-blur">
-        <div className="mx-auto flex h-12 max-w-6xl items-center gap-3 px-4">
-          <Wordmark live />
-          <span className="text-sm text-muted-foreground">管理后台</span>
-          <span className="flex-1" />
-          <Button variant="ghost" size="sm" asChild>
-            <Link to="/">
-              <ArrowLeft /> 回到工作台
-            </Link>
-          </Button>
-        </div>
-      </header>
+      <StickyBar width="max-w-6xl">
+        <BackButton />
+        <Wordmark live />
+        <span className="text-sm text-muted-foreground">管理后台</span>
+      </StickyBar>
       <main className="mx-auto max-w-6xl px-4 pt-4 pb-6">
         <nav className="scroll-hint-x -mx-4 mb-5 flex border-b px-2 text-sm sm:mx-0 sm:px-0" aria-label="后台分区">
           {SECTIONS.map(({ value, label, icon: Icon }) => (

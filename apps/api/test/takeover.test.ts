@@ -13,6 +13,7 @@ import { buildApp, type BuiltApp } from '../src/app.js'
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async ({ hooks }: { hooks: { signal: AbortSignal; setWaiting(): void } }) => {
     if (!hooks.signal.aborted) await new Promise((resolve) => setTimeout(resolve, 20))
@@ -177,9 +178,15 @@ describe('browser takeover', () => {
     })
     expect(handed.statusCode).toBe(200)
     await until(async () => (await history(built, alice, taskId)).some((event) => event.kind === 'browser.takeover' && event.payload.state === 'end'))
+    const live: string[] = []
+    const off = built.log.subscribe(taskId, (event) => {
+      if (event.kind === 'browser.frame') live.push(event.payload.url ?? '')
+    })
     await emitFrame('https://example.com/after', true)
-    await until(async () => (await history(built, alice, taskId)).some((event) => event.kind === 'browser.frame'))
+    await until(async () => live.length > 0)
+    off()
     const events = await history(built, alice, taskId)
+
     const message = events.filter((event) => event.kind === 'message.user').at(-1)
     expect(message?.payload.text).toContain('https://example.com/login')
     expect(message?.payload.text).toContain('扫码好了')
@@ -209,7 +216,7 @@ describe('browser takeover', () => {
       },
     } as unknown as ToolContext
 
-    const call = executeTool('browser.open', { url: 'https://example.com', __callId: 'c1' }, ctx)
+    const call = executeTool('browser_open', { url: 'https://example.com', __callId: 'c1' }, ctx)
     await settle()
     expect(ran).toBe(false)
     takeovers.release('task-1')

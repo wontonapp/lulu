@@ -13,6 +13,11 @@ server:
   image_proxy: false
   method: "GET"
 
+outgoing:
+  # The host has no direct route to several engines (360, Sogou, GitHub).
+  # Same squid the sandboxes use; the searxng container joins its internal net.
+  proxies: http://172.30.0.2:3128
+
 search:
   safe_search: 0
   formats:
@@ -26,21 +31,30 @@ engines:
   - name: bing
     disabled: false
     base_url: https://cn.bing.com
+    weight: 0.5
   - name: 360search
-    disabled: false
+    disabled: true # qcaptcha (empty page) for every request even through the egress proxy
   - name: bing images
     disabled: false
     base_url: https://cn.bing.com
   - name: baidu kaifa
     disabled: false
+    categories: [general, it]
+    weight: 1.4
   - name: bilibili
     disabled: false
+    categories: [general, videos]
+    weight: 0.6
+  - name: sogou
+    disabled: true # CAPTCHA redirect from every route after a few queries; parser fix kept for when it clears
+    weight: 1.2
+  - name: yandex
+    disabled: false
+    weight: 1.5
 
-  # broken from this host (tested)
+  # broken from this host/proxy (tested)
   - name: baidu
     disabled: true # 安全验证 (captcha) on general search
-  - name: sogou
-    disabled: true # engine crash
   - name: sogou wechat
     disabled: true # parsing error
   - name: quark

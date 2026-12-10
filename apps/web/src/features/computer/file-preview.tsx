@@ -31,6 +31,28 @@ const CSV = /\.(csv|tsv)$/i
 const HTML = /\.html?$/i
 /** Prose the Agent wrote (notes, wishes, plain reports): wrapped like text, not scrolled like code. */
 const PLAIN = /\.(txt|text|log)$/i
+const ARCHIVE = /\.(zip|rar|7z|tar|gz|bz2|xz)$/i
+const WORD = /\.(docx?|odt)$/i
+const SHEET = /\.(xlsx?|csv|tsv|ods)$/i
+const SLIDES = /\.(pptx?|odp)$/i
+
+/** A name a person recognizes instead of application/octet-stream. */
+function fileKind(mime: string, name: string): string {
+  if (IMAGE.test(name)) return '图片'
+  if (PDF.test(name)) return 'PDF 文件'
+  if (WORD.test(name)) return 'Word 文档'
+  if (SHEET.test(name)) return '表格'
+  if (SLIDES.test(name)) return '幻灯片'
+  if (ARCHIVE.test(name)) return '压缩包'
+  const top = mime.split('/')[0]
+  if (top === 'image') return '图片'
+  if (top === 'audio') return '音频'
+  if (top === 'video') return '视频'
+  if (top === 'text') return '文本文件'
+  if (mime === 'application/pdf') return 'PDF 文件'
+  if (mime === 'application/zip') return '压缩包'
+  return '文件'
+}
 
 const LANGS: Record<string, string> = {
   ts: 'typescript', tsx: 'tsx', js: 'javascript', jsx: 'jsx', mjs: 'javascript', py: 'python', sh: 'bash', bash: 'bash',
@@ -95,7 +117,7 @@ function TextPreview({ taskId, path }: { taskId: string; path: string }) {
           </EmptyMedia>
           <EmptyTitle>这个文件不能直接预览</EmptyTitle>
           <EmptyDescription>
-            {data.mime || '未知类型'} · {formatBytes(data.size)}
+            {fileKind(data.mime, data.name)} · {formatBytes(data.size)}
           </EmptyDescription>
         </EmptyHeader>
         <Button size="sm" variant="outline" asChild>
@@ -130,7 +152,7 @@ function TextPreview({ taskId, path }: { taskId: string; path: string }) {
             <thead>
               <tr>
                 {head.map((cell, i) => (
-                  <th key={i} className="sticky top-0 border-b bg-muted px-2 py-1.5 text-left font-medium">
+                  <th key={i} className="sticky top-0 border-b bg-muted px-2 py-1.5 text-left font-medium whitespace-nowrap">
                     {cell}
                   </th>
                 ))}
@@ -156,7 +178,7 @@ function TextPreview({ taskId, path }: { taskId: string; path: string }) {
     return (
       <div className="px-5 py-4">
         {notice}
-        <pre className={ext === 'log' ? 'font-mono text-xs leading-relaxed whitespace-pre-wrap break-all' : 'font-sans text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]'}>
+        <pre className={ext === 'log' ? 'font-mono text-xs leading-relaxed whitespace-pre-wrap break-all' : 'font-sans text-sm leading-relaxed whitespace-pre-wrap'}>
           {data.text}
         </pre>
       </div>
@@ -226,7 +248,7 @@ function DocumentPreview({ taskId, path }: { taskId: string; path: string }) {
           <ErrorState error={error} copy={copy} onRetry={unopenable ? undefined : () => setReload((n) => n + 1)} />
         ) : imgFailed && url ? (
           <ErrorState
-            copy={{ code: 'image_failed', title: '这一页没显示出来', hint: '页图没有加载成功，重试一次试试。', detail: `第 ${page} 页 · ${path} · ${imgFailed}` }}
+            copy={{ code: 'image_failed', title: '这一页没显示出来', hint: '这一页没加载出来，重试一下试试。', detail: `第 ${page} 页 · ${path} · ${imgFailed}` }}
             onRetry={() => setReload((n) => n + 1)}
           />
         ) : url ? (

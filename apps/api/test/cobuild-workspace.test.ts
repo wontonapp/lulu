@@ -11,17 +11,36 @@ vi.setConfig({ testTimeout: 60_000 })
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async () => ({ status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }),
 }))
 
 const run = promisify(execFile)
+const fake = {
+  sandboxHeaders: () => ({ 'x-sandbox-key': 'k' }),
+  async destroy() {},
+  async pause() {},
+  async run(input: { taskId: string; userId: string; command: string; env?: Record<string, string>; timeoutMs?: number }) {
+    const dir = built.tasks.deps.paths.task(input.userId, input.taskId)
+    const command = input.command.replaceAll('/task', dir)
+    try {
+      const result = await run('bash', ['-lc', command], { cwd: dir, env: { ...process.env, ...input.env }, timeout: input.timeoutMs })
+      return { exitCode: 0, stdout: result.stdout, stderr: result.stderr, mode: 'sandboxd', timedOut: false }
+    } catch (error) {
+      const failure = error as { code?: number; stdout?: string; stderr?: string; killed?: boolean }
+      return { exitCode: failure.code ?? 1, stdout: failure.stdout ?? '', stderr: failure.stderr ?? '', mode: 'sandboxd', timedOut: failure.killed === true }
+    }
+  },
+} as unknown as import('../src/exec.js').ExecClient
 const apps: BuiltApp[] = []
 const dirs: string[] = []
 let built: BuiltApp
 let cookie: string
 let userId: string
 let buildId: string
+let hookRan: string
+let fsRan: string
 let cardA: string
 let cardB: string
 
@@ -57,6 +76,7 @@ beforeAll(async () => {
       testDefaults: true,
       cobuildMaxAttempts: 10,
     },
+    exec: fake,
     logger: false,
   })
   await built.app.ready()
@@ -76,6 +96,8 @@ beforeAll(async () => {
   cardA = 'c1'
   cardB = 'c2'
   const template = path.join(built.config.storageRoot, 'cobuild', buildId, 'template')
+  hookRan = path.join(dir, 'hook-ran')
+  fsRan = path.join(dir, 'fsmonitor-ran')
   await mkdir(path.join(template, 'public'), { recursive: true })
   await mkdir(path.join(template, 'tests'), { recursive: true })
   await writeFile(path.join(template, 'public/index.html'), '<html><body>棋盘</body></html>')
@@ -87,6 +109,11 @@ beforeAll(async () => {
   await git(template, 'config', 'user.name', 'a')
   await git(template, 'add', '-A')
   await git(template, 'commit', '-qm', 'base')
+  await writeFile(path.join(template, '.git/hooks/pre-commit'), `#!/bin/sh\ntouch ${hookRan}\n`)
+  await run('chmod', ['+x', path.join(template, '.git/hooks/pre-commit')])
+  await git(template, 'config', 'core.fsmonitor', `/bin/sh -c "touch ${fsRan}"`)
+  await rm(hookRan, { force: true })
+  await rm(fsRan, { force: true })
 })
 
 afterAll(async () => {
@@ -109,6 +136,8 @@ describe('cobuild workspace', () => {
     expect((await stat(path.join(dir, 'public/index.html'))).isFile()).toBe(true)
     expect(await readFile(path.join(dir, '.git/HEAD'), 'utf8')).toContain('sub/')
     await waitStatus(sideTask)
+    expect(await stat(hookRan).then(() => true, () => false)).toBe(false)
+    expect(await stat(fsRan).then(() => true, () => false)).toBe(false)
     const second = await built.app.inject({ method: 'POST', url: `/api/cobuild/${buildId}/cards/${cardB}/claim`, headers: { cookie } })
     expect(second.statusCode).toBe(409)
   })
@@ -129,11 +158,13 @@ describe('cobuild workspace', () => {
     await rm(path.join(dir, 'notes.txt'))
     await writeFile(path.join(dir, 'public/index.html'), '<html><body>新棋盘</body></html>')
     const res = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '改了棋盘' } })
-    expect(res.statusCode, res.body).toBe(200)
+    expect(res.statusCode, res.body).toBe(202)
     const row = built.db.raw.prepare('SELECT * FROM cobuild_submissions WHERE id = ?').get(res.json().submissionId) as { changed_files: number; status: string; diff_path: string }
     expect(row.changed_files).toBe(1)
     expect(row.status).toBe('checking')
     expect(await readFile(row.diff_path, 'utf8')).toContain('新棋盘')
+    expect(await stat(hookRan).then(() => true, () => false)).toBe(false)
+    expect(await stat(fsRan).then(() => true, () => false)).toBe(false)
   })
 
   it('protects existing tests and package files', async () => {
@@ -146,7 +177,7 @@ describe('cobuild workspace', () => {
     await writeFile(path.join(dir, 'package.json'), '{"type":"module","x":1}')
     const dep = await built.app.inject({ method: 'POST', url: '/api/cobuild/submissions', headers: { cookie }, payload: { sideTaskId: sideTask, description: '改包' } })
     expect(dep.statusCode, dep.body).toBe(403)
-    expect(dep.json().error.code).toBe('needs_dep')
+    expect(dep.json().error.code).toBe('protected')
   })
 
   it('releases without deleting the side chat and clears the claim', async () => {

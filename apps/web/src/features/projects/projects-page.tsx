@@ -1,11 +1,11 @@
-import { Folders, FolderPlus } from '@/components/icons'
+import { FolderPlus } from '@/components/icons'
 import { useState } from 'react'
 import { Link } from 'react-router'
 
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { BackLink } from '@/components/back-link'
+import { PageHeader } from '@/components/page-header'
 import { RailShell } from '@/features/agents/rail-shell'
 import { useProjects } from '@/features/tasks/queries'
 import { useNavigate } from 'react-router'
@@ -20,17 +20,13 @@ export function ProjectsPage() {
   const list = projects.data ?? []
 
   return (
-    <RailShell active="me">
+    <RailShell>
     <div className="mx-auto flex h-full min-h-0 w-full max-w-2xl flex-col">
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b px-3">
-        <BackLink />
-        <Folders className="size-4 text-muted-foreground" />
-        <h1 className="text-sm font-medium">项目</h1>
-        <span className="flex-1" />
+      <PageHeader title="项目">
         <Button variant="ghost" size="sm" className="h-8 gap-1.5" onClick={() => setCreating(true)}>
           <FolderPlus /> 新建
         </Button>
-      </header>
+      </PageHeader>
       <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {projects.isPending && (
           <div className="space-y-2">
@@ -49,7 +45,7 @@ export function ProjectsPage() {
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm">{project.name}</span>
               <span className="block text-[11px] text-muted-foreground">
-                {project.role === 'read' ? '只读' : `${project.taskCount ?? 0} 个任务`}
+                {project.role === 'read' ? '仅查看' : `${project.taskCount ?? 0} 个任务`}
               </span>
             </span>
           </Link>

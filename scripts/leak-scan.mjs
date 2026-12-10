@@ -9,21 +9,19 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const ROOT = (await git(['rev-parse', '--show-toplevel']).catch(() => null)) ?? process.cwd()
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.data', '.data-dev', 'data', 'secrets', 'shots', '.vite', 'dev-dist'])
+const ROOT = ((await git(['rev-parse', '--show-toplevel']).catch(() => null)) || process.cwd()).trim()
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.data', '.data-dev', 'data', 'shots', '.vite', 'dev-dist', '.cache'])
 const REPORT_FILES = new Set(['.git', 'leak-words.txt', 'local.env', 'magpie.env'])
 const SKIP_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ico', '.heic', '.gif', '.mp4', '.webm', '.woff', '.woff2', '.ttf', '.otf', '.zip', '.gz', '.tgz', '.pdf'])
-const PUBLIC_DNS = new Set(['93.184.216.34', '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '223.5.5.5', '223.6.6.6', '119.29.29.29', '119.28.28.28'])
-const PUBLIC_DNS6 = new Set(['2606:4700:4700::1111', '2001:4860:4860::8888'])
 
 function fail(message) {
   process.stderr.write(`leak-scan: ${message}\n`)
   process.exit(2)
 }
 
-function git(args, input) {
+function git(args, input, cwd = process.cwd()) {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', ['-C', ROOT, ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn('git', ['-C', cwd, ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
     let out = ''
     let err = ''
     child.stdout.on('data', (chunk) => (out += chunk))
@@ -36,21 +34,22 @@ function git(args, input) {
 
 const argv = process.argv.slice(2)
 const wordsAt = argv.indexOf('--words')
-if (wordsAt < 0 || !argv[wordsAt + 1]) fail('missing --words <file>')
-const wordsFile = argv[wordsAt + 1]
-argv.splice(wordsAt, 2)
+let words = []
+if (wordsAt >= 0) {
+  if (!argv[wordsAt + 1]) fail('missing --words <file>')
+  const wordsFile = argv[wordsAt + 1]
+  argv.splice(wordsAt, 2)
+  try {
+    words = (await readFile(wordsFile, 'utf8'))
+      .split('\n')
+      .map((line, index) => ({ pattern: line.trim(), line: index + 1 }))
+      .filter(({ pattern }) => pattern && !pattern.startsWith('#'))
+  } catch (error) {
+    fail(`cannot read word list ${wordsFile}: ${error.message}`)
+  }
+}
 const realMode = argv[0]
 const arg = argv[1]
-
-let words
-try {
-  words = (await readFile(wordsFile, 'utf8'))
-    .split('\n')
-    .map((line, index) => ({ pattern: line.trim(), line: index + 1 }))
-    .filter(({ pattern }) => pattern && !pattern.startsWith('#'))
-} catch (error) {
-  fail(`cannot read word list ${wordsFile}: ${error.message}`)
-}
 
 const audited = new Map()
 try {
@@ -62,31 +61,19 @@ try {
   fail(`cannot read ${path.join(HERE, 'leak-fixtures.txt')}: ${error.message}`)
 }
 
-const ip = (text) => {
-  const parts = text.split('.').map(Number)
-  if (parts.length !== 4 || parts.some((part) => part > 255)) return false
-  const [a, b] = parts
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false
-  if (a === 100 && b >= 64 && b <= 127) return false
-  if (a === 169 && b === 254) return false
-  if (a === 172 && b >= 16 && b <= 31) return false
-  if (a === 192 && b === 168) return false
-  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return false
-  if (`${a}.${b}.` === '192.88.' && parts[2] === 99) return false
-  if (a === 198 && (b === 18 || b === 19)) return false
-  if (`${a}.${b}.` === '198.51.') return false
-  if (`${a}.${b}.` === '203.0.' && parts[2] === 113) return false
-  return !PUBLIC_DNS.has(text)
-}
 
+// Reserved domains and the GitHub noreply address are safe; public-provider
+// addresses are real mailboxes. A few exact test placeholders stay allowed.
+const EXAMPLE_EMAILS = new Set(['a@qq.com', 'owner@qq.com', 'person@mail.qq.com', 'a@outlook.com'])
 const emailOk = (address) => {
+  if (EXAMPLE_EMAILS.has(address.toLowerCase())) return false
   const domain = address.slice(address.indexOf('@') + 1).toLowerCase()
   return !(
     domain.endsWith('.local') ||
     domain.endsWith('.test') ||
     domain.endsWith('.invalid') ||
-    domain.endsWith('.wechat') ||
     domain.endsWith('.bot') ||
+    domain.endsWith('.wechat') ||
     domain === 'example.com' ||
     domain === 'example.org' ||
     domain === 'example.net' ||
@@ -94,6 +81,10 @@ const emailOk = (address) => {
     domain === 'izs.me'
   )
 }
+
+const EXAMPLE_PHONES = new Set(['13800138000', '13800001111'])
+const EXAMPLE_IDS = new Set(['11010519491231002X'])
+const assigned = (value) => value.slice(value.search(/[:=]/) + 1).trim().replace(/^["']/, '')
 
 const RULES = [
   { name: 'key', re: /-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g },
@@ -107,23 +98,44 @@ const RULES = [
     skipExt: ['.pem', '.svg'],
     ok: (value) => !value.startsWith('iVBOR') && /[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value),
   },
-  { name: 'ipv4', re: /\b(?:\d{1,3}\.){3}\d{1,3}\b/g, ok: ip },
   {
-    name: 'ipv6',
-    re: /(?<![0-9a-zA-Z:])(?=[0-9a-f:]*[a-f])(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}(?![0-9a-zA-Z:])/gi,
+    name: 'password',
+    // Env prefixes, camelCase and JSON string keys all keep the key; the
+    // captured value must be a literal, not a reference or template.
+    re: /(?:^|[^A-Za-z0-9])[A-Za-z0-9_-]*(?:password|passwd|pwd)["']?\s*[:=]\s*["']?([^:"'\s,}\)\]]+)/gi,
     ok: (value) => {
-      const lower = value.toLowerCase()
-      return !(lower === '::1' || lower === '::' || lower.startsWith('fe80') || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('::ffff') || lower.startsWith('2001:db8') || PUBLIC_DNS6.has(lower))
+      const secret = assigned(value).replace(/[;,]+$/, '')
+      if (secret.length < 6) return false
+      if (/^(?:string|number|boolean|unknown|any|object|password|typeof|new|instanceof|undefined|null|true|false|async|await|void|correct)$/i.test(secret)) return false
+      if (/[.(`]/.test(secret) || secret.startsWith('%s')) return false
+      if (/^[a-z][A-Za-z]*$/.test(secret) && /[A-Z]/.test(secret)) return false
+      if (/^[a-z0-9-]+$/i.test(secret) && (secret.includes('password') || /(?:^|-)(?:pass|pwd)(?:-|$)/.test(secret))) return false
+      return !(/^\$\{|^\$[A-Za-z_]|^<|^process\.env\.|^replace[-_]?with|^changeme|^your[_-]/i.test(secret))
     },
   },
-  { name: 'tsnet', re: /\.ts\.net\b/gi },
   {
-    name: 'home',
-    re: /(?:^|[^A-Za-z0-9_.-])\/(?:home|Users)\/[A-Za-z][A-Za-z0-9_.-]*/g,
-    ok: (value) => !/\/(?:home|Users)\/agent(?:$|[^-_.A-Za-z0-9])/.test(value),
+    name: 'assignment',
+    re: /(?:^|[^A-Za-z0-9])[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["']?([A-Za-z0-9+/_=.-]{16,})/gi,
+    ok: (value) => {
+      const secret = assigned(value)
+      if (/^\$\{/.test(secret)) return false
+      return secret.length >= 40 || (/[A-Z]/.test(secret) && /[a-z]/.test(secret) && /[0-9]/.test(secret)) || /^[0-9a-f]{24,32}$/.test(secret) || secret.includes('/')
+    },
   },
-  { name: 'winhome', re: /[A-Za-z]:\\Users\\[^\\\s]+\\/g },
+  { name: 'url-password', re: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:[^@\s/]+@[^\s]+/gi, ok: (value) => {
+    const authority = value.slice(value.indexOf('://') + 3).split(/[/?#]/)[0]
+    const at = authority.lastIndexOf('@')
+    if (at < 0) return false
+    const credentials = authority.slice(0, at)
+    const colon = credentials.indexOf(':')
+    if (colon < 0) return false
+    const pass = credentials.slice(colon + 1)
+    if (pass.length < 2) return false
+    return !(pass.includes('${') || pass.includes('%s') || /^\$[A-Za-z_]/.test(pass) || /^<.*>$/.test(pass))
+  } },
   { name: 'email', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ok: emailOk },
+  { name: 'phone', re: /(?<!\d)1[3-9]\d{9}(?!\d)/g, ok: (value) => !EXAMPLE_PHONES.has(value) },
+  { name: 'id-card', re: /(?<!\d)[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g, ok: (value) => !EXAMPLE_IDS.has(value) },
 ]
 for (const { pattern, line } of words) {
   try {
@@ -134,9 +146,14 @@ for (const { pattern, line } of words) {
 }
 
 if (process.env.LEAK_DEBUG) process.stderr.write(RULES.map((r) => `${r.name}:${r.re.source}`).join(`\n`) + `\n`)
+// Deliberately synthetic token in a unit test; it is not a real credential.
+const SYNTHETIC_TOKENS = new Set(['Abcdefghijklmnop1234567890XyzABCDEFGHIJKL'])
 const hits = []
 let errors = 0
 const report = (file, line) => hits.push(`${file}:${line}`)
+const secretPath = (file) => /(?:^|\/)secrets\//.test(file)
+let allSecrets = false
+const trackedSecrets = new Set()
 
 function scanText(file, text, fullHash) {
   const lower = file.toLowerCase()
@@ -152,6 +169,9 @@ function scanText(file, text, fullHash) {
         const value = match[0]
         if (rule.ok && !rule.ok(value)) continue
         if (rule.name === 'key' && audited.get(file) === fullHash) continue
+        // A 64-hex fingerprint can contain an 11-digit run that looks like a phone.
+        if (rule.name === 'phone' && /^\s*"\d+":\s*"[0-9a-f]{64}"\s*,?\s*$/.test(line)) continue
+        if (rule.name === 'bare-token' && (value.includes('@') || SYNTHETIC_TOKENS.has(value))) continue
         if (process.env.LEAK_DEBUG) process.stderr.write(`hit ${rule.name}: ${file}:${index + 1}\n`)
         report(file, index + 1)
         break
@@ -194,7 +214,7 @@ async function walk(dir, prefix = '') {
       if (SKIP_DIRS.has(entry.name)) continue
       await walk(path.join(dir, entry.name), rel)
     } else if (entry.isFile()) {
-      await scanFile(path.join(dir, entry.name), rel)
+      if (secretPath(rel)) { if (allSecrets || trackedSecrets.has(rel)) report(rel, 1) } else await scanFile(path.join(dir, entry.name), rel)
     }
   }
 }
@@ -220,7 +240,20 @@ async function extract(archive, into) {
 
 async function scanTree(targetPath) {
   const info = await stat(targetPath).catch(() => fail(`no such path: ${targetPath}`))
-  if (info.isDirectory()) return walk(targetPath)
+  if (info.isDirectory()) {
+    // A git worktree has untracked runtime keys we must not read; archives and
+    // plain directories contain only publishable files, so their secrets count.
+    try {
+      await git(['rev-parse', '--is-inside-work-tree'], undefined, targetPath)
+      for (const file of (await git(['ls-files'], undefined, targetPath)).trim().split('\n')) {
+        if (file && secretPath(file)) trackedSecrets.add(file)
+      }
+    } catch {
+      allSecrets = true
+    }
+    return walk(targetPath)
+  }
+  allSecrets = true
   const temp = await mkdtemp(path.join(os.tmpdir(), 'leak-scan-'))
   try {
     await extract(targetPath, temp)
@@ -241,6 +274,13 @@ async function diff(range) {
   } catch (error) {
     fail(`git diff failed: ${error.message}`)
   }
+  let paths
+  try {
+    paths = await git(['diff', '--name-only', '--diff-filter=ACMR', range, '--', '.'])
+  } catch (error) {
+    fail(`git diff failed: ${error.message}`)
+  }
+  for (const changed of paths.trim().split('\n')) if (changed && secretPath(changed)) hits.push(`${changed}:1`)
   const records = []
   let file = ''
   let line = 0
@@ -259,9 +299,27 @@ async function diff(range) {
     line += 1
   }
   // Added lines carry their own number; scanText numbers from 1, so map back.
+  const rangeParts = range.split(/\.{2,3}/)
+  const endRev = range.includes('..') ? (rangeParts.pop() || 'HEAD') : null
+  const hashes = new Map()
   for (const record of records) {
+    if (secretPath(record.file)) { hits.push(`${record.file}:${record.line}`); continue }
+    let fullHash = ''
+    if (audited.has(record.file)) {
+      if (!hashes.has(record.file)) {
+        try {
+          const body = endRev === null
+            ? await readFile(path.join(ROOT, record.file))
+            : await git(['show', `${endRev}:${record.file}`])
+          hashes.set(record.file, createHash('sha256').update(body).digest('hex'))
+        } catch {
+          hashes.set(record.file, '')
+        }
+      }
+      fullHash = hashes.get(record.file)
+    }
     const before = hits.length
-    scanText(record.file, record.text)
+    scanText(record.file, record.text, fullHash)
     for (let i = before; i < hits.length; i += 1) hits[i] = `${record.file}:${record.line}`
   }
 }
@@ -296,7 +354,7 @@ else if (realMode === 'diff' || realMode === 'commits') {
   if (!arg) fail('diff/commits need a revision range')
   if (realMode === 'diff') await diff(arg)
   else await commits(arg)
-} else fail('usage: leak-scan.mjs tree [path|archive] --words <file> | diff|commits <range> --words <file>')
+} else fail('usage: leak-scan.mjs tree [path|archive] [--words <file>] | diff|commits <range> [--words <file>]')
 
 for (const hit of [...new Set(hits)].sort()) console.log(hit)
 if (errors > 0) {

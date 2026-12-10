@@ -5,8 +5,9 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import type { ApiConfig } from '../src/config.js'
-import type { Db, PageRow } from '../src/db.js'
+import type { Db } from '../src/db.js'
 import { Paths } from '../src/paths.js'
+import type { PageRow } from '../src/pages/schema.js'
 import { PreviewPublisher } from '../src/preview.js'
 
 let root: string
@@ -20,15 +21,22 @@ let publisher: PreviewPublisher
 const db = {
   task: () => ({ id: 't1', user_id: 'u1', title: '页面' }),
   pageByTask: () => page,
+  pageVersion: (_id: string, version: number) => {
+    const row = versions.find((one) => one.version === version)
+    return row && { ...row, created_at: 0, manifest_json: null, round_id: null, status: 'final', content_hash: null, attempts: 0, restored_from: null }
+  },
   insertPage: (row: PageRow) => {
     page = row
   },
   updatePage: (_id: string, change: { title?: string }) => {
     if (page && change.title) page.title = change.title
   },
-  appendPageVersion: (row: { version: number; bytes: number }) => {
+  appendPageVersion: (row: { version: number; bytes: number }, _current: number, _expected?: number, title?: string) => {
     versions.push(row)
-    if (page) page.current_version = row.version
+    if (page) {
+      page.current_version = row.version
+      if (title) page.title = title
+    }
   },
   page: () => page,
   sharesFor: () => [],
@@ -78,8 +86,8 @@ describe('preview publishing', () => {
 
   it('refuses an invalid manifest and leaves no version behind', async () => {
     await publicFile('index.html', '<p>ok</p>')
-    await publicFile('zing.page.json', JSON.stringify({ capabilities: { network: { origins: ['http://example.com'] } } }))
-    await expect(publisher.publish('u1', 't1')).rejects.toThrow(/zing\.page\.json/)
+    await publicFile('.artifact.json', JSON.stringify({ capabilities: { network: { origins: ['http://example.com'] } } }))
+    await expect(publisher.publish('u1', 't1')).rejects.toThrow(/\.artifact\.json/)
     const id = page!.id
     expect(await readdir(path.join(config.artifactsDir, 'pages', id)).catch(() => [])).toEqual([])
     expect(versions).toEqual([])

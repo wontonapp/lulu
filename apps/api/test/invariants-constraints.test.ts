@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
 import { ensureBlindSchema } from '../src/mint/blind-schema.js'
-import { ensureMintSchema } from '../src/mint/schema.js'
+import { ensureMintSchema, repairBountyMigratedRows } from '../src/mint/schema.js'
 
 /** The database itself refuses rows that break the economy invariants. */
 
@@ -130,11 +130,17 @@ describe('trades', () => {
 })
 
 describe('bounties', () => {
-  it('need a taker once taken', () => {
+  it('does not carry the retired single-taker columns', () => {
+    const cols = built.db.raw.prepare("PRAGMA table_info('bounties')").all() as unknown as { name: string }[]
+    expect(cols.map((column) => column.name)).not.toContain('delivered_at')
+    expect(cols.map((column) => column.name)).not.toContain('auto_confirm_at')
+  })
+
+  it('only knows open, settled and cancelled', () => {
     const insert = built.db.raw.prepare(
-      "INSERT INTO bounties (id, poster_id, title, credits, status, taker_id, deadline_at, created_at, updated_at) VALUES (?, ?, 'b', 1, ?, NULL, 0, 0, 0)",
+      "INSERT INTO bounties (id, poster_id, title, credits, status, deadline_at, auto_settle_at, created_at, updated_at) VALUES (?, ?, 'b', 1, ?, 0, 0, 0, 0)",
     )
-    expect(() => insert.run('b-taken', user, 'taken')).toThrow()
+    expect(() => insert.run('b-paid', user, 'paid')).toThrow()
     expect(() => insert.run('b-open', user, 'open')).not.toThrow()
   })
 })
@@ -180,6 +186,9 @@ describe('old databases', () => {
       INSERT INTO mint_orders (id, user_id, kind, request, held_credits, bound_held, deadline_at, created_at) VALUES ('o', 'u', 'transform', '{}', 3, 1, 0, 0);
       INSERT INTO tax_rates VALUES ('transform', 4, 1, 0, 'system');
       INSERT INTO bounties (id, poster_id, title, credits, deadline_at, created_at, updated_at) VALUES ('b', 'u', 't', 1, 0, 0, 0);
+      INSERT INTO bounties (id, poster_id, title, credits, status, taker_id, deadline_at, created_at, updated_at) VALUES ('b-taken', 'u', 't', 1, 'taken', 'v', 0, 0, 0);
+      INSERT INTO bounties (id, poster_id, title, credits, status, taker_id, deliverable_ref, deadline_at, created_at, updated_at) VALUES ('b-delivered', 'u', 't', 1, 'delivered', 'v', 'ref', 0, 0, 0);
+      INSERT INTO bounties (id, poster_id, title, credits, status, taker_id, deliverable_ref, deadline_at, created_at, updated_at) VALUES ('b-paid', 'u', 't', 1, 'paid', 'v', 'ref', 0, 0, 0);
       INSERT INTO blind_machines VALUES ('m', 't', 'transform', 1, 1, 0, 0);
       INSERT INTO blind_pity VALUES ('u', 'm', 3, 4);
       INSERT INTO resale_listings (id, kind, asset_id, seller_id, price, created_at) VALUES ('l', 'potion', 'p', 'u', 5, 0);
@@ -194,6 +203,43 @@ describe('old databases', () => {
     expect((old.prepare("SELECT COUNT(*) AS n FROM trades WHERE status = 'open'").get() as { n: number }).n).toBe(1)
     expect(() => old.exec("UPDATE item_definitions SET price = -1")).toThrow()
     expect(() => old.exec("INSERT INTO blind_pity VALUES ('u', 'm', -1, 0)")).toThrow()
+    expect((old.prepare("SELECT status FROM bounties WHERE id = 'b'").get() as { status: string }).status).toBe('open')
+    expect((old.prepare("SELECT COUNT(*) AS n FROM bounty_takers WHERE bounty_id = 'b-taken'").get() as { n: number }).n).toBe(1)
+    expect(old.prepare("SELECT status FROM bounties WHERE id = 'b-delivered'").get()).toMatchObject({ status: 'open' })
+    expect((old.prepare("SELECT COUNT(*) AS n FROM bounty_deliveries WHERE bounty_id = 'b-delivered'").get() as { n: number }).n).toBe(1)
+    expect((old.prepare("SELECT status, best_delivery_id FROM bounties WHERE id = 'b-paid'").get() as { status: string; best_delivery_id: string | null }).status).toBe('settled')
+    expect(old.prepare("SELECT best_delivery_id FROM bounties WHERE id = 'b-paid'").get()).toMatchObject({ best_delivery_id: expect.any(String) })
+    const orderCols = old.prepare("PRAGMA table_info('mint_orders')").all() as unknown as { name: string }[]
+    expect(orderCols.map((column) => column.name)).toEqual(expect.arrayContaining(['extra_bound', 'extra_tradable']))
+    const migrated = old.prepare("SELECT deadline_at, auto_settle_at FROM bounties WHERE id = 'b-delivered'").get() as { deadline_at: number; auto_settle_at: number }
+    expect(migrated.deadline_at).toBe(0)
+    expect(migrated.auto_settle_at - migrated.deadline_at).toBeGreaterThanOrEqual(7 * 86_400_000)
     old.close()
+  })
+
+  it('repairs v6 bounties and drops the retired columns', () => {
+    const raw = new DatabaseSync(':memory:')
+    raw.exec(`CREATE TABLE bounties (
+      id TEXT PRIMARY KEY, poster_id TEXT NOT NULL, title TEXT NOT NULL, credits INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open', deadline_at INTEGER NOT NULL, auto_settle_at INTEGER NOT NULL,
+      best_delivery_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, settled_at INTEGER,
+      delivered_at INTEGER, auto_confirm_at INTEGER);
+      CREATE TABLE bounty_deliveries (id TEXT PRIMARY KEY, bounty_id TEXT NOT NULL, delivered_at INTEGER NOT NULL);
+      INSERT INTO bounties VALUES ('stale', 'p', 't', 10, 'open', 100, 101, NULL, 0, 0, NULL, 50, 101);
+      INSERT INTO bounty_deliveries VALUES ('d', 'stale', 50);
+      INSERT INTO bounties VALUES ('fresh', 'p', 't', 10, 'open', 10, 604800010, NULL, 0, 0, NULL, 10, 604800010);
+      INSERT INTO bounty_deliveries VALUES ('d2', 'fresh', 10);
+      INSERT INTO bounties VALUES ('late-cutoff', 'p', 't', 10, 'open', 120, 604800050, NULL, 0, 0, NULL, 50, 604800050);
+      INSERT INTO bounty_deliveries VALUES ('d3', 'late-cutoff', 50);`)
+    repairBountyMigratedRows(raw)
+    const cols = raw.prepare("PRAGMA table_info('bounties')").all() as unknown as { name: string }[]
+    expect(cols.map((column) => column.name)).not.toContain('delivered_at')
+    expect(cols.map((column) => column.name)).not.toContain('auto_confirm_at')
+    expect(raw.prepare("SELECT deadline_at, auto_settle_at FROM bounties WHERE id = 'stale'").get()).toMatchObject({ deadline_at: 50, auto_settle_at: 50 + 7 * 86_400_000 })
+    expect(raw.prepare("SELECT deadline_at, auto_settle_at FROM bounties WHERE id = 'fresh'").get()).toMatchObject({ deadline_at: 10, auto_settle_at: 604800010 })
+    repairBountyMigratedRows(raw)
+    expect(raw.prepare("SELECT deadline_at, auto_settle_at FROM bounties WHERE id = 'late-cutoff'").get()).toMatchObject({ deadline_at: 50, auto_settle_at: 604800050 })
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM bounties").get()).toMatchObject({ n: 3 })
+    raw.close()
   })
 })

@@ -29,12 +29,12 @@ describe('tool timeout', () => {
   it('uses the timeout the tool call asked for when it is longer', async () => {
     const ctx = harness()
     const tools = buildTools(ctx, async () => undefined, ctx.signal) as unknown as Record<string, Executable>
-    await expect(tools['shell.run']!.execute({ command: 'slow', timeoutMs: 500 }, { toolCallId: 'c1' })).resolves.toEqual({ ok: true })
+    await expect(tools['shell_run']!.execute({ command: 'slow', timeoutMs: 500 }, { toolCallId: 'c1' })).resolves.toEqual({ ok: true })
   })
 
   it('still cuts a call that asked for nothing at the configured limit', async () => {
     const ctx = harness()
     const tools = buildTools(ctx, async () => undefined, ctx.signal) as unknown as Record<string, Executable>
-    await expect(tools['shell.run']!.execute({ command: 'slow' }, { toolCallId: 'c2' })).rejects.toMatchObject({ category: 'tool_timeout' })
+    await expect(tools['shell_run']!.execute({ command: 'slow' }, { toolCallId: 'c2' })).rejects.toMatchObject({ category: 'tool_timeout' })
   })
 })

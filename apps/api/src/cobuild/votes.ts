@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto'
 
-import type { EventPayloads } from '@cellar/shared'
-
 import type { ApiConfig } from '../config.js'
 import type { Db } from '../db.js'
 import { HttpError, type TaskManager } from '../tasks.js'
@@ -18,6 +16,7 @@ interface VoteRow {
   status: string
   result: string | null
   decided_by: string | null
+  created_at: number
   reason: string | null
 }
 
@@ -86,10 +85,19 @@ export class Votes {
 
   ballot(voteId: string, userId: string, optionId: unknown): void {
     const vote = this.#row(voteId)
-    if (!vote || vote.status !== 'open') throw new HttpError(409, 'conflict', '投票没开或已经结束')
+    if (!vote) throw new HttpError(404, 'not_found', '没有这个投票')
+    if (vote.status !== 'open') throw new HttpError(409, 'conflict', '投票没开或已经结束')
+    if (vote.closes_at <= Date.now()) throw new HttpError(409, 'conflict', '投票已经结束')
+    const build = this.#deps.db.raw.prepare('SELECT status FROM cobuilds WHERE id = ?').get(vote.build_id) as { status: string } | undefined
+    if (!build || build.status !== 'live') throw new HttpError(409, 'ended', '共建已经结束')
     const options = JSON.parse(vote.options) as Option[]
     if (!options.some((option) => option.id === optionId)) throw new HttpError(400, 'invalid_input', '没有这个选项')
-    this.#deps.db.raw.prepare('INSERT OR REPLACE INTO cobuild_ballots (vote_id, user_id, option_id, created_at) VALUES (?, ?, ?, ?)').run(voteId, userId, String(optionId), Date.now())
+    try {
+      this.#deps.db.raw.prepare('INSERT INTO cobuild_ballots (vote_id, user_id, option_id, created_at) VALUES (?, ?, ?, ?)').run(voteId, userId, String(optionId), Date.now())
+    } catch (error) {
+      if (String((error as Error).message).includes('UNIQUE')) throw new HttpError(409, 'already_voted', '这次投票已经投过了')
+      throw error
+    }
   }
 
   async close(voteId: string, reason?: unknown, winnerOptionId?: unknown): Promise<unknown> {
@@ -164,15 +172,34 @@ export class Votes {
     return due.length
   }
 
-  view(voteId: string): unknown {
+  view(voteId: string, userId: string): unknown {
     const vote = this.#row(voteId)
     if (!vote) throw new HttpError(404, 'not_found', '没有这个投票')
-    const counts = this.#deps.db.raw.prepare('SELECT option_id AS optionId, COUNT(*) AS n FROM cobuild_ballots WHERE vote_id = ? GROUP BY option_id').all(voteId)
-    return { vote: { ...vote, options: JSON.parse(vote.options), result: vote.result ? JSON.parse(vote.result) : null }, counts }
+    return { vote: this.#view(vote, userId) }
   }
 
-  list(buildId: string): unknown[] {
-    const rows = this.#deps.db.raw.prepare('SELECT * FROM cobuild_votes WHERE build_id = ? ORDER BY created_at DESC').all(buildId) as unknown as VoteRow[]
-    return rows.map((row) => ({ ...row, options: JSON.parse(row.options), result: row.result ? JSON.parse(row.result) : null }))
+  list(buildId: string, userId: string, limit?: number): unknown[] {
+    const sql = `SELECT * FROM cobuild_votes WHERE build_id = ? ORDER BY created_at DESC${limit === undefined ? '' : ' LIMIT ?'}`
+    const rows = this.#deps.db.raw.prepare(sql).all(...(limit === undefined ? [buildId] : [buildId, limit])) as unknown as VoteRow[]
+    return rows.map((row) => this.#view(row, userId))
+  }
+
+  #view(row: VoteRow, userId: string): Record<string, unknown> {
+    const counts = this.#deps.db.raw.prepare('SELECT option_id AS optionId, COUNT(*) AS n FROM cobuild_ballots WHERE vote_id = ? GROUP BY option_id').all(row.id)
+    const mine = this.#deps.db.raw.prepare('SELECT option_id AS optionId FROM cobuild_ballots WHERE vote_id = ? AND user_id = ?').get(row.id, userId) as { optionId: string } | undefined
+    return {
+      id: row.id,
+      buildId: row.build_id,
+      kind: row.kind,
+      options: JSON.parse(row.options),
+      closesAt: new Date(row.closes_at).toISOString(),
+      createdAt: new Date(row.created_at).toISOString(),
+      status: row.status,
+      result: row.result ? JSON.parse(row.result) : null,
+      decidedBy: row.decided_by,
+      reason: row.reason,
+      counts,
+      myOptionId: mine?.optionId ?? null,
+    }
   }
 }

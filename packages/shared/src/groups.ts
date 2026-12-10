@@ -1,3 +1,5 @@
+import type { MessageReactionView } from './reactions.js'
+
 /** Group chat shapes shared by API and web. */
 
 /** `小明的噜噜`, with a space only after a Latin name to keep it readable. */
@@ -52,15 +54,23 @@ export interface GroupMember {
 export interface GroupMessageView {
   id: string
   seq: number
+  clientId?: string | null
+  read?: boolean
   role: 'user' | 'assistant' | 'system'
   text: string
+  /** Server-decided gray-line category; public copy is in the web shell. */
+  notice?: string | null
+  noticeArg?: string | null
   attachments: string[]
+  reactions?: MessageReactionView[]
   createdAt: string
   mine: boolean
   agent: boolean
   sender: GroupSender | null
   mentions: GroupMentionView[]
 }
+
+import type { StatusNote } from './status-note.js'
 
 export interface GroupView {
   id: string
@@ -70,6 +80,8 @@ export interface GroupView {
   owner: boolean
   joined: boolean
   muted: boolean
+  trusted: boolean
+  statusNotes: StatusNote[]
   members: GroupMember[]
   /** This viewer's daily cap for this group; null when unset. */
   myLimit: { points: number; action: 'pause' | 'remind' } | null
@@ -80,9 +92,12 @@ export interface GroupView {
   typing: string[]
   messages: GroupMessageView[]
   /** Read boundary at open; fetches pass it back as `since`. */
-  readAt: number
+  readSeq: number
   unread: number
   firstUnreadId: string | null
+  firstUnreadSeq: number | null
+  /** Highest seq any other member has read, for live ticks. */
+  peersReadSeq?: number
 }
 
 export interface GroupSummary {
@@ -92,6 +107,7 @@ export interface GroupSummary {
   images: string[]
   lastMessage: string | null
   unread: number
+  trusted: boolean
   typing: string[]
   updatedAt: string
 }
@@ -120,6 +136,7 @@ export interface FaceCodeView {
   expiresAt: number
   /** Set once the first person entered. */
   groupId: string | null
+  owner: string | null
   full: boolean
   members: FaceWaiterView[]
 }

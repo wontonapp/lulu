@@ -24,8 +24,8 @@ let side: TaskRow
 let card: TaskRow
 let main: TaskRow
 
-function hook(taskId: string, kind: 'main' | 'side' | 'task' = 'main') {
-  return { userId: 'alice', taskId, kind, emit: async () => undefined }
+function hook(taskId: string, kind: 'main' | 'side' | 'task' | 'cobuild' | 'friend' | 'group' = 'main') {
+  return { userId: 'alice', taskId, kind }
 }
 
 function config(root: string): ApiConfig {
@@ -222,10 +222,25 @@ describe('deletion and reporting', () => {
 
 describe('tool registration', () => {
 
-  it('gives five tools to the main chat, two to a side chat, none to a card', () => {
+  it('gives all five tools to the main chat and to a card, two to a side chat', () => {
     expect(Object.keys(buildHistoryTools(service, hook(main.id)))).toHaveLength(5)
     expect(Object.keys(buildHistoryTools(service, hook(side.id, 'side'))).sort()).toEqual(['read_history', 'search_history'])
-    expect(buildHistoryTools(service, hook(card.id, 'task'))).toEqual({})
+    expect(Object.keys(buildHistoryTools(service, hook(card.id, 'task'))).sort()).toEqual(['list_work', 'list_work_files', 'read_history', 'read_work_file', 'search_history'])
+  })
+
+  it('gives guest and cobuild sessions no history at all', () => {
+    for (const kind of ['cobuild', 'friend', 'group'] as const) {
+      expect(buildHistoryTools(service, hook(card.id, kind))).toEqual({})
+      expect(service.search(alice, kind, card.id, { query: '邀请页' })).toEqual({ hits: [], next: null })
+    }
+  })
+
+  it('lets a card find and read a deliverable from older work', async () => {
+    const fileId = await deliver(side, '邀请页.html', '<h1>邀请页</h1>')
+    expect(service.search(alice, 'task', card.id, { query: '邀请页' }).hits.length).toBeGreaterThan(0)
+    expect(service.listFiles(alice, 'task', card.id, side.id).files.map((file) => file.name)).toContain('邀请页.html')
+    const read = await service.readFile(alice, 'task', card.id, { workId: side.id, fileId, version: 1 })
+    expect(read.text).toContain('邀请页')
   })
 })
 

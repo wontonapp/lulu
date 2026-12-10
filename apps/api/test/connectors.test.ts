@@ -9,6 +9,7 @@ import { buildApp, type BuiltApp } from '../src/app.js'
 import { classifyError, ConnectorError } from '../src/connectors/types.js'
 import { exposeConnectorTools, ownerTurn } from '../src/connectors/expose.js'
 import { buildConnectorToolbox, buildConnectorTools } from '../src/connectors/agent-tools.js'
+import { ToolRegistry } from '../src/tools/registry.js'
 import { ConnectorCrypto, parseKey } from '../src/connectors/crypto.js'
 
 const TOKEN = 'supersecret-token-9f3a'
@@ -20,11 +21,13 @@ interface FakeMcp {
   descriptions: string[]
   status: number
   calls: { name: string; args: Record<string, unknown> }[]
+  auth: string[]
 }
 
 async function fakeMcp(status = 200): Promise<FakeMcp> {
-  const state: FakeMcp = { url: '', descriptions: ['读一条测试记录', '写一条测试记录'], status, calls: [] }
+  const state: FakeMcp = { url: '', descriptions: ['读一条测试记录', '写一条测试记录'], status, calls: [], auth: [] }
   const server = createServer(async (request, response) => {
+    state.auth.push(request.headers.authorization ?? '')
     if (request.method === 'GET') {
       response.writeHead(405).end()
       return
@@ -164,7 +167,7 @@ describe('connector lifecycle', () => {
     expect(row?.tools).toHaveLength(2)
 
     const called = await built.connectors.callTool(userId, id, 'task-1', 'read', {})
-    expect(JSON.stringify(called)).toContain('••••9f3a')
+    expect(JSON.stringify(called)).toContain('[REDACTED]')
     expect(JSON.stringify(called)).not.toContain(TOKEN)
     expect(source.calls[0]?.name).toBe('read')
 
@@ -187,6 +190,10 @@ describe('connector lifecycle', () => {
     })
     expect(patched.statusCode).toBe(200)
     expect((patched.json() as { connector: { hint: string } }).connector.hint).toBe('••••abcd')
+    expect(source.auth.at(-1)).toContain('replacement-token-abcd')
+    const stored = built.connectorStore.raw(userId, id)!
+    expect(String(stored.headers_json)).toContain('${token}')
+    expect(String(stored.headers_json)).not.toContain('replacement-token-abcd')
   })
 
   it('marks an update when the tool contract changes and applies it', async () => {
@@ -225,12 +232,29 @@ describe('connector lifecycle', () => {
     expect(preview.statusCode).toBe(422)
     expect((preview.json() as { error: { category: string } }).error.category).toBe('token_invalid')
   })
+
+  it('does not start OAuth for a preview that never required it', async () => {
+    const source = await fakeMcp()
+    const { built, cookie } = await harness()
+    const preview = await built.app.inject({ method: 'POST', url: '/api/connectors/preview', headers: { cookie }, payload: { url: source.url, fields: { token: TOKEN } } })
+    const start = await built.app.inject({ method: 'POST', url: '/api/connectors/oauth/start', headers: { cookie }, payload: { previewId: (preview.json() as { previewId: string }).previewId } })
+    expect(start.statusCode).toBe(422)
+  })
+
+  it('rejects wrong field types with invalid_input', async () => {
+    const { built, cookie } = await harness()
+    const result = await built.app.inject({ method: 'POST', url: '/api/connectors/preview', headers: { cookie }, payload: { url: 'https://x.example', fields: { token: 3 } } })
+    expect(result.statusCode).toBe(400)
+    expect((result.json() as { error: { category: string } }).error.category).toBe('invalid_input')
+  })
 })
 
 describe('connector errors', () => {
   it('has an answer for every category', () => {
     expect(classifyError(new ConnectorError('disconnected', ''))).toBe('disconnected')
     expect(classifyError(new Error('401 Unauthorized'))).toBe('token_invalid')
+    expect(classifyError(Object.assign(new Error('no'), { status: 403 }))).toBe('scope_missing')
+    expect(classifyError(Object.assign(new Error('no'), { status: 502 }))).toBe('upstream_error')
     expect(classifyError(new Error('ERR_PROXY_CONNECTION_FAILED'))).toBe('egress_blocked')
     expect(classifyError(new Error('fetch failed'))).toBe('connect_failed')
     expect(classifyError(Object.assign(new Error('bad'), { status: 503 }))).toBe('upstream_error')
@@ -240,23 +264,32 @@ describe('connector errors', () => {
 })
 
 describe('agent exposure', () => {
-  it('names tools connector:<id>/<tool> and only the owner may fire them', async () => {
+  it('names tools connector_<id>/<tool> and only the owner may fire them', async () => {
     const source = await fakeMcp()
     const { built, cookie, userId } = await harness()
     const { id } = await install(built, cookie, source.url)
-    const tools = exposeConnectorTools(built.connectorStore, userId).filter((tool) => (tool as { connectorId?: string }).connectorId === id)
+    const tools = exposeConnectorTools(built.connectorStore, userId).filter((tool) => tool.connectorId === id)
     expect(tools).toHaveLength(2)
-    expect(tools[0]?.name.startsWith('connector:')).toBe(true)
-    expect(tools[0]?.name.endsWith('/read')).toBe(true)
+    expect(tools[0]?.name.startsWith('connector_')).toBe(true)
+    expect(tools[0]?.name.includes('_read_')).toBe(true)
     const events: { kind: string; payload: Record<string, unknown> }[] = []
-    const toolSet = buildConnectorTools(built.connectors, built.connectorStore, {
+    const registry = new ToolRegistry({
+      taskId: 'task-9',
+      signal: new AbortController().signal,
+      config: { toolTimeoutMs: 30_000 },
+      visitor: false,
+      write: async () => undefined,
+      emit: async (kind, payload) => {
+        events.push({ kind, payload: payload as Record<string, unknown> })
+      },
+      onCall: () => undefined,
+      onError: () => undefined,
+      onSettled: () => undefined,
+    })
+    const toolSet = registry.register('connectors', buildConnectorTools(built.connectors, built.connectorStore, {
       taskId: 'task-9',
       userId,
-      emit: async (kind, payload) => {
-        events.push({ kind, payload })
-      },
-      signal: new AbortController().signal,
-    })
+    }), { eventPayload: () => ({ connectorId: id }) })
     expect(tools[0]?.inputSchema).toEqual({ type: 'object', properties: { id: { type: 'string', description: '记录 id' } }, required: ['id'] })
     const name = tools[0]!.name
     expect((toolSet[name]!.inputSchema as { jsonSchema: unknown }).jsonSchema).toEqual(tools[0]?.inputSchema)
@@ -277,26 +310,24 @@ describe('agent exposure', () => {
     const toolbox = buildConnectorToolbox(built.connectors, built.connectorStore, {
       taskId: 'task-10',
       userId,
-      emit: async () => undefined,
-      signal: new AbortController().signal,
       readOnly: true,
     })
     const initial = Object.keys(toolbox.tools)
-    expect(initial.filter((name) => name.endsWith('/__tools'))).toHaveLength(2)
-    expect(initial).toContain('connector.load')
-    expect(initial.some((name) => name.endsWith('/read'))).toBe(false)
-    const directory = toolbox.tools[initial.find((name) => name.endsWith('/__tools'))!]!
-    const names = (await directory.execute?.({}, { toolCallId: 'call-10' } as never)) as string[]
+    expect(initial.filter((name) => name.startsWith('connector_dir_'))).toHaveLength(2)
+    expect(initial).toContain('connector_load')
+    expect(initial.some((name) => name.includes('_read_'))).toBe(false)
+    const directory = toolbox.tools[initial.find((name) => name.startsWith('connector_dir_'))!]!
+    const names = ((await directory.execute?.({}, { toolCallId: 'call-10' } as never)) as { tools: string[] }).tools
     expect(names).toHaveLength(1)
-    expect(names[0]!.endsWith('/read')).toBe(true)
+    expect(names[0]!.includes('_read_')).toBe(true)
     const expanded = toolbox.toolsForStep()!
-    expect(Object.keys(expanded).filter((name) => name.endsWith('/read'))).toHaveLength(1)
-    expect(Object.keys(expanded).some((name) => name.endsWith('/write'))).toBe(false)
-    await toolbox.tools['connector.load']!.execute?.(
+    expect(Object.keys(expanded).filter((name) => name.includes('_read_'))).toHaveLength(1)
+    expect(Object.keys(expanded).some((name) => name.includes('_write_'))).toBe(false)
+    await toolbox.tools['connector_load']!.execute?.(
       { connectors: built.connectorStore.forUser(userId).map((connector) => connector.id) },
       { toolCallId: 'call-11' } as never,
     )
-    expect(Object.keys(toolbox.toolsForStep()!).filter((name) => name.endsWith('/read'))).toHaveLength(2)
+    expect(Object.keys(toolbox.toolsForStep()!).filter((name) => name.includes('_read_'))).toHaveLength(2)
   })
 })
 

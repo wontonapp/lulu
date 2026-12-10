@@ -40,7 +40,6 @@ describe('task-tree file access', () => {
           continue
         }
         if (file === 'packages/storage/src/copy.ts') continue
-        if (file === 'packages/storage/src/layout.ts' && /mergeDir|copyFile/.test(line)) continue
         if (file === 'apps/api/src/auth.ts') continue
         expect(line, `${file}: ${line.trim()}`).toMatch(/\/proc\/self\/fd|safe|openBeneath/)
       }

@@ -1,12 +1,49 @@
 import type { CSSProperties } from 'react'
 
-import { Flask } from '@/components/icons'
 import { cn } from '@/lib/utils'
 
+import { displayTone } from './capsule/tone'
 import { Cover } from './media'
 import type { Machine, MachineEntry } from './data'
 
 const TIER_ORDER = { common: 0, rare: 1, hidden: 2 } as const
+const POTION_TONE: Record<string, string> = {
+  nod: '--icon-chat', shake: '--icon-lulu', spin: '--icon-people', startle: '--icon-danger',
+  sway: '--icon-work', sparkle: '--icon-money', squash: '--icon-system', stretch: '--icon-time',
+}
+const POTION_GLYPH: Record<string, string> = {
+  nod: '↓', shake: '↔', spin: '↻', startle: '!', sway: '~', sparkle: '✦', squash: '⤓', stretch: '⤒',
+}
+const POTION_BY_NAME: Record<string, string> = {
+  点头: 'nod', 摇头: 'shake', 转圈: 'spin', 吓一跳: 'startle', 摇摆舞: 'sway', 星星闪光: 'sparkle', 压扁回弹: 'squash', 伸懒腰: 'stretch',
+}
+const POTION_TONES = Object.values(POTION_TONE)
+
+function potionKey(id: string, name: string): string {
+  if (id !== '') return POTION_BY_NAME[id] ?? id
+  return POTION_BY_NAME[name] ?? name
+}
+
+function potionTone(key: string): string {
+  const known = POTION_TONE[key]
+  if (known) return known
+  let hash = 0
+  for (const char of key) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0
+  return POTION_TONES[hash % POTION_TONES.length]!
+}
+
+/** One potion bottle per effect: the five shipped portraits are the same picture. */
+export function PotionArt({ id = '', name = '', className }: { id?: string; name?: string; className?: string }) {
+  const key = potionKey(id, name)
+  return (
+    <svg viewBox="0 0 40 40" className={cn('size-full', className)} style={{ color: `var(${potionTone(key)})` }} aria-hidden>
+      <rect x="14" y="4" width="12" height="5" rx="2" fill="currentColor" opacity="0.6" />
+      <path d="M16 9h8v3.2c4 1.8 6.5 5.4 6.5 9.8 0 6.7-4.7 11.5-10.5 11.5S9.5 28.7 9.5 22c0-4.4 2.5-8 6.5-9.8Z" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M10.2 23.4h19.6c-.3 5.6-4.6 9.8-9.8 9.8s-9.5-4.2-9.8-9.8Z" fill="currentColor" fillOpacity="0.72" />
+      <text x="20" y="30" textAnchor="middle" fontSize="11" fontWeight="600" fill="white" stroke="currentColor" strokeWidth="0.6" paintOrder="stroke">{POTION_GLYPH[key] ?? (name.slice(0, 1) || '·')}</text>
+    </svg>
+  )
+}
 const TIER_RING = { common: 'ring-border', rare: 'ring-info/50', hidden: 'ring-warn/70' } as const
 
 /** Slot for one reel entry: the art, a plain silhouette while material is missing, or ？ for hidden. */
@@ -23,9 +60,8 @@ export function GachaSlot({ entry, fluid = false, potion = false }: { entry: Mac
       {entry.tier === 'hidden' ? (
         <span className="grid size-full place-items-center text-base font-semibold text-warn">？</span>
       ) : potion ? (
-        <div className="flex size-full flex-col items-center justify-center gap-0.5 bg-[color-mix(in_srgb,var(--tone)_12%,var(--card))] p-0.5">
-          <Flask className="size-5 shrink-0" aria-hidden />
-          <span className="w-full truncate text-center text-[9px] leading-none">{entry.name}</span>
+        <div className={cn('size-full bg-[color-mix(in_srgb,var(--tone)_10%,var(--card))] p-0.5', !entry.owned && 'opacity-90')}>
+          <PotionArt id={entry.id} name={entry.name} />
         </div>
       ) : entry.portrait ? (
         <div className={entry.owned ? 'size-full' : 'size-full opacity-80 grayscale-[.35] dark:opacity-60'}>
@@ -64,21 +100,22 @@ export function GachaCabinet({ machine, full = false, onOpen }: { machine: Machi
       className="w-full min-w-0 overflow-hidden rounded-2xl border-2 bg-card shadow-sm"
       style={{ '--tone': machine.color, borderColor: 'var(--tone)' } as CSSProperties}
     >
-      <div className="border-b-2 bg-[color-mix(in_srgb,var(--tone)_18%,var(--card))] px-3 pt-2.5 pb-2">
-        <div className="mx-auto h-6 w-16 rounded-t-full border-2 border-b-0 border-[color-mix(in_srgb,var(--tone)_55%,var(--border))] bg-background/50" />
-      </div>
-      <div className="p-2">
-        {full ? (
-          <div className="grid grid-cols-6 gap-1.5 rounded-lg bg-background/60 p-2">
+      {full ? (
+        <div className="relative m-2 overflow-hidden rounded-t-[2.5rem] rounded-b-xl border-2 border-[color-mix(in_srgb,var(--tone)_45%,var(--border))] bg-[linear-gradient(to_bottom,color-mix(in_srgb,var(--tone)_20%,var(--card)),color-mix(in_srgb,var(--tone)_6%,var(--card)))] px-2 pt-7 pb-2">
+          <span aria-hidden className="pointer-events-none absolute inset-x-5 top-1.5 h-2 rounded-full bg-white/45 blur-[1px] dark:bg-white/12" />
+          <div className="scrollbar-thin relative grid max-h-[38dvh] grid-cols-6 gap-1.5 overflow-y-auto overscroll-contain rounded-lg bg-background/60 p-2 md:max-h-[42dvh]">
             {shown.map((entry) => <GachaSlot key={entry.id} entry={entry} fluid potion={machine.kind === 'transform'} />)}
           </div>
-        ) : (
-          <div className="flex gap-1.5 overflow-hidden rounded-lg bg-background/60 p-1.5">
+        </div>
+      ) : (
+        <div className="relative m-2 overflow-hidden rounded-t-[2.5rem] rounded-b-xl border-2 border-[color-mix(in_srgb,var(--tone)_45%,var(--border))] bg-[linear-gradient(to_bottom,color-mix(in_srgb,var(--tone)_20%,var(--card)),color-mix(in_srgb,var(--tone)_6%,var(--card)))] px-2 pt-6 pb-2">
+          <span aria-hidden className="pointer-events-none absolute inset-x-5 top-1.5 h-2 rounded-full bg-white/45 blur-[1px] dark:bg-white/12" />
+          <div className="relative flex gap-1.5 overflow-hidden">
             {shown.map((entry) => <GachaSlot key={entry.id} entry={entry} potion={machine.kind === 'transform'} />)}
             {rest > 0 && <span className="grid size-10 shrink-0 place-items-center rounded-md bg-muted text-[11px] text-muted-foreground">+{rest}</span>}
           </div>
-        )}
-      </div>
+        </div>
+      )}
       <div className="flex items-center justify-between gap-2 px-3 pb-2.5">
         {full && onOpen ? (
           <button type="button" className="rounded-full focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" onClick={onOpen} aria-label="扭一次">
@@ -88,10 +125,26 @@ export function GachaCabinet({ machine, full = false, onOpen }: { machine: Machi
           knob
         )}
         <div className="ml-auto text-right">
-          <p className="text-xs font-medium">{machine.price} 点</p>
+          <p className="text-xs font-medium">{machine.price} 点数</p>
           <p className="text-[11px] text-muted-foreground tabular-nums">{machine.total > 0 ? `已有 ${entries.filter((entry) => entry.owned).length}/${machine.total}` : '还没上款'}</p>
         </div>
       </div>
+    </div>
+  )
+}
+
+/** What the machine holds, for pages where the machine itself is drawn elsewhere. */
+export function GachaReel({ machine, hideProgress = false }: { machine: Machine; hideProgress?: boolean }) {
+  const entries = [...machine.entries].sort((a, b) => TIER_ORDER[a.tier] - TIER_ORDER[b.tier])
+  return (
+    <div
+      className="w-full min-w-0 overflow-hidden rounded-2xl border bg-card p-2 shadow-sm"
+      style={{ '--tone': displayTone(machine.color) } as CSSProperties}
+    >
+      <div className="scrollbar-thin grid max-h-[38dvh] grid-cols-6 gap-1.5 overflow-y-auto overscroll-contain md:max-h-[42dvh]">
+        {entries.map((entry) => <GachaSlot key={entry.id} entry={entry} fluid potion={machine.kind === 'transform'} />)}
+      </div>
+      {!hideProgress && <p className="px-1 pt-2 text-right text-[11px] text-muted-foreground tabular-nums">{machine.total > 0 ? `已有 ${entries.filter((entry) => entry.owned).length}/${machine.total}` : '还没上款'}</p>}
     </div>
   )
 }

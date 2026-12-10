@@ -22,6 +22,7 @@ async function build(dir: string): Promise<BuiltApp> {
       apiKey: 'test-ops-key',
       adminPasswordFile: passwordFile,
       modelApiKey: 'test',
+      modelAdminKey: '',
     },
     logger: false,
   })
@@ -33,6 +34,21 @@ async function build(dir: string): Promise<BuiltApp> {
 afterAll(async () => {
   for (const built of apps) await built.app.close().catch(() => undefined)
   for (const dir of dirs) await rm(dir, { recursive: true, force: true })
+})
+
+describe('official model fallback', () => {
+  it('uses the config model when BYOK is off even with a saved provider row', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'cobuild-official-off-'))
+    dirs.push(dir)
+    const built = await build(dir)
+    built.db.raw.prepare("INSERT INTO cobuild_models (role, provider_id, model, context_window, max_output, supports_vision, updated_at) VALUES ('review', 'uplatform-x', 'm', 1000, 100, 0, ?)").run(Date.now())
+    const snapshot = built.officialModels.snapshot('review')
+    expect(snapshot.kind).toBe('config')
+    const config = built.officialModels.resolve(snapshot).model
+    expect(config).toMatchObject({ key: 'test', model: built.config.modelName, contextWindow: built.config.modelContextWindow, maxOutput: built.config.modelMaxOutputTokens })
+    const frozen = { kind: 'provider' as const, providerId: 'uplatform-x', model: 'frozen', contextWindow: 1, maxOutput: 2, supportsVision: true }
+    expect(built.officialModels.resolve(frozen).model).toMatchObject({ model: built.config.modelName, contextWindow: built.config.modelContextWindow, maxOutput: built.config.modelMaxOutputTokens })
+  })
 })
 
 describe('official lulu seed', () => {

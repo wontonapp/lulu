@@ -3,7 +3,7 @@
 Measures how many agents this single machine runs at once, layer by layer:
 the API loop, the model gateway, L1 gVisor containers, L2 Kata + Chromium VMs,
 and disk. Scripts only; no Atelier code is changed.
-The scripts read `deploy/local.env` (copy it from `deploy/local.env.example`):
+The scripts read `deploy/local.env`; copy `deploy/local.env.example` and set the model gateway/model/key. Example defaults: gateway `http://127.0.0.1:3426/v1`, model `group/main`, assets under `./data/defaults/`:
 API address, model gateway and key path come from there. Formal runs start
 only after `done-A17.txt` exists in the task record: the accounts rework must
 be deployed because it raises the per-user cap to 10 and moves accounts to

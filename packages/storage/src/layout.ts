@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import { chmod, copyFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
+import { relativeInside, resolveRealBeneath } from './safe.js'
 import type { MountSpec, SharedGrant, SharedMode, SharedSpace, StorageSettings } from './types.js'
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
@@ -10,11 +11,14 @@ const SHARED_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/
 export type StorageErrorCode =
   | 'internal'
   | 'invalid_input'
+  | 'invalid_content'
+  | 'too_large'
+  | 'quota_exceeded'
   | 'not_found'
   | 'conflict'
+  | 'publish_limit'
   | 'forbidden'
   | 'escape'
-  | 'quota_exceeded'
 
 export class StorageError extends Error {
   readonly code: StorageErrorCode
@@ -30,9 +34,12 @@ export class StorageError extends Error {
 const STATUS: Record<StorageErrorCode, number> = {
   internal: 500,
   invalid_input: 400,
+  invalid_content: 400,
+  too_large: 413,
   not_found: 404,
   forbidden: 403,
   conflict: 409,
+  publish_limit: 409,
   escape: 400,
   quota_exceeded: 429,
 }
@@ -62,36 +69,12 @@ export function cleanSharedName(value: string): string {
   return trimmed
 }
 
-/**
- * Strips leading slashes and rejects NUL, backslashes and `..` segments before
- * touching disk; the realpath pass in {@link Storage.resolve} is the real gate.
- */
 export function cleanRel(raw: string | undefined, fallback = ''): string {
   const value = (raw ?? fallback).trim()
   if (value.includes('\0') || value.includes('\\')) throw new StorageError('invalid_input', 'path contains NUL or backslash')
   const segments = value.split('/').filter((segment) => segment !== '' && segment !== '.')
   if (segments.includes('..')) throw new StorageError('escape', 'path escapes its root')
   return segments.join('/')
-}
-
-/** Copies `source` into `target` without replacing anything already there. */
-async function mergeDir(source: string, target: string): Promise<void> {
-  await mkdir(target, { recursive: true })
-  const entries = await readdir(source, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return []
-    throw error
-  })
-  for (const entry of entries) {
-    const from = path.join(source, entry.name)
-    const to = path.join(target, entry.name)
-    if (entry.isDirectory()) {
-      await mergeDir(from, to)
-    } else if (entry.isFile()) {
-      await copyFile(from, to, 1).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'EEXIST') throw error
-      })
-    }
-  }
 }
 
 async function exists(target: string): Promise<boolean> {
@@ -208,7 +191,6 @@ export class Storage {
     return path.join(this.cobuildRoot(), cleanId(buildId, 'buildId'))
   }
 
-  /** The build template is a normal repository the API owns. */
   template(buildId: string): string {
     return path.join(this.cobuild(buildId), 'template')
   }
@@ -223,7 +205,6 @@ export class Storage {
     return dir
   }
 
-  /** Idempotent; project files are shared read-only into every project sandbox. */
   async createProject(projectId: string): Promise<string> {
     const dir = this.project(projectId)
     await this.#ensureDir(dir)
@@ -239,33 +220,11 @@ export class Storage {
   }
 
   async createUser(userId: string): Promise<void> {
+    await this.#ensureDir(this.userRoot(userId))
     await this.#ensureDir(this.home(userId))
     await this.#ensureDir(this.tasksRoot(userId))
   }
 
-
-  async #moveTaskDirs(fromId: string, toId: string, taskIds: string[]): Promise<void> {
-    const from = this.userRoot(fromId)
-    const to = this.userRoot(toId)
-    await this.#ensureDir(this.tasksRoot(toId))
-    for (const taskId of taskIds) {
-      const cleanTask = cleanId(taskId, 'taskId')
-      const source = path.join(from, 'tasks', cleanTask)
-      if (!(await exists(source))) continue
-      const target = path.join(to, 'tasks', cleanTask)
-      if (await exists(target)) await mergeDir(source, target)
-      else await rename(source, target)
-      for (const meta of ['versions', 'trash']) {
-        const fromMeta = path.join(this.metaRoot(), meta, fromId, cleanTask)
-        if (!(await exists(fromMeta))) continue
-        await this.#ensureMetaDir(path.join(this.metaRoot(), meta, toId))
-        const toMeta = path.join(this.metaRoot(), meta, toId, cleanTask)
-        if (await exists(toMeta)) await mergeDir(fromMeta, toMeta)
-        else await rename(fromMeta, toMeta)
-      }
-      await this.registerTask(toId, cleanTask)
-    }
-  }
 
   async removeUser(userId: string): Promise<void> {
     // A settle snapshot can still be writing inside while this runs.
@@ -274,18 +233,15 @@ export class Storage {
     await rm(this.userRoot(userId), retry)
   }
 
-  /** Idempotent: a resumed task keeps its workspace, a new id gets an empty one. */
-  async createTask(userId: string, taskId: string): Promise<string> {
+  async createTask(userId: string, taskId: string, options: { register?: boolean } = {}): Promise<string> {
     await this.createUser(userId)
     const dir = this.task(userId, taskId)
     await this.#ensureDir(dir)
     await this.#ensureDir(path.join(dir, 'uploads'))
     await this.#ensureDir(path.join(dir, 'public'))
-    await this.registerTask(userId, taskId)
+    if (options.register !== false) await this.registerTask(userId, taskId)
     return dir
   }
-
-  // --- task ownership index -------------------------------------------------
 
   #ownersPath(): string {
     return path.join(this.metaDir, 'task-owners.json')
@@ -324,7 +280,6 @@ export class Storage {
     await rename(tmp, this.#ownersPath())
   }
 
-  /** Falls back to a scan so tasks created before the index still resolve. */
   async ownerOf(taskId: string): Promise<string | null> {
     const cleanTask = cleanId(taskId, 'taskId')
     const indexed = (await this.#loadOwners()).get(cleanTask)
@@ -338,8 +293,6 @@ export class Storage {
     }
     return null
   }
-
-  // --- shared spaces --------------------------------------------------------
 
   #grantsPath(): string {
     return path.join(this.metaDir, 'shared-grants.json')
@@ -424,8 +377,6 @@ export class Storage {
     return space.grants.find((grant) => grant.userId === userId)?.mode ?? null
   }
 
-  // --- resolution -----------------------------------------------------------
-
   /**
    * `base` must already be an absolute path inside the root. Returns the real
    * path, or throws `not_found` / `escape`. With `allowMissing` the deepest
@@ -436,23 +387,15 @@ export class Storage {
     if (!path.isAbsolute(base)) throw new StorageError('invalid_input', 'base path must be absolute')
     const relClean = cleanRel(rel)
     const baseReal = await this.resolveExistingDir(base)
-    const target = path.join(baseReal, relClean)
-
-    let probe = target
-    const tail: string[] = []
-    for (;;) {
-      try {
-        const real = await realpath(probe)
-        this.#assertInside(real, baseReal)
-        return tail.length === 0 ? real : path.join(real, ...tail.reverse())
-      } catch (error) {
-        const failure = error as NodeJS.ErrnoException
-        if (failure.code !== 'ENOENT') throw error
-        if (!options.allowMissing) throw new StorageError('not_found', `"${relClean}" does not exist`)
-        if (probe === baseReal) throw new StorageError('not_found', `"${relClean}" does not exist`)
-        tail.push(path.basename(probe))
-        probe = path.dirname(probe)
-      }
+    try {
+      const real = await resolveRealBeneath(baseReal, relClean, options.allowMissing === true)
+      this.#assertInside(real, baseReal)
+      return real
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException
+      if (failure.code === 'ESAFEPATH') throw new StorageError('escape', failure.message)
+      if (failure.code === 'ENOENT' || failure.code === 'ENOTDIR') throw new StorageError('not_found', `"${relClean}" does not exist`)
+      throw error
     }
   }
 
@@ -465,17 +408,13 @@ export class Storage {
   }
 
   #assertInside(candidate: string, base: string): void {
-    const rel = path.relative(base, candidate)
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (candidate !== base && relativeInside(base, candidate) === null) {
       throw new StorageError('escape', `"${candidate}" escapes ${base}`)
     }
-    const fromRoot = path.relative(this.root, candidate)
-    if (fromRoot.startsWith('..') || path.isAbsolute(fromRoot)) {
+    if (candidate !== this.root && relativeInside(this.root, candidate) === null) {
       throw new StorageError('escape', `"${candidate}" escapes the storage root`)
     }
   }
-
-  // --- mounts ---------------------------------------------------------------
 
   /**
    * Sandboxes run as uid 10001 while the API runs as the host user, so every
@@ -494,13 +433,13 @@ export class Storage {
     await walk(target)
   }
 
-  /** What a sandbox mounts: home rw, task rw, granted shared spaces, project ro. */
-  async mounts(userId: string, taskId: string, projectId?: string | null): Promise<MountSpec[]> {
-    await this.createTask(userId, taskId)
+  async mounts(userId: string, taskId: string, projectId?: string | null, options: { sharedRoot?: boolean; fixModes?: boolean; register?: boolean } = {}): Promise<MountSpec[]> {
+    await this.createTask(userId, taskId, { register: options.register })
     const specs: MountSpec[] = [
       { hostPath: await this.resolveExistingDir(this.home(userId)), mountPath: '/home', mode: 'rw' },
       { hostPath: await this.resolveExistingDir(this.task(userId, taskId)), mountPath: '/task', mode: 'rw' },
     ]
+    if (options.sharedRoot) specs.push({ hostPath: await this.resolveExistingDir(this.sharedRoot()), mountPath: '/shared', mode: 'ro' })
     if (projectId) {
       const project = await this.createProject(projectId)
       specs.push({ hostPath: await this.resolveExistingDir(project), mountPath: '/project', mode: 'ro' })
@@ -514,11 +453,10 @@ export class Storage {
         mode,
       })
     }
-    for (const spec of specs) await this.#fixTree(spec.hostPath)
+    if (options.fixModes !== false) for (const spec of specs) await this.#fixTree(spec.hostPath)
     return specs
   }
 
-  /** Both durable paths, resolved; the shape A1's tools import. */
   async paths(userId: string, taskId: string, projectId?: string | null): Promise<{ home: string; task: string; versions: string; mounts: MountSpec[] }> {
     await this.createTask(userId, taskId)
     return {

@@ -1,19 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { createReadStream, existsSync, rmSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { constants, createReadStream, existsSync, rmSync } from 'node:fs'
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
-import type { FastifyReply } from 'fastify'
+import type { FastifyReply, FastifyRequest } from 'fastify'
+
+import { prepareContent } from '../content-headers.js'
 
 import type { Db } from '../db.js'
 import { HttpError } from '../tasks.js'
 
 const run = promisify(execFile)
-const MIME: Record<string, string> = { mp4: 'video/mp4', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' }
+const MIME: Record<string, string> = { mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' }
 /** First hit wins; a box without CJK falls back to fontconfig's default. */
 const FONT_CANDIDATES = [
   '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
@@ -49,18 +51,34 @@ export class MintMedia {
   readonly #db: Db
   readonly #dir: string
   readonly #ffmpeg: string
+  /** Content-addressed home of derived images; the key carries tool version and args. */
+  readonly #cache: string
+  readonly #cacheBytes: number
+  #ffmpegVersion = ''
+  #ffprobeVersion = ''
+  #writes = 0
 
-  constructor(db: Db, dir: string, ffmpeg: string) {
+  constructor(db: Db, dir: string, ffmpeg: string, cacheDir = path.join(dir, '.derived'), cacheBytes = 256 * 1024 * 1024) {
     this.#db = db
     this.#dir = path.join(dir, 'media')
     this.#ffmpeg = ffmpeg
+    this.#cache = cacheDir
+    this.#cacheBytes = cacheBytes
   }
 
   async init(): Promise<void> {
     await mkdir(this.#dir, { recursive: true, mode: 0o777 })
+    await mkdir(this.#cache, { recursive: true })
+    // Every test instance would otherwise spawn three ffmpeg probes; global
+    // setup already ran them and hands the versions over.
+    if (process.env.ZING_TEST_MEDIA_OK === '1') {
+      this.#ffmpegVersion = process.env.ZING_TEST_FFMPEG_VERSION ?? ''
+      this.#ffprobeVersion = process.env.ZING_TEST_FFPROBE_VERSION ?? ''
+      return
+    }
     try {
-      await run(this.#ffmpeg, ['-version'], { timeout: 5_000 })
-      await run('ffprobe', ['-version'], { timeout: 5_000 })
+      this.#ffmpegVersion = (await run(this.#ffmpeg, ['-version'], { timeout: 5_000 })).stdout.split('\n')[0] ?? ''
+      this.#ffprobeVersion = (await run('ffprobe', ['-version'], { timeout: 5_000 })).stdout.split('\n')[0] ?? ''
     } catch {
       throw new Error(`ffmpeg/ffprobe not runnable (${this.#ffmpeg}); previews and covers need both`)
     }
@@ -112,10 +130,10 @@ export class MintMedia {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
         // /tmp is tmpfs in production; a rename across mounts is not allowed.
-        await copyFile(file, dest)
+        await copyFile(file, dest, constants.COPYFILE_FICLONE)
         await rm(file, { force: true })
       }
-    } else await copyFile(file, dest)
+    } else await copyFile(file, dest, constants.COPYFILE_FICLONE)
     this.#db.raw
       .prepare('INSERT INTO gen_files (id, path, name, mime, bytes, sha256, item_id, draft_id, order_id, pet_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, dest, meta.name, meta.mime, info.size, sha256, meta.itemId ?? null, meta.draftId ?? null, meta.orderId ?? null, meta.petId ?? null, Date.now())
@@ -136,15 +154,91 @@ export class MintMedia {
     }
   }
 
+  /** Short-lived bytes that already live on our filesystem land here. */
+  async #storeBuffer(bytes: Buffer, meta: FileMeta): Promise<GenFile> {
+    const tmp = path.join(this.#dir, `.buf-${randomUUID()}`)
+    await writeFile(tmp, bytes)
+    try {
+      return await this.store(tmp, meta, true)
+    } finally {
+      await rm(tmp, { force: true })
+    }
+  }
+
+  /**
+   * Runs `make` once per distinct (source bytes, tool version, arguments, name)
+   * tuple; another size or frame time is another entry. Concurrent generators
+   * race on the same destination, so the write lands through a rename.
+   */
+  async #derived(tool: 'ffmpeg' | 'ffprobe', sourceSha: string, name: string, args: readonly string[], make: (dest: string) => Promise<void>): Promise<Buffer> {
+    const version = tool === 'ffprobe' ? this.#ffprobeVersion : this.#ffmpegVersion
+    const key = createHash('sha256').update([sourceSha, version, name, ...args].join('\0')).digest('hex')
+    const prefix = sourceSha.slice(0, 16)
+    const dest = path.join(this.#cache, `${prefix}-${key}-${name}`)
+    for (let attempt = 0; ; attempt += 1) {
+      // A concurrent forget or prune can unlink a hit between check and read;
+      // build it again once rather than failing the caller.
+      const hit = existsSync(dest) ? await readFile(dest).catch(() => undefined) : undefined
+      if (hit !== undefined) return hit
+      const ext = path.extname(name)
+      const temp = path.join(this.#cache, `${prefix}-${key}-${name.slice(0, -ext.length)}-${randomUUID()}${ext}`)
+      try {
+        await make(temp)
+        const bytes = await readFile(temp)
+        await rename(temp, dest).catch(async () => rm(temp, { force: true }))
+        await this.#prune()
+        return bytes
+      } catch (error) {
+        await rm(temp, { force: true })
+        if (attempt >= 1) throw error
+      }
+    }
+  }
+
+  /** Oldest entries go first; a cache larger than its cap keeps 80% of it. */
+  async #prune(): Promise<void> {
+    this.#writes += 1
+    if (this.#writes % 32 !== 0) return
+    const entries = await readdir(this.#cache).catch(() => [] as string[])
+    let total = 0
+    const files: { path: string; at: number; bytes: number }[] = []
+    for (const entry of entries) {
+      const file = path.join(this.#cache, entry)
+      const info = await stat(file).catch(() => undefined)
+      if (info?.isFile() !== true) continue
+      total += info.size
+      files.push({ path: file, at: info.mtimeMs, bytes: info.size })
+    }
+    if (total <= this.#cacheBytes) return
+    files.sort((left, right) => left.at - right.at)
+    for (const file of files) {
+      if (total <= this.#cacheBytes * 0.8) break
+      await rm(file.path, { force: true })
+      total -= file.bytes
+    }
+  }
+
+  /** Derived files of a forgotten source would only cost space now. */
+  async #dropCache(sourceSha: string): Promise<void> {
+    const prefix = `${sourceSha.slice(0, 16)}-`
+    const entries = await readdir(this.#cache).catch(() => [] as string[])
+    for (const entry of entries) if (entry.startsWith(prefix)) await rm(path.join(this.#cache, entry), { force: true })
+  }
+
   /** 384px webp for list cards; official portraits carry no draft mark. */
   async smallImage(source: GenFile, name: string): Promise<GenFile> {
-    const dest = path.join(this.#dir, `${randomUUID()}.webp`)
-    try {
-      await run(this.#ffmpeg, ['-y', '-i', source.path, '-vf', 'scale=384:-1', '-frames:v', '1', '-c:v', 'libwebp', '-quality', '82', dest], { timeout: 60_000 })
-      return await this.store(dest, { name, mime: 'image/webp' }, true)
-    } finally {
-      await rm(dest, { force: true })
-    }
+    const args = ['scale=384:-1', 'libwebp', '82']
+    const bytes = await this.#derived('ffmpeg', source.sha256, name, args, (dest) =>
+      run(this.#ffmpeg, ['-y', '-i', source.path, '-vf', args[0]!, '-frames:v', '1', '-c:v', args[1]!, '-quality', args[2]!, dest], { timeout: 60_000 }).then(() => undefined),
+    )
+    return this.#storeBuffer(bytes, { name, mime: 'image/webp' })
+  }
+
+  /** First frame as a poster, reused for every source with the same bytes. */
+  async poster(video: string, sha: string, name: string): Promise<GenFile> {
+    const args = ['at=0.05', 'scale=512:-2']
+    const bytes = await this.#derived('ffmpeg', sha, name, args, (dest) => this.frame(video, 0.05, dest))
+    return this.#storeBuffer(bytes, { name, mime: 'image/jpeg' })
   }
 
   #font(): string[] {
@@ -163,7 +257,8 @@ export class MintMedia {
   /** Drops a stored file and its row; the caller already gave up on it. */
   async forget(row: GenFile): Promise<void> {
     await rm(row.path, { force: true })
-    this.#db.raw.prepare('DELETE FROM gen_files WHERE id = ?').run(row.id)
+    if (this.#db.open) this.#db.raw.prepare('DELETE FROM gen_files WHERE id = ?').run(row.id)
+    await this.#dropCache(row.sha256)
   }
 
   /** For synchronous teardown: the row and the file go now. */
@@ -287,10 +382,15 @@ export class MintMedia {
     }
   }
 
-  async durationOf(video: string): Promise<number> {
-    const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', video], { timeout: 20_000 })
-    const value = Number(stdout.trim())
-    return Number.isFinite(value) && value > 0 ? value : 1
+  async durationOf(video: string, sha?: string): Promise<number> {
+    const probe = async (): Promise<number> => {
+      const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', video], { timeout: 20_000 })
+      const value = Number(stdout.trim())
+      return Number.isFinite(value) && value > 0 ? value : 1
+    }
+    if (sha === undefined) return probe()
+    const bytes = await this.#derived('ffprobe', sha, 'seconds', ['format=duration'], async (dest) => writeFile(dest, String(await probe())))
+    return Number(bytes)
   }
 
   /** Share of strongly red pixels per frame, as a mouth hint for the judge. */
@@ -384,30 +484,21 @@ export class MintMedia {
   }
 
   /** Streams a ranged response for <video> seeking. */
-  async send(request: { headers: { range?: string | string[] } }, reply: FastifyReply, row: GenFile): Promise<FastifyReply> {
+  async send(request: FastifyRequest, reply: FastifyReply, row: GenFile, access: 'public' | 'private' | 'draft' = 'private'): Promise<FastifyReply> {
     const info = await stat(row.path).catch(() => undefined)
     if (!info?.isFile()) throw new HttpError(404, 'not_found', '文件不存在')
-    const rangeHeader = request.headers.range
     const mime = MIME[path.extname(row.name).slice(1).toLowerCase()] ?? row.mime
-    reply.header('cache-control', 'private, max-age=3600').type(mime)
-    const range = typeof rangeHeader === 'string' ? /^bytes=(\d*)-(\d*)$/.exec(rangeHeader) : null
-    if (range && range[1] === '' && range[2] === '') return reply.code(416).header('content-range', `bytes */${info.size}`).send()
-    if (!range) {
-      reply.header('content-length', info.size)
-      return reply.send(createReadStream(row.path))
-    }
-    const [, from, to] = range
-    let start = from ? Number(from) : 0
-    let end = to ? Number(to) : info.size - 1
-    if (!from && to) {
-      start = Math.max(0, info.size - Number(to))
-      end = info.size - 1
-    }
-    if (start > end || start >= info.size) {
-      return reply.code(416).header('content-range', `bytes */${info.size}`).send()
-    }
-    end = Math.min(end, info.size - 1)
-    return reply.code(206).header('content-range', `bytes ${start}-${end}/${info.size}`).header('content-length', end - start + 1).send(createReadStream(row.path, { start, end }))
+    const prepared = prepareContent(request, reply, {
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      sha256: row.sha256,
+      cache: access === 'draft' ? 'private, no-cache' : access === 'public' ? 'public, no-cache' : 'private, no-cache',
+      type: mime,
+      name: row.name,
+      inline: true,
+    })
+    if (prepared.status === 304 || prepared.status === 416) return reply.send()
+    return reply.send(createReadStream(row.path, prepared.status === 206 ? { start: prepared.start, end: prepared.end } : undefined))
   }
 
   async read(row: GenFile): Promise<Buffer> {

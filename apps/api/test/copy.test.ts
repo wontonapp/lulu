@@ -21,8 +21,8 @@ async function sources(dir: string): Promise<string[]> {
 describe('user-facing copy', () => {
   it('never leaks test personas or third-person pronouns', async () => {
     const files = [
-      ...(await sources(path.join(root, 'apps'))).filter((file) => file.includes(`${path.sep}src${path.sep}`)),
-      ...(await sources(path.join(root, 'packages'))).filter((file) => file.includes(`${path.sep}src${path.sep}`)),
+      ...(await sources(path.join(root, 'apps'))).filter((file) => path.relative(root, file).split(path.sep).includes('src')),
+      ...(await sources(path.join(root, 'packages'))).filter((file) => path.relative(root, file).split(path.sep).includes('src')),
     ]
     expect(files.length).toBeGreaterThan(20)
 

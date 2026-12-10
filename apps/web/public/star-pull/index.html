@@ -1,0 +1,3820 @@
+<!-- 出自 capsule-club-ui 924d95f2（MIT，全文见 LICENSE）。改了：数据由父页传入、奖品换噜噜平面定妆图、中文化、本地 three 和引擎、开壳前统一参数并到爆闪才切档、5 星档改 3 档、下壳奶白、去贴纸和 GLB、深色透明、结果卡接父页动作、录屏探针。 -->
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>扭蛋机</title>
+<link rel="icon" href="data:,">
+
+<style>
+  :root{
+    --ink:#3d2470; --bg:#ffffff; --cream:#fff8ee; --butter:#ffe27a; --pink:#ff9bc8;
+    --mint:#a8f0cf; --lilac:#cdb6ff; --white:#ffffff;
+    --pop:cubic-bezier(.2,.9,.25,1.25); --out:cubic-bezier(.2,.8,.2,1);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{color-scheme:light;margin:0;height:100%;background:#ffffff;font-family:'Geist Variable',system-ui,-apple-system,'PingFang SC','Noto Sans CJK SC',sans-serif;color:var(--ink);overflow:hidden}
+
+  /* ---------- pure-white hovering gacha stage ---------- */
+  .app{position:fixed;inset:0;display:grid;place-items:center;padding:18px 16px 64px;background:#ffffff;will-change:transform,filter;
+       transition:filter .55s var(--out),transform .55s var(--out)}
+  .app.recede{filter:blur(8px) saturate(.8);transform:scale(.93)}
+  .stage-wrap{position:relative;width:min(460px,100%);display:flex;flex-direction:column;align-items:center;text-align:center}
+  .mstage{position:relative;width:100%}
+  .mcanvas{display:block;width:100%;height:min(540px,74vh);min-height:380px;touch-action:none}
+  .mcanvas.hot{cursor:pointer}
+  .coll-dock{position:fixed;left:0;right:0;bottom:max(24px,env(safe-area-inset-bottom));display:flex;justify-content:center;pointer-events:none;z-index:2}
+  .coll-pill{font-weight:700;font-size:13px;letter-spacing:.03em;
+             color:var(--ink);background:#ffffff;border:2.5px solid var(--ink);border-radius:999px;padding:6px 15px;
+             box-shadow:0 3px 0 var(--ink);transition:transform .25s var(--pop),background .2s}
+  .coll-pill.bump{transform:scale(1.14);background:var(--butter)}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .stars.locked .star{pointer-events:none}
+
+  html.sr-active .app{position:fixed;inset:0}
+html.sr-active body{overflow:hidden}
+html:not(.sr-active) body, html:not(.sr-active) .app{background:transparent}
+/* ---------- pull overlay ---------- */
+  #dim{position:fixed;inset:0;background:#3d2470;opacity:0;pointer-events:none;transition:opacity .5s var(--out),background-color .5s}
+  #gl{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;touch-action:none}
+  #gl.live{pointer-events:auto;cursor:grab}
+  #gl.live:active{cursor:grabbing}
+  #flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none}
+
+  .result{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));width:min(380px,calc(100% - 32px));
+          transform:translate(-50%,140%);transition:transform .5s var(--pop);background:var(--cream);border:3px solid var(--ink);
+          border-radius:26px;box-shadow:0 7px 0 var(--ink);padding:16px 18px 18px;text-align:center}
+  .result.show{transform:translate(-50%,0)}
+  .tag-row{display:inline-flex;align-items:center;gap:6px;justify-content:center}
+  .tag{display:inline-block;font-weight:700;font-size:13px;letter-spacing:.06em;padding:5px 12px;border:3px solid var(--ink);border-radius:999px;background:var(--butter)}
+  .tag.holo{background:linear-gradient(115deg,#eef3ff 0%,#a8e6ff 20%,#ffc2ee 40%,#fff2b2 60%,#b4ffd9 80%,#d7c0ff 100%);background-size:220% 220%;animation:holoShift 2.2s linear infinite}
+  .new-badge{display:none;font-weight:700;font-size:12px;letter-spacing:.06em;padding:5px 10px;border:3px solid var(--ink);border-radius:999px;background:var(--pink);color:var(--ink)}
+  .new-badge.show{display:inline-block}
+  @keyframes holoShift{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+  .result h2{margin:10px 0 2px;font-size:28px;line-height:1.05}
+  .result p{margin:0 0 14px;font-size:14px;opacity:.75}
+  .again{appearance:none;font:inherit;font-weight:700;font-size:17px;color:var(--ink);background:var(--mint);border:3px solid var(--ink);
+         border-radius:999px;padding:11px 26px;box-shadow:0 5px 0 var(--ink);cursor:pointer;transition:transform .12s,box-shadow .12s}
+  .again:active{transform:translateY(4px);box-shadow:0 1px 0 var(--ink)}
+  .again:disabled{background:#ddd;color:#777;box-shadow:0 3px 0 #aaa;cursor:default;transform:none}
+  .again:focus{outline:none}
+  .again:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+
+  /* Compact Bento Grid tile mode (?grid=1) */
+  html.grid-mode .app{padding:6px 6px 40px}
+  html.grid-mode .stage-wrap{width:100%;height:100%;justify-content:center}
+  html.grid-mode .mstage{width:100%;height:100%}
+  html.grid-mode .mcanvas{height:100%;min-height:0}
+  html.grid-mode .coll-dock{bottom:10px}
+  html.grid-mode .coll-pill{font-size:11.5px;padding:4.5px 12px;border-width:2px;box-shadow:0 2.5px 0 var(--ink)}
+  html.grid-mode .result{bottom:10px;width:min(310px,calc(100% - 18px));padding:10px 12px 12px;border-radius:18px;border-width:2.5px;box-shadow:0 5px 0 var(--ink)}
+  html.grid-mode .result h2{font-size:20px;margin:6px 0 2px}
+  html.grid-mode .result p{font-size:12px;margin:0 0 9px}
+  html.grid-mode .again{font-size:13.5px;padding:7px 18px;border-width:2.5px;box-shadow:0 3.5px 0 var(--ink)}
+  .result-actions{display:flex;gap:8px;justify-content:center}
+  .result-actions .again{flex:1;padding-left:8px;padding-right:8px;font-size:15px;white-space:nowrap}
+  .again.ghost{background:#fff}
+  .again:disabled,.again.ghost:disabled{background:#ddd;color:#777;box-shadow:0 3px 0 #aaa;cursor:default;transform:none}
+  .result-links{display:none;gap:14px;justify-content:center;margin-top:10px;font-size:13px}
+  .result-links.show{display:flex}
+  .result-links button{appearance:none;border:0;background:none;font:inherit;color:var(--ink);text-decoration:underline;cursor:pointer;padding:2px 4px}
+  @media (max-width:420px){.result{bottom:max(78px,env(safe-area-inset-bottom))}}
+</style>
+</head>
+<body>
+<main class="app" id="app">
+  <section class="stage-wrap" aria-label="扭蛋机">
+    <div class="mstage">
+      <canvas id="mc" class="mcanvas" aria-hidden="true"></canvas>
+    </div>
+    <p class="sr" id="sub">正在准备扭蛋机…</p>
+    <div class="stars sr locked" id="stars" role="group" aria-label="星星"></div>
+  </section>
+  <div class="coll-dock">
+    <div class="coll-pill" id="collPill" aria-live="polite">已有 0/22</div>
+  </div>
+</main>
+<div id="dim"></div>
+<canvas id="gl" aria-hidden="true"></canvas>
+<div id="flash"></div>
+<section class="result" id="result" aria-live="polite">
+  <div class="tag-row">
+    <span class="tag" id="rTag">稀有</span>
+    <span class="new-badge" id="rNew">NEW!</span>
+  </div>
+  <h2 id="rName">噜噜</h2>
+  <p id="rLine">…</p>
+  <div class="result-actions">
+    <button class="again" id="keep">收下</button>
+    <button class="again ghost" id="again">再扭一次</button>
+  </div>
+  <div class="result-links" id="rLinks"></div>
+</section>
+
+<script type="importmap">
+{"imports":{
+  "three":"./three.module.js"
+}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { emitComponentEvent, holoTime as stickerHoloTime } from './cc-engine.js';
+import { flashValues } from './flash-values.js';
+import { againState, createFlicker, ownedBefore, resultCopy, starPress } from './result-copy.js';
+import { openProfile, preOpenProfile } from './profiles.js';
+
+// Same answer as the app's motion switch (lib/motion.ts): the user's own choice, else the system setting.
+const RM = (() => { let c = null; try { c = localStorage.getItem('atelier.motion') } catch {} return c ? c === 'off' : matchMedia('(prefers-reduced-motion: reduce)').matches })();
+const probe = window.__starPullProbe;
+let dimTimer = 0;
+function restoreDimTransition(){ clearTimeout(dimTimer); dimTimer = window.setTimeout(() => { dim.style.transition = '' }, 80) }
+const IS_GRID = new URLSearchParams(location.search).get('grid') === '1';
+if (IS_GRID) document.documentElement.classList.add('grid-mode');
+const $ = id => document.getElementById(id);
+const INK = '#3d2470';
+const INK_COL = new THREE.Color(INK);
+
+const TIERS = [null,
+  {name:'Worn Sock',        tag:'常见',     line:'这是今天的普通款。',                        cap:'#68c3ff', capShade:'#488ed6', tagBg:'#99d6ff', dimCol:'#1b335c', dim:.14,
+   rays:['#7acaff'], fx:['#68c3ff','#aee3ff','#e6f6ff','#ffffff'], smoke:['#9ed8ff','#d9f1ff','#ffffff'], main:'#68c3ff', core:'#e8f8ff'},
+  {name:'Rubber Duck',      tag:'少见',   line:'有一点点少见。',                    cap:'#5ce09e', capShade:'#37a86f', tagBg:'#82f2b8', dimCol:'#143d30', dim:.22,
+   rays:['#6ce8aa'], fx:['#5ce09e','#adffd5','#ffe878','#ffffff'], smoke:['#87f0ba','#d6ffea','#ffffff'], main:'#5ce09e', core:'#e6fff2'},
+  {name:'Tiny Knight Sword',tag:'稀有',       line:'稀有的那一只。',cap:'#b07aff', capShade:'#7844cc', tagBg:'#c59cff', dimCol:'#291452', dim:.34,
+   rays:['#b884ff'], fx:['#b07aff','#ddc2ff','#ff9ae8','#ffffff'], smoke:['#c79eff','#eadbff','#ffffff'], main:'#b07aff', core:'#f3e8ff'},
+  {name:'Bogwart, Off Duty',tag:'史诗', line:'很不容易扭到。',   cap:'#ff5268', capShade:'#bd243c', tagBg:'#ff7a8c', dimCol:'#4a1025', dim:.48,
+   rays:['#ff6378'], fx:['#ff5268','#ff99a8','#ffbe55','#fff0b3','#ffffff'], smoke:['#ff7588','#ffb494','#ffe8a6','#ffffff'], main:'#ff5268', core:'#fff1c2'},
+  {name:'Ser Bogwart',      tag:'隐藏',   line:'隐藏款，运气很好。',       cap:'holo',    capShade:'#a3aed6', tagBg:'holo',    dimCol:'#160a36', dim:.80,
+   rays:'holo',      fx:['#eef4ff','#a6e4ff','#ffb8ee','#b5ffd8','#fff0a6','#cfb5ff','#ffffff'], smoke:['#e8efff','#c2ecff','#ffd4f4','#fff5c4','#ffffff'], main:'#dce8ff', core:'#ffffff'},
+];
+
+/* ---------------- accessible stars fallback ---------------- */
+const starsEl = $('stars');
+for (let i = 1; i <= 3; i++) {
+  const b = document.createElement('button');
+  b.className = 'star'; b.dataset.n = i; b.setAttribute('aria-label', `${i} 星`);
+  b.addEventListener('mouseenter', () => !busy && paint(i));
+  b.addEventListener('mouseleave', () => !busy && paint(0));
+  b.addEventListener('click', () => pull(i, b));
+  b.addEventListener('focus', () => !busy && paint(i));
+  b.addEventListener('blur', () => !busy && paint(0));
+  starsEl.append(b);
+}
+const starBtns = [...starsEl.children];
+function paint(n){ starBtns.forEach((b,k)=>b.classList.toggle('on', k < n)); paint3d(n); }
+
+/* ---------------- shared toon MRT material + supersampled clean ink pipeline ---------------- */
+// Colorfigures light: above & behind viewer's right shoulder (front/top lit, left wall shaded, cast shadow falls lower-left!)
+const LIGHT = new THREE.Vector3(0.54, 0.78, 0.60).normalize();
+const holoTime = { value: 0 };
+
+const TOON_VERT = /* glsl */`
+  out vec3 vN;
+  out vec2 vUv;
+  out vec3 vLocal;
+  out vec3 vViewDir;
+  out float vLinZ;
+  void main(){
+    vUv = uv;
+    vLocal = position;
+    vN = normalize(normalMatrix * normal);
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    vViewDir = normalize(-mv.xyz);
+    vLinZ = -mv.z;
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+
+const TOON_FRAG = /* glsl */`
+  precision highp float;
+  uniform sampler2D map;
+  uniform float hasMap;
+  uniform sampler2D partMap;
+  uniform float hasPartMap;
+  uniform vec3 color;
+  uniform vec3 shade;
+  uniform vec3 deepShade;
+  uniform vec3 hiColor;
+  uniform float hiThresh;
+  uniform float directShade;
+  uniform float hueShade;
+  uniform float patternId;
+  uniform vec3 light;
+  uniform vec3 ink;
+  uniform float partId;
+  uniform float creaseGain;
+  uniform float strokeScale;
+  uniform float albedoGain;
+  uniform float seamWidth;
+  uniform float flatFill;
+  uniform float holo;
+  uniform float uTime;
+  uniform vec4 boxEdge;
+  uniform float boxLineW;
+  uniform vec3 cylRim;
+  uniform vec3 cylRim2;
+
+  in vec3 vN;
+  in vec2 vUv;
+  in vec3 vLocal;
+  in vec3 vViewDir;
+  in float vLinZ;
+
+  layout(location = 0) out vec4 gColor;
+  layout(location = 1) out vec4 gNormDepth;
+  layout(location = 2) out vec4 gMeta;
+  layout(location = 3) out vec4 gAlbedo;
+
+  vec3 srgbToLin(vec3 s){
+    return mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), s));
+  }
+
+  float sdRoundRect2D(vec2 p, vec2 b, float r){
+    vec2 q = abs(p) - (b - vec2(r));
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+  }
+
+  // Cel-friendly prismatic holographic pastel spectrum (linear RGB)
+  vec3 holoSpectrum(float t){
+    float k = fract(t) * 6.0;
+    vec3 c0 = vec3(0.40, 0.84, 1.00); // ice cyan
+    vec3 c1 = vec3(0.98, 0.48, 0.88); // holo rose
+    vec3 c2 = vec3(1.00, 0.88, 0.42); // champagne gold
+    vec3 c3 = vec3(0.45, 0.96, 0.72); // holo mint
+    vec3 c4 = vec3(0.66, 0.56, 1.00); // prismatic lilac
+    vec3 c5 = vec3(0.86, 0.92, 1.00); // pure platinum
+    if (k < 1.0) return mix(c0, c1, smoothstep(0.0, 1.0, k));
+    if (k < 2.0) return mix(c1, c2, smoothstep(0.0, 1.0, k - 1.0));
+    if (k < 3.0) return mix(c2, c3, smoothstep(0.0, 1.0, k - 2.0));
+    if (k < 4.0) return mix(c3, c4, smoothstep(0.0, 1.0, k - 3.0));
+    if (k < 5.0) return mix(c4, c5, smoothstep(0.0, 1.0, k - 4.0));
+    return mix(c5, c0, smoothstep(0.0, 1.0, k - 5.0));
+  }
+
+  void main(){
+    vec3 base = hasMap > 0.5 ? texture(map, vUv).rgb * color : color;
+    vec3 shCol = shade;
+    vec3 dpCol = deepShade;
+    vec3 hiCol = hiColor;
+    float extraInk = 0.0;
+
+    // Razor-sharp analytical vector surface patterns (fwidth AA, zero texture wobble!)
+    if (patternId > 0.5 && patternId < 1.5) {
+      // Pattern 1: Worn Sock knit stripes + rounded heel + toe cap
+      float t = clamp((vUv.y - 0.06) / 0.94, 0.0, 1.0);
+      float fwT = max(fwidth(t), 0.0015);
+      float s1 = smoothstep(0.10 - fwT, 0.10 + fwT, t) * (1.0 - smoothstep(0.205 - fwT, 0.205 + fwT, t));
+      float s2 = smoothstep(0.285 - fwT, 0.285 + fwT, t) * (1.0 - smoothstep(0.39 - fwT, 0.39 + fwT, t));
+      float toeV = t + 0.025 * cos(vUv.x * 6.2831853);
+      float fwToe = max(fwidth(toeV), 0.0018);
+      float toeM = smoothstep(0.890 - fwToe, 0.890 + fwToe, toeV);
+      float duH = min(vUv.x, 1.0 - vUv.x);
+      float heelD = length(vec2(duH / 0.23, (t - 0.545) / 0.105));
+      float fwH = max(fwidth(heelD), 0.006);
+      float heelM = 1.0 - smoothstep(1.0 - fwH, 1.0 + fwH, heelD);
+      float lilM = clamp(max(max(s1, s2), max(toeM, heelM)), 0.0, 1.0);
+      vec3 lilBase = srgbToLin(vec3(0.725, 0.608, 0.910));
+      vec3 lilShd  = srgbToLin(vec3(0.576, 0.451, 0.800));
+      vec3 lilDp   = srgbToLin(vec3(0.467, 0.337, 0.702));
+      vec3 lilHi   = srgbToLin(vec3(0.851, 0.776, 1.000));
+      base  = mix(base,  lilBase, lilM);
+      shCol = mix(shCol, lilShd,  lilM);
+      dpCol = mix(dpCol, lilDp,   lilM);
+      hiCol = mix(hiCol, lilHi,   lilM);
+    } else if (patternId > 1.5 && patternId < 2.5) {
+      // Pattern 2: Bogwart Off-Duty crisp flat pink polka dots wrapping 360 deg around boxers
+      float ang = atan(vLocal.x, vLocal.z);
+      float stepA = 6.2831853 / 6.0;
+      float rArc = 0.445;
+      float rDot = 0.094;
+      // Row 1 (upper, dot dead-center front) & Row 2 (lower, staggered 30 deg)
+      float dA1 = mod(ang + stepA * 0.5, stepA) - stepA * 0.5;
+      float d1 = length(vec2(dA1 * rArc, vLocal.y - (-0.275)));
+      float dA2 = mod(ang, stepA) - stepA * 0.5;
+      float d2 = length(vec2(dA2 * rArc, vLocal.y - (-0.455)));
+      float dDot = min(d1, d2);
+      float fwD = max(fwidth(dDot), 0.0025);
+      float dotM = 1.0 - smoothstep(rDot - fwD, rDot + fwD, dDot);
+      vec3 pkBase = srgbToLin(vec3(1.000, 0.408, 0.663));
+      vec3 pkShd  = srgbToLin(vec3(0.875, 0.275, 0.541));
+      vec3 pkDp   = srgbToLin(vec3(0.745, 0.184, 0.443));
+      vec3 pkHi   = srgbToLin(vec3(1.000, 0.667, 0.824));
+      base  = mix(base,  pkBase, dotM);
+      shCol = mix(shCol, pkShd,  dotM);
+      dpCol = mix(dpCol, pkDp,   dotM);
+      hiCol = mix(hiCol, pkHi,   dotM);
+    } else if (patternId > 2.5 && patternId < 3.5) {
+      // Pattern 3: Ser Bogwart Capsule-Club Shield Crest (pure white top, pink bottom, crisp horizontal ink bar!)
+      float ySplit = 0.005;
+      float fwS = max(fwidth(vLocal.y), 0.002);
+      float botM = 1.0 - smoothstep(ySplit - fwS, ySplit + fwS, vLocal.y);
+      vec3 pkBase = srgbToLin(vec3(1.000, 0.416, 0.678));
+      vec3 pkShd  = srgbToLin(vec3(0.875, 0.282, 0.561));
+      vec3 pkDp   = srgbToLin(vec3(0.745, 0.184, 0.455));
+      base  = mix(base,  pkBase, botM);
+      shCol = mix(shCol, pkShd,  botM);
+      dpCol = mix(dpCol, pkDp,   botM);
+      float barHalf = 0.019;
+      extraInk = 1.0 - smoothstep(barHalf - fwS * 1.1, barHalf + fwS * 1.1, abs(vLocal.y - ySplit));
+    }
+
+    vec3 n = normalize(vN);
+    if (!gl_FrontFacing) n = -n;
+    vec3 c = base;
+    if (holo > 0.5) {
+      // Gleaming Platinum / Holographic cel shader: crisp silver metallic base + sweeping iridescent foil ribbons
+      vec3 v = normalize(vViewDir);
+      float ndl = dot(n, light);
+      float fwL = max(fwidth(ndl), 0.015);
+      float lit = smoothstep(0.02 - fwL, 0.02 + fwL, ndl);
+      vec3 platLit = vec3(0.84, 0.89, 0.98);
+      vec3 platShd = vec3(0.46, 0.50, 0.68);
+      c = mix(platShd, platLit, lit);
+
+      float fres = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+      float diag = dot(n, normalize(vec3(0.62, 0.74, 0.26)));
+      float phase = diag * 0.95 + fres * 0.85 - uTime * 0.30;
+      vec3 irid = holoSpectrum(phase);
+
+      // Sweeping diagonal cel foil bands across the platinum shell
+      float wave = sin(diag * 7.2 + fres * 3.8 - uTime * 2.4);
+      float fwW = max(fwidth(wave), 0.04);
+      float foilMask = smoothstep(-0.18 - fwW, -0.18 + fwW, wave);
+      float holoMix = clamp(foilMask * 0.62 + smoothstep(0.35, 0.82, fres) * 0.42, 0.0, 0.82);
+      c = mix(c, irid, holoMix);
+
+      // Razor-clean white anime metallic specular highlight + secondary rim gleam
+      vec3 halfV = normalize(light + v);
+      float sp = dot(n, halfV);
+      float fwS = max(fwidth(sp), 0.015);
+      float spec = smoothstep(0.925 - fwS, 0.925 + fwS, sp);
+      c = mix(c, vec3(1.0), spec * 0.92);
+      if (!gl_FrontFacing) c *= 0.72;
+    } else if (flatFill < 0.5) {
+      float ndl = dot(n, light);
+      float fw = max(fwidth(ndl), 0.014);
+      if (directShade > 0.5) {
+        // Harmonious bright editorial vinyl shading: clean lit primary + warm/cool mid shade + subtle deep rim + crisp gloss!
+        float band = max(fw, 0.042);
+        float litHi = smoothstep(0.04 - band, 0.04 + band, ndl);
+        float litLo = smoothstep(-0.56 - band, -0.56 + band, ndl);
+        c = mix(dpCol, mix(shCol, base, litHi), litLo);
+        if (hiThresh < 1.0) {
+          float hi = smoothstep(hiThresh - band, hiThresh + band, ndl);
+          c = mix(c, hiCol, hi * 0.62);
+        }
+      } else if (hueShade > 0.5) {
+        // Hue-aware vibrant cel shading for sculpted GLB textures (warm amber on yellow/gold, fresh green on frog, clean periwinkle on neutral/lavender!)
+        float band = max(fw, 0.046);
+        float litHi = smoothstep(0.05 - band, 0.05 + band, ndl);
+        float litLo = smoothstep(-0.56 - band, -0.56 + band, ndl);
+        float warmW = smoothstep(0.08, 0.36, base.r - base.b) * smoothstep(0.02, 0.18, base.g);
+        float grnW  = smoothstep(0.04, 0.22, base.g - base.r) * smoothstep(0.04, 0.22, base.g - base.b);
+        vec3 coolTint = vec3(0.75, 0.71, 0.90);
+        vec3 warmTint = vec3(0.89, 0.65, 0.36);
+        vec3 grnTint  = vec3(0.58, 0.78, 0.48);
+        vec3 midTint  = mix(mix(coolTint, warmTint, warmW), grnTint, grnW);
+        vec3 midC  = base * midTint;
+        vec3 darkC = midC * mix(vec3(0.80, 0.77, 0.90), vec3(0.86, 0.72, 0.58), warmW);
+        c = mix(darkC, mix(midC, base, litHi), litLo);
+      } else {
+        float band = max(fw, 0.068);
+        float litHi = smoothstep(0.14 - band, 0.14 + band, ndl);
+        float litLo = smoothstep(-0.34 - band, -0.34 + band, ndl);
+        vec3 midC = base * shCol;
+        vec3 darkC = base * dpCol;
+        c = mix(darkC, mix(midC, base, litHi), litLo);
+      }
+      if (!gl_FrontFacing) c *= 0.78;
+    }
+    if (extraInk > 0.001) {
+      c = mix(c, ink, extraInk);
+    }
+    if (seamWidth > 0.0) {
+      float ay = abs(vLocal.y);
+      float fwY = max(fwidth(ay), 1e-4);
+      float hw = max(seamWidth, fwY * 0.95);
+      float sm = 1.0 - smoothstep(hw - fwY * 0.75, hw + fwY * 0.75, ay);
+      c = mix(c, ink, sm);
+    }
+    if (boxEdge.x > 0.0 && boxLineW > 0.0) {
+      float sd = sdRoundRect2D(vLocal.xy, boxEdge.xy, boxEdge.w);
+      float dLine = abs(sd - boxEdge.z);
+      float fwB = max(fwidth(sd), 1e-5);
+      float pxB = dLine / fwB;
+      float bCov = 1.0 - smoothstep(boxLineW - 0.65, boxLineW + 0.65, pxB);
+      c = mix(c, ink, bCov);
+    }
+    if (cylRim.x > 0.0 && cylRim.z > 0.0) {
+      float dRim = length(vec2(length(vLocal.xz) - cylRim.x, vLocal.y - cylRim.y));
+      float fwR = max(fwidth(dRim), 0.0025);
+      float pxR = dRim / fwR;
+      float rCov = 1.0 - smoothstep(cylRim.z - 0.70, cylRim.z + 0.70, pxR);
+      c = mix(c, ink, rCov);
+    }
+    if (cylRim2.x > 0.0 && cylRim2.z > 0.0) {
+      float dRim2 = length(vec2(length(vLocal.xz) - cylRim2.x, vLocal.y - cylRim2.y));
+      float fwR2 = max(fwidth(dRim2), 0.0025);
+      float pxR2 = dRim2 / fwR2;
+      float rCov2 = 1.0 - smoothstep(cylRim2.z - 0.70, cylRim2.z + 0.70, pxR2);
+      c = mix(c, ink, rCov2);
+    }
+    float pid = partId;
+    if (hasPartMap > 0.5) {
+      pid += floor(texture(partMap, vUv).r * 255.0 + 0.5);
+    }
+    gColor = vec4(c, 1.0);
+    gNormDepth = vec4(n, vLinZ);
+    gMeta = vec4(pid, creaseGain, strokeScale, albedoGain);
+    gAlbedo = vec4(base, 1.0);
+  }
+`;
+
+function toonMat({
+  color = '#ffffff',
+  map = null,
+  partMap = null,
+  shade = '#c4b7ec',
+  deepShade = '#7e6db8',
+  hiColor = '#ffffff',
+  hiThresh = 2.0,
+  directShade = false,
+  hueShade = false,
+  patternId = 0.0,
+  partId = 1,
+  creaseGain = 0.6,
+  strokeScale = 1.0,
+  albedoGain = 0.0,
+  seamWidth = 0.0,
+  flatFill = false,
+  holo = false,
+  boxEdge = null,
+  boxLineW = 0.0,
+  cylRim = null,
+  cylRim2 = null,
+  side = THREE.DoubleSide,
+} = {}){
+  return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: {
+      map: {value: map},
+      hasMap: {value: map ? 1.0 : 0.0},
+      partMap: {value: partMap},
+      hasPartMap: {value: partMap ? 1.0 : 0.0},
+      color: {value: new THREE.Color(color)},
+      shade: {value: new THREE.Color(shade)},
+      deepShade: {value: new THREE.Color(deepShade)},
+      hiColor: {value: new THREE.Color(hiColor)},
+      hiThresh: {value: hiThresh},
+      directShade: {value: directShade ? 1.0 : 0.0},
+      hueShade: {value: hueShade ? 1.0 : 0.0},
+      patternId: {value: patternId},
+      light: {value: LIGHT},
+      ink: {value: INK_COL},
+      partId: {value: partId},
+      creaseGain: {value: creaseGain},
+      strokeScale: {value: strokeScale},
+      albedoGain: {value: albedoGain},
+      seamWidth: {value: seamWidth},
+      flatFill: {value: flatFill ? 1.0 : 0.0},
+      holo: {value: holo ? 1.0 : 0.0},
+      uTime: holoTime,
+      boxEdge: {value: boxEdge ? new THREE.Vector4(...boxEdge) : new THREE.Vector4(0, 0, 0, 0)},
+      boxLineW: {value: boxLineW},
+      cylRim: {value: cylRim ? new THREE.Vector3(...cylRim) : new THREE.Vector3(0, 0, 0)},
+      cylRim2: {value: cylRim2 ? new THREE.Vector3(...cylRim2) : new THREE.Vector3(0, 0, 0)},
+    },
+    vertexShader: TOON_VERT,
+    fragmentShader: TOON_FRAG,
+    side,
+  });
+}
+
+/* Feature-preserving Taubin non-shrinking fairing + bilateral normal smoothing for generated GLB meshes:
+   melts AI-mesh playdough ripples & UV-seam cracks so silhouettes, creases, and cel-shadow bands are silky-smooth */
+function fairGlbGeometry(geometry, {fairIter = 5, smoothIter = 5, preserveCos = 0.72} = {}){
+  const pos = geometry.attributes.position;
+  if (!pos) return;
+  const nVerts = pos.count;
+  const keyToUid = new Map();
+  const v2u = new Int32Array(nVerts);
+  const posArr = [];
+  let nUnique = 0;
+  for (let i = 0; i < nVerts; i++){
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const k = `${Math.round(x*1e4)},${Math.round(y*1e4)},${Math.round(z*1e4)}`;
+    let u = keyToUid.get(k);
+    if (u === undefined){ u = nUnique++; keyToUid.set(k, u); posArr.push(x, y, z); }
+    v2u[i] = u;
+  }
+
+  let uPos = new Float32Array(posArr);
+  const adjSet = Array.from({length: nUnique}, () => new Set());
+  const idx = geometry.index;
+  const triCount = idx ? idx.count / 3 : nVerts / 3;
+  const getV = k => idx ? idx.getX(k) : k;
+  const tris = new Int32Array(triCount * 3);
+  let validTris = 0;
+
+  for (let t = 0; t < triCount; t++){
+    const a = v2u[getV(t*3)], b = v2u[getV(t*3+1)], c = v2u[getV(t*3+2)];
+    if (a === b || b === c || c === a) continue;
+    tris[validTris*3] = a; tris[validTris*3+1] = b; tris[validTris*3+2] = c;
+    validTris++;
+    adjSet[a].add(b); adjSet[a].add(c);
+    adjSet[b].add(a); adjSet[b].add(c);
+    adjSet[c].add(a); adjSet[c].add(b);
+  }
+  const adj = adjSet.map(s => Int32Array.from(s));
+
+  function computeAreaNormals(positions){
+    const acc = new Float32Array(nUnique * 3);
+    for (let t = 0; t < validTris; t++){
+      const a = tris[t*3], b = tris[t*3+1], c = tris[t*3+2];
+      const ax = positions[a*3], ay = positions[a*3+1], az = positions[a*3+2];
+      const ex1 = positions[b*3]-ax, ey1 = positions[b*3+1]-ay, ez1 = positions[b*3+2]-az;
+      const ex2 = positions[c*3]-ax, ey2 = positions[c*3+1]-ay, ez2 = positions[c*3+2]-az;
+      const nx = ey1*ez2 - ez1*ey2, ny = ez1*ex2 - ex1*ez2, nz = ex1*ey2 - ey1*ex2;
+      acc[a*3]+=nx; acc[a*3+1]+=ny; acc[a*3+2]+=nz;
+      acc[b*3]+=nx; acc[b*3+1]+=ny; acc[b*3+2]+=nz;
+      acc[c*3]+=nx; acc[c*3+1]+=ny; acc[c*3+2]+=nz;
+    }
+    for (let u = 0; u < nUnique; u++){
+      const x = acc[u*3], y = acc[u*3+1], z = acc[u*3+2];
+      const l = Math.hypot(x, y, z) || 1;
+      acc[u*3] = x/l; acc[u*3+1] = y/l; acc[u*3+2] = z/l;
+    }
+    return acc;
+  }
+
+  // Feature-preserving Taubin (lambda / mu) non-shrinking fairing on vertex positions
+  if (fairIter > 0){
+    const baseN = computeAreaNormals(uPos);
+    const fairCos = Math.min(0.84, preserveCos + 0.04);
+    const invFair = 1 / (1 - fairCos);
+    let tmpPos = new Float32Array(nUnique * 3);
+    const weights = [0.44, -0.46];
+    for (let it = 0; it < fairIter; it++){
+      for (const factor of weights){
+        for (let u = 0; u < nUnique; u++){
+          const px = uPos[u*3], py = uPos[u*3+1], pz = uPos[u*3+2];
+          const nx = baseN[u*3], ny = baseN[u*3+1], nz = baseN[u*3+2];
+          const nbs = adj[u];
+          let dx = 0, dy = 0, dz = 0, ws = 0;
+          for (let j = 0; j < nbs.length; j++){
+            const nb = nbs[j];
+            const d = nx*baseN[nb*3] + ny*baseN[nb*3+1] + nz*baseN[nb*3+2];
+            if (d > fairCos){
+              const w = (d - fairCos) * invFair;
+              dx += (uPos[nb*3] - px) * w;
+              dy += (uPos[nb*3+1] - py) * w;
+              dz += (uPos[nb*3+2] - pz) * w;
+              ws += w;
+            }
+          }
+          if (ws > 1e-4){
+            const s = factor / ws;
+            tmpPos[u*3] = px + dx * s;
+            tmpPos[u*3+1] = py + dy * s;
+            tmpPos[u*3+2] = pz + dz * s;
+          } else {
+            tmpPos[u*3] = px; tmpPos[u*3+1] = py; tmpPos[u*3+2] = pz;
+          }
+        }
+        const swap = uPos; uPos = tmpPos; tmpPos = swap;
+      }
+    }
+    for (let i = 0; i < nVerts; i++){
+      const u = v2u[i];
+      pos.setXYZ(i, uPos[u*3], uPos[u*3+1], uPos[u*3+2]);
+    }
+    pos.needsUpdate = true;
+    geometry.computeBoundingBox();
+    geometry.computeBoundingSphere();
+  }
+
+  // Recompute area-weighted normals from faired positions, then bilateral-smooth
+  let cur = computeAreaNormals(uPos);
+  let nxt = new Float32Array(nUnique * 3);
+  const invSpan = 1 / (1 - preserveCos);
+  for (let it = 0; it < smoothIter; it++){
+    for (let u = 0; u < nUnique; u++){
+      const nx = cur[u*3], ny = cur[u*3+1], nz = cur[u*3+2];
+      let sx = nx * 1.35, sy = ny * 1.35, sz = nz * 1.35;
+      const nbs = adj[u];
+      for (let j = 0; j < nbs.length; j++){
+        const nb = nbs[j];
+        const bx = cur[nb*3], by = cur[nb*3+1], bz = cur[nb*3+2];
+        const d = nx*bx + ny*by + nz*bz;
+        if (d > preserveCos){
+          const w = Math.pow((d - preserveCos) * invSpan, 1.25);
+          sx += bx * w; sy += by * w; sz += bz * w;
+        }
+      }
+      const l = Math.hypot(sx, sy, sz) || 1;
+      nxt[u*3] = sx/l; nxt[u*3+1] = sy/l; nxt[u*3+2] = sz/l;
+    }
+    const tmp = cur; cur = nxt; nxt = tmp;
+  }
+
+  const outN = new Float32Array(nVerts * 3);
+  for (let i = 0; i < nVerts; i++){
+    const u = v2u[i];
+    outN[i*3] = cur[u*3]; outN[i*3+1] = cur[u*3+1]; outN[i*3+2] = cur[u*3+2];
+  }
+  geometry.setAttribute('normal', new THREE.BufferAttribute(outN, 3));
+}
+
+/* Fast Analytical Supersampled Vector Ink Pipeline (v8):
+   Pass 1: 4-attachment MRT G-buffer (linear color, view normal + linear depth, partId/gains, linear-filtered unshaded albedo)
+   Pass 2: Raw coverage + Part-ID + self-occlusion + 2-radius concave folds + ndv-gated convex ridges + perceptual albedo seams (skipped in simple capsule mode!)
+   Pass 3: Separable Gaussian + (hero prizes only) 2-cycle ridge-equalized MBO Mean Curvature Flow inside tight 3D-projected scissor box
+   Pass 4: 1-fetch analytical erfinv() continuous outer silhouette + 5-fetch analytical level-set Part-ID & fine interior lines + adaptive fast-path RGSS resolve! */
+const FULL_VERT = /* glsl */`
+  out vec2 vUv;
+  void main(){
+    vUv = position.xy * 0.5 + 0.5;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const EDGE_FRAG = /* glsl */`
+  precision highp float;
+  uniform sampler2D tNormDepth;
+  uniform sampler2D tMeta;
+  uniform sampler2D tAlbedo;
+  uniform vec2 uRes;
+  uniform float uSS;
+  uniform float uTanHalfFov;
+  uniform float uAspect;
+  uniform float uSimple;
+  uniform float uOccLo;
+  uniform float uOccHi;
+  uniform float uConcavLo;
+  uniform float uConcavHi;
+  uniform float uConvexLo;
+  uniform float uConvexHi;
+  uniform float uAlbedoLo;
+  uniform float uAlbedoHi;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  vec3 viewPos(vec2 uv, float z){
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * uTanHalfFov * uAspect * z, ndc.y * uTanHalfFov * z, -z);
+  }
+
+  vec3 pAlb(vec2 uv){
+    return sqrt(max(texture(tAlbedo, uv).rgb, vec3(0.0)));
+  }
+
+  float albedoSobel(vec2 uv, vec2 s){
+    vec3 tl = pAlb(uv + vec2(-s.x,  s.y));
+    vec3 tc = pAlb(uv + vec2( 0.0,  s.y));
+    vec3 tr = pAlb(uv + vec2( s.x,  s.y));
+    vec3 ml = pAlb(uv + vec2(-s.x,  0.0));
+    vec3 mr = pAlb(uv + vec2( s.x,  0.0));
+    vec3 bl = pAlb(uv + vec2(-s.x, -s.y));
+    vec3 bc = pAlb(uv + vec2( 0.0, -s.y));
+    vec3 br = pAlb(uv + vec2( s.x, -s.y));
+    vec3 gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    vec3 gy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
+    return 0.25 * sqrt(dot(gx, gx) + dot(gy, gy));
+  }
+
+  void main(){
+    vec2 tx = 1.0 / uRes;
+    vec4 m0 = texture(tMeta, vUv);
+    float id0 = m0.r;
+    if (id0 < 0.5) {
+      fragColor = vec4(0.0);
+      return;
+    }
+
+    vec4 nd0 = texture(tNormDepth, vUv);
+    vec3 n0 = nd0.rgb;
+    float z0 = nd0.a;
+    float sScale = m0.b;
+    float creaseGain = (uSimple > 0.5) ? 0.0 : m0.g;
+    float albedoGain = (uSimple > 0.5) ? 0.0 : m0.a;
+
+    bool nearOuter = false;
+    bool nearBorder1 = false;
+    float partEdge = 0.0;
+    float occEdge = 0.0;
+    float creaseEdge = 0.0;
+    float albedoEdge = 0.0;
+
+    const vec2 offs[8] = vec2[8](
+      vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+      vec2( 1.0,  1.0), vec2(-1.0,  1.0), vec2( 1.0, -1.0), vec2(-1.0, -1.0)
+    );
+
+    bool doOcc = (uSimple < 0.5);
+    vec3 p0 = doOcc ? viewPos(vUv, z0) : vec3(0.0);
+    float pxW = doOcc ? ((2.0 * z0 * uTanHalfFov) / (uRes.y / uSS)) : 1.0;
+
+    for (int i = 0; i < 8; i++){
+      vec2 uvN = vUv + offs[i] * tx;
+      vec4 mN = texture(tMeta, uvN);
+      float idN = mN.r;
+      if (idN < 0.5) {
+        nearOuter = true;
+        nearBorder1 = true;
+        continue;
+      }
+      if (abs(id0 - idN) > 0.5) {
+        nearBorder1 = true;
+        float zN = texture(tNormDepth, uvN).a;
+        if (z0 < zN - 1e-4 || (abs(z0 - zN) <= 1e-4 && id0 > idN)) {
+          partEdge = 1.0;
+        }
+        continue;
+      }
+      if (doOcc) {
+        vec4 ndN = texture(tNormDepth, uvN);
+        if (z0 < ndN.a - 1e-4) {
+          vec3 pN = viewPos(uvN, ndN.a);
+          vec3 dP = pN - p0;
+          float stepScale = (i < 4) ? 1.0 : 1.4142;
+          float planeJump = max(abs(dot(dP, n0)), abs(dot(-dP, ndN.rgb))) / (pxW * stepScale);
+          occEdge = max(occEdge, smoothstep(uOccLo, uOccHi, planeJump));
+        }
+      }
+    }
+
+    if (creaseGain > 0.01 && !nearOuter) {
+      float ndv = clamp(dot(n0, normalize(-p0)), 0.0, 1.0);
+      float convexGate = smoothstep(0.30, 0.52, ndv);
+      const vec2 axes[4] = vec2[4](
+        vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0), vec2(1.0, -1.0)
+      );
+      for (int i = 0; i < 4; i++){
+        for (int rad = 1; rad <= 2; rad++){
+          vec2 o = axes[i] * tx * float(rad);
+          vec2 uvA = vUv - o;
+          vec2 uvB = vUv + o;
+          vec4 mA = texture(tMeta, uvA);
+          vec4 mB = texture(tMeta, uvB);
+          if (abs(mA.r - id0) > 0.5 || abs(mB.r - id0) > 0.5) continue;
+          vec4 ndA = texture(tNormDepth, uvA);
+          vec4 ndB = texture(tNormDepth, uvB);
+          vec3 pA = viewPos(uvA, ndA.a);
+          vec3 pB = viewPos(uvB, ndB.a);
+          vec3 dP = pB - pA;
+          float pLen = length(dP);
+          if (pLen < 1e-6) continue;
+          float pj = max(abs(dot(dP, ndA.rgb)), abs(dot(-dP, ndB.rgb))) / (pxW * float(rad));
+          if (pj > uOccLo * 1.15) continue;
+
+          float nDiff = 1.0 - clamp(dot(ndA.rgb, ndB.rgb), -1.0, 1.0);
+          float concav = dot(ndA.rgb - ndB.rgb, dP / pLen);
+          float cVal = 0.0;
+          if (concav > 0.05) {
+            float shift = 0.012 * float(rad - 1);
+            cVal = smoothstep(uConcavLo + shift, uConcavHi + shift, nDiff) * smoothstep(0.05, 0.18, concav);
+          } else if (convexGate > 0.01) {
+            float shift = (rad == 2) ? 0.14 : 0.0;
+            cVal = smoothstep(uConvexLo + shift, uConvexHi + shift, nDiff) * convexGate;
+          }
+          creaseEdge = max(creaseEdge, cVal * creaseGain);
+        }
+      }
+    }
+
+    if (albedoGain > 0.01 && !nearBorder1) {
+      // Smooth 1.6-texel bilinear Sobel (at ss=2.0 matches 2.0-texel span at ss=2.5, kills UV staircases!)
+      bool ok2 = true;
+      for (int i = 4; i < 8; i++){
+        if (abs(texture(tMeta, vUv + offs[i] * tx * 2.5).r - id0) > 0.5) {
+          ok2 = false;
+          break;
+        }
+      }
+      float albDiff = ok2 ? albedoSobel(vUv, tx * 1.6) : (albedoSobel(vUv, tx) * 0.85);
+      albedoEdge = smoothstep(uAlbedoLo, uAlbedoHi, albDiff) * albedoGain;
+    }
+
+    float rawInt = max(max(occEdge, creaseEdge), albedoEdge);
+    float intEnergy = smoothstep(0.18, 0.52, rawInt);
+    // Route clean 3D self-occlusion jumps directly into analytical partEdge when pre-segmented Part-ID mode is active!
+    float cleanPart = max(partEdge, (creaseGain < 0.01) ? smoothstep(0.35, 0.75, occEdge) : 0.0);
+    fragColor = vec4(1.0, cleanPart, intEnergy, sScale);
+  }
+`;
+
+// Pass 3: Separable 15-tap Gaussian filter (H then V)
+const BLUR_FRAG = /* glsl */`
+  precision highp float;
+  uniform sampler2D tSrc;
+  uniform vec2 uDir;
+  uniform float uSilSigma;
+  uniform float uIntSigma;
+  uniform float uPartSigma;
+  uniform float uBlurInt;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  void main(){
+    float inv2Sil = 1.0 / (2.0 * uSilSigma * uSilSigma);
+    float inv2Int = 1.0 / (2.0 * uIntSigma * uIntSigma);
+    float inv2Part = 1.0 / (2.0 * uPartSigma * uPartSigma);
+
+    float covSum = 0.0, covW = 0.0;
+    float partSum = 0.0, partW = 0.0;
+    float intSum = 0.0, intW = 0.0;
+    float maxScale = 0.0;
+
+    for (int k = -7; k <= 7; k++){
+      float fk = float(k);
+      float d2 = fk * fk;
+      vec4 s = texture(tSrc, vUv + uDir * fk);
+
+      float wSil = exp(-d2 * inv2Sil);
+      covSum += s.r * wSil; covW += wSil;
+
+      if (abs(k) <= 5) {
+        maxScale = max(maxScale, s.a);
+        float wP = exp(-d2 * inv2Part);
+        partSum += s.g * wP; partW += wP;
+      }
+      if (uBlurInt > 0.5) {
+        float wInt = exp(-d2 * inv2Int);
+        intSum += s.b * wInt; intW += wInt;
+      }
+    }
+
+    fragColor = vec4(covSum / covW, partSum / max(partW, 1e-5), (uBlurInt > 0.5) ? (intSum / intW) : 0.0, maxScale);
+  }
+`;
+
+// Pass 3c & 3f: 2-Cycle Ridge-Equalized MBO + Micro-Gap Bridge + Isotropic 8-Ray Connected-Length Pruner
+const MBO_FRAG = /* glsl */`
+  precision highp float;
+  uniform sampler2D tSmooth;
+  uniform vec2 uRes;
+  uniform float uIntMin;
+  uniform float uIntSpan;
+  uniform float uRelLo;
+  uniform float uRelHi;
+  uniform float uRidgeSpan;
+  uniform float uCoreLo;
+  uniform float uBridge;
+  uniform float uPrune;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  void main(){
+    vec2 tx = 1.0 / uRes;
+    vec4 sC = texture(tSmooth, vUv);
+
+    // Outer silhouette Mean Curvature Flow (Gaussian -> soft binary -> Gaussian)
+    float silMbo = smoothstep(0.42, 0.58, sC.r);
+
+    // Optional clean stroke-line Mean Curvature Flow on Part-ID seams (uPrune < -0.5):
+    // melts any 2-3px triangle UV-seam sawtooth into a dead-smooth vector curve with ZERO shrinkage on circles/eyes!
+    if (uPrune < -0.5) {
+      float partMbo = smoothstep(uIntMin, uIntMin + uIntSpan, sC.g);
+      fragColor = vec4(silMbo, partMbo, 0.0, sC.a);
+      return;
+    }
+
+    // Interior continuous ridge-prominence + gentle micro-gap bridge + rotation-invariant 8-ray speckle/fragment pruner
+    float hC = sC.b;
+    float hEff = hC;
+    if (uBridge > 0.01 && sC.r > 0.45) {
+      // Tiny 1-1.5 CSS px (2.0-3.0 texel) micro-gap bridge ONLY: heals dashed breaks without ever bridging across eyes/dots!
+      const vec2 bAxes[4] = vec2[4](
+        vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(0.7071, 0.7071), vec2(0.7071, -0.7071)
+      );
+      float br = 0.0;
+      for (int i = 0; i < 4; i++) {
+        vec2 d1 = bAxes[i] * 2.0 * tx;
+        vec2 d2 = bAxes[i] * 3.0 * tx;
+        float b1 = min(texture(tSmooth, vUv - d1).b, texture(tSmooth, vUv + d1).b);
+        float b2 = min(texture(tSmooth, vUv - d2).b, texture(tSmooth, vUv + d2).b);
+        br = max(br, max(b1, b2 * 0.90));
+      }
+      hEff = max(hC, br * uBridge);
+    }
+
+    float intMbo = 0.0;
+    if (hEff > uIntMin * 0.5 && sC.r > 0.35) {
+      float hL  = texture(tSmooth, vUv + vec2(-1.0,  0.0) * tx).b;
+      float hR  = texture(tSmooth, vUv + vec2( 1.0,  0.0) * tx).b;
+      float hD  = texture(tSmooth, vUv + vec2( 0.0, -1.0) * tx).b;
+      float hU  = texture(tSmooth, vUv + vec2( 0.0,  1.0) * tx).b;
+      float hUL = texture(tSmooth, vUv + vec2(-1.0,  1.0) * tx).b;
+      float hUR = texture(tSmooth, vUv + vec2( 1.0,  1.0) * tx).b;
+      float hDL = texture(tSmooth, vUv + vec2(-1.0, -1.0) * tx).b;
+      float hDR = texture(tSmooth, vUv + vec2( 1.0, -1.0) * tx).b;
+
+      float dxx = hL - 2.0 * hC + hR;
+      float dyy = hD - 2.0 * hC + hU;
+      float dxy = 0.25 * (hUR - hUL - hDR + hDL);
+
+      float diff = dxx - dyy;
+      float disc = sqrt(diff * diff + 4.0 * dxy * dxy);
+      vec2 dir = (diff >= 0.0) ? vec2(2.0 * dxy, -(diff + disc)) : vec2(diff - disc, 2.0 * dxy);
+      float dl = length(dir);
+      dir = (dl > 1e-5) ? (dir / dl) : vec2(1.0, 0.0);
+
+      float hM = texture(tSmooth, vUv - dir * uRidgeSpan * tx).b;
+      float hP = texture(tSmooth, vUv + dir * uRidgeSpan * tx).b;
+      float relProm = (hEff - 0.5 * (hM + hP)) / max(hEff, 0.22);
+
+      // Pure cross-ridge prominence (never amplifies isolated round dots!) + strong-core preservation for T-junctions
+      float ridgeMask = smoothstep(uRelLo, uRelHi, relProm);
+      float coreGuard = smoothstep(uCoreLo, uCoreLo + 0.14, hEff);
+      float strengthMask = smoothstep(uIntMin, uIntMin + uIntSpan, hEff);
+      intMbo = max(ridgeMask, coreGuard) * strengthMask;
+
+      if (uPrune > 0.5 && intMbo > 0.01) {
+        // Rotation-invariant 8-ray connected-length check (zero eigenvector flips, zero bite-marks on eyes/curves!):
+        // keeps every continuous curve & endpoint (>= 8 texels connected), while erasing all isolated floating dots & micro-fragments!
+        const vec2 rays[8] = vec2[8](
+          vec2( 1.0,  0.0), vec2( 0.7071,  0.7071), vec2( 0.0,  1.0), vec2(-0.7071,  0.7071),
+          vec2(-1.0,  0.0), vec2(-0.7071, -0.7071), vec2( 0.0, -1.0), vec2( 0.7071, -0.7071)
+        );
+        float silSup = smoothstep(0.95, 0.65, sC.r);
+        float r5[8];
+        float best8 = silSup;
+        for (int i = 0; i < 8; i++) {
+          float s1 = max(texture(tSmooth, vUv + rays[i] * 2.5 * tx).b, silSup);
+          float s2 = min(s1, max(texture(tSmooth, vUv + rays[i] * 5.0 * tx).b, silSup));
+          float s3 = min(s2, max(texture(tSmooth, vUv + rays[i] * 8.0 * tx).b, silSup));
+          r5[i] = s2;
+          best8 = max(best8, s3);
+        }
+        // Also accept curves that span >= 5 texels in two roughly-opposite or angled directions (total >= 10 texels, covers tight bends!)
+        float bestSpan = 0.0;
+        for (int i = 0; i < 4; i++) {
+          float opp = max(r5[i + 4], max(r5[(i + 3) & 7], r5[(i + 5) & 7]));
+          bestSpan = max(bestSpan, min(r5[i], opp));
+        }
+        float cont = max(best8, bestSpan);
+        intMbo *= smoothstep(0.20, 0.36, cont);
+      }
+    }
+
+    fragColor = vec4(silMbo, sC.g, intMbo, sC.a);
+  }
+`;
+
+// Pass 4: Fast Analytical Resolve — 1-fetch erfinv() outer silhouette + 5-fetch analytical Part-ID & fine interior level-set
+//       + adaptive fast-path (skips RGSS on flat solid interior pixels; only runs 4-tap RGSS on actual ink edges!)
+const RESOLVE_FRAG = /* glsl */`
+  precision highp float;
+  uniform sampler2D tColor;
+  uniform sampler2D tNormDepth;
+  uniform sampler2D tSmooth;
+  uniform vec2 uRes;
+  uniform float uSS;
+  uniform vec3 uInk;
+  uniform float uSilFinalSigma;
+  uniform float uOuterOut;
+  uniform float uOuterIn;
+  uniform float uPartLevel;
+  uniform float uIntLevel;
+  uniform float uUseSmoothInt;
+  uniform float uNear;
+  uniform float uFar;
+  uniform float uOpacity;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  vec3 linearToSRGB(vec3 c){
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+  }
+
+  float linToFragDepth(float z){
+    float ndc = ((uFar + uNear) * z - 2.0 * uFar * uNear) / ((uFar - uNear) * z);
+    return clamp(ndc * 0.5 + 0.5, 0.0, 1.0);
+  }
+
+  // Winitzki analytical erfinv(x) -> exact continuous sub-pixel signed distance from 1 Gaussian coverage fetch!
+  float erfinv(float x){
+    x = clamp(x, -0.9994, 0.9994);
+    float a = 0.147;
+    float ln = log(1.0 - x * x);
+    float t = 2.0 / (3.14159265 * a) + 0.5 * ln;
+    return sign(x) * sqrt(max(0.0, sqrt(t * t - ln / a) - t));
+  }
+
+  vec4 sampleInk(vec2 uv, out float outLinZ){
+    vec2 tx = 1.0 / uRes;
+    vec4 sm = texture(tSmooth, uv);
+    float cov = sm.r;
+    if (cov < 0.0006) {
+      outLinZ = uFar;
+      return vec4(0.0);
+    }
+
+    bool inside = cov >= 0.5;
+    float scale = max(sm.a, 0.55);
+    float sdTex = 1.41421356 * uSilFinalSigma * erfinv(2.0 * cov - 1.0);
+    float sdCss = sdTex / uSS;
+    float rOut = uOuterOut * scale;
+    float rIn  = uOuterIn  * scale;
+    float aa = 0.52 / uSS;
+    float covOut = smoothstep(rIn + aa, rIn - aa, sdCss) * smoothstep(-rOut - aa, -rOut + aa, sdCss);
+
+    if (!inside) {
+      outLinZ = uFar;
+      if (covOut < 0.004) return vec4(0.0);
+      float rR = texture(tSmooth, uv + vec2(tx.x, 0.0)).r;
+      float rL = texture(tSmooth, uv - vec2(tx.x, 0.0)).r;
+      float rU = texture(tSmooth, uv + vec2(0.0, tx.y)).r;
+      float rD = texture(tSmooth, uv - vec2(0.0, tx.y)).r;
+      vec2 g = vec2(rR - rL, rU - rD);
+      float gl = length(g);
+      if (gl > 1e-5) {
+        float nz = texture(tNormDepth, uv + (g / gl) * (-sdTex + 1.2) * tx).a;
+        if (nz > 0.001) outLinZ = nz;
+      }
+      return vec4(uInk * covOut, covOut);
+    }
+
+    float z0 = texture(tNormDepth, uv).a;
+    outLinZ = (z0 > 0.001) ? z0 : uFar;
+    float covInt = 0.0;
+
+    // Analytical Part-ID seam contour (machine parts, stars, capsules, split hero capsule halves)
+    if (sm.g > 0.012) {
+      float pC = sm.g;
+      float pL = texture(tSmooth, uv + vec2(-tx.x, 0.0)).g;
+      float pR = texture(tSmooth, uv + vec2( tx.x, 0.0)).g;
+      float pD = texture(tSmooth, uv + vec2(0.0, -tx.y)).g;
+      float pU = texture(tSmooth, uv + vec2(0.0,  tx.y)).g;
+      float gP = max(length(vec2(pR - pL, pU - pD)) * 0.5, 0.025);
+      float pLvl = mix(uPartLevel * 1.36, uPartLevel * 0.90, clamp((scale - 0.65) / 0.45, 0.0, 1.0));
+      float distP = (pC - pLvl) / gP;
+      covInt = max(covInt, smoothstep(-0.55, 0.55, distP));
+    }
+
+    // C-infinity fine technical-pen analytical level-set for GLB interior shape lines
+    if (uUseSmoothInt > 0.5 && sm.b > 0.06) {
+      float hC = sm.b;
+      float hL = texture(tSmooth, uv + vec2(-tx.x, 0.0)).b;
+      float hR = texture(tSmooth, uv + vec2( tx.x, 0.0)).b;
+      float hD = texture(tSmooth, uv + vec2(0.0, -tx.y)).b;
+      float hU = texture(tSmooth, uv + vec2(0.0,  tx.y)).b;
+      float gLen = max(length(vec2(hR - hL, hU - hD)) * 0.5, 0.042);
+      float distTex = (hC - uIntLevel) / gLen;
+      covInt = max(covInt, smoothstep(-0.55, 0.55, distTex));
+    }
+
+    vec3 baseCol = (z0 > 0.001) ? texture(tColor, uv).rgb : uInk;
+    float inkCov = max(covOut, covInt);
+    return vec4(mix(baseCol, uInk, inkCov), 1.0);
+  }
+
+  void main(){
+    // Fast early-out: empty background (1 fetch!) or flat solid interior away from all lines (3 fetches!)
+    vec4 sm0 = texture(tSmooth, vUv);
+    if (sm0.r < 0.0005) discard;
+
+    bool nearLine = (sm0.r < 0.985) || (sm0.g > 0.012) || (uUseSmoothInt > 0.5 && sm0.b > 0.06);
+    if (!nearLine) {
+      float z0 = texture(tNormDepth, vUv).a;
+      vec3 col = (z0 > 0.001) ? texture(tColor, vUv).rgb : uInk;
+      gl_FragDepth = linToFragDepth(z0 > 0.001 ? z0 : uFar);
+      fragColor = vec4(linearToSRGB(col), uOpacity);
+      return;
+    }
+
+    // 4-tap Rotated-Grid Supersampling (RGSS) in linear light on ink edges only -> ultra-clean vector AA at 60/120fps!
+    vec2 stepUv = (1.0 / uRes) * (uSS * 0.5);
+    const vec2 rgss[4] = vec2[4](
+      vec2(-0.375, -0.125),
+      vec2( 0.125, -0.375),
+      vec2( 0.375,  0.125),
+      vec2(-0.125,  0.375)
+    );
+    vec4 acc = vec4(0.0);
+    float minZ = uFar;
+    for (int i = 0; i < 4; i++){
+      float lz;
+      vec4 s = sampleInk(vUv + rgss[i] * stepUv, lz);
+      acc += s;
+      if (s.a > 0.15) minZ = min(minZ, lz);
+    }
+    acc *= 0.25;
+    if (acc.a < 0.004) discard;
+    vec3 straight = acc.rgb / acc.a;
+    gl_FragDepth = linToFragDepth(minZ);
+    fragColor = vec4(linearToSRGB(straight), acc.a * uOpacity);
+  }
+`;
+
+const _scBox = new THREE.Box3();
+const _scPt = new THREE.Vector3();
+
+class InkPipeline {
+  constructor(renderer, opts = {}){
+    this.renderer = renderer;
+    this.ss = opts.ss || 2.0;
+    this.maxDimPx = opts.maxDimPx || 1920;
+    this.useMbo = !!opts.useMbo;
+    this.silSigma1 = opts.silSigma ?? 1.50;
+    this.intSigma1 = opts.intSigma ?? 1.25;
+    this.silSigma2 = opts.silSigma2 ?? this.silSigma1;
+    this.intSigma2 = opts.intSigma2 ?? this.intSigma1;
+    this.silSigma3 = opts.silSigma3 ?? this.silSigma2;
+    this.intSigma3 = opts.intSigma3 ?? this.intSigma2;
+    this.partSigma = opts.partSigma ?? 1.30;
+    this.cssW = 1; this.cssH = 1;
+    this.opacity = 1;
+
+    const mrtOpts = {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+    };
+    this.mrt = new THREE.WebGLRenderTarget(2, 2, {...mrtOpts, count: 4});
+    this.mrt.textures[3].minFilter = THREE.LinearFilter;
+    this.mrt.textures[3].magFilter = THREE.LinearFilter;
+    this.edgeRT = new THREE.WebGLRenderTarget(2, 2, {
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
+    const smoothOpts = {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+    };
+    this.blurHRT = new THREE.WebGLRenderTarget(2, 2, smoothOpts);
+    this.smoothRT = new THREE.WebGLRenderTarget(2, 2, smoothOpts);
+    this.usePartSmooth = !!opts.usePartSmooth;
+    this.partSigma2 = opts.partSigma2 ?? 1.55;
+    this.mboRT = (this.useMbo || this.usePartSmooth) ? new THREE.WebGLRenderTarget(2, 2, smoothOpts) : null;
+
+    const quadGeo = new THREE.BufferGeometry();
+    quadGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1,-1,0, 3,-1,0, -1,3,0]), 3));
+    this.quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    this.edgeMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      uniforms: {
+        tNormDepth: {value: this.mrt.textures[1]},
+        tMeta: {value: this.mrt.textures[2]},
+        tAlbedo: {value: this.mrt.textures[3]},
+        uRes: {value: new THREE.Vector2(2, 2)},
+        uSS: {value: this.ss},
+        uTanHalfFov: {value: 0.3},
+        uAspect: {value: 1},
+        uSimple: {value: 0.0},
+        uOccLo: {value: opts.occLo ?? 4.2},
+        uOccHi: {value: opts.occHi ?? 8.0},
+        uConcavLo: {value: opts.concavLo ?? 0.18},
+        uConcavHi: {value: opts.concavHi ?? 0.38},
+        uConvexLo: {value: opts.convexLo ?? 0.70},
+        uConvexHi: {value: opts.convexHi ?? 0.94},
+        uAlbedoLo: {value: opts.albedoLo ?? 0.19},
+        uAlbedoHi: {value: opts.albedoHi ?? 0.34},
+      },
+      vertexShader: FULL_VERT,
+      fragmentShader: EDGE_FRAG,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.edgeScene = new THREE.Scene();
+    this.edgeScene.add(new THREE.Mesh(quadGeo, this.edgeMat));
+
+    this.blurMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      uniforms: {
+        tSrc: {value: this.edgeRT.texture},
+        uDir: {value: new THREE.Vector2(0.5, 0)},
+        uSilSigma: {value: this.silSigma1},
+        uIntSigma: {value: this.intSigma1},
+        uPartSigma: {value: this.partSigma},
+        uBlurInt: {value: opts.useSmoothInt ? 1.0 : 0.0},
+      },
+      vertexShader: FULL_VERT,
+      fragmentShader: BLUR_FRAG,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.blurScene = new THREE.Scene();
+    this.blurScene.add(new THREE.Mesh(quadGeo, this.blurMat));
+
+    if (this.useMbo || this.usePartSmooth) {
+      this.mbo1 = {
+        intMin: opts.mboIntMin ?? 0.095,
+        intSpan: opts.mboIntSpan ?? 0.115,
+        relLo: opts.mboRelLo ?? 0.08,
+        relHi: opts.mboRelHi ?? 0.22,
+        span: opts.mboSpan ?? 1.45,
+        coreLo: 0.65,
+        bridge: 1.0,
+        prune: this.usePartSmooth ? -1.0 : 0.0,
+      };
+      this.mbo2 = {
+        intMin: opts.mbo2IntMin ?? 0.17,
+        intSpan: 0.12,
+        relLo: opts.mbo2RelLo ?? 0.08,
+        relHi: opts.mbo2RelHi ?? 0.20,
+        span: opts.mbo2Span ?? 1.75,
+        coreLo: 0.78,
+        bridge: 0.45,
+        prune: 1.0,
+      };
+      this.mboMat = new THREE.ShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        uniforms: {
+          tSmooth: {value: this.smoothRT.texture},
+          uRes: {value: new THREE.Vector2(2, 2)},
+          uIntMin: {value: this.mbo1.intMin},
+          uIntSpan: {value: this.mbo1.intSpan},
+          uRelLo: {value: this.mbo1.relLo},
+          uRelHi: {value: this.mbo1.relHi},
+          uRidgeSpan: {value: this.mbo1.span},
+          uCoreLo: {value: this.mbo1.coreLo},
+          uBridge: {value: this.mbo1.bridge},
+          uPrune: {value: this.mbo1.prune},
+        },
+        vertexShader: FULL_VERT,
+        fragmentShader: MBO_FRAG,
+        depthTest: false,
+        depthWrite: false,
+      });
+      this.mboScene = new THREE.Scene();
+      this.mboScene.add(new THREE.Mesh(quadGeo, this.mboMat));
+    }
+
+    this.useSmoothInt = !!opts.useSmoothInt;
+    this.resolveMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      uniforms: {
+        tColor: {value: this.mrt.textures[0]},
+        tNormDepth: {value: this.mrt.textures[1]},
+        tSmooth: {value: this.smoothRT.texture},
+        uRes: {value: new THREE.Vector2(2, 2)},
+        uSS: {value: this.ss},
+        uInk: {value: INK_COL},
+        uSilFinalSigma: {value: this.useMbo ? this.silSigma3 : this.silSigma1},
+        uOuterOut: {value: opts.outerOut ?? 2.18},
+        uOuterIn: {value: opts.outerIn ?? 0.65},
+        uPartLevel: {value: opts.partLevel ?? 0.115},
+        uIntLevel: {value: opts.intLevel ?? 0.335},
+        uUseSmoothInt: {value: this.useSmoothInt ? 1.0 : 0.0},
+        uNear: {value: 0.1},
+        uFar: {value: 100},
+        uOpacity: {value: 1},
+      },
+      vertexShader: FULL_VERT,
+      fragmentShader: RESOLVE_FRAG,
+      transparent: true,
+      depthTest: false,
+      depthWrite: true,
+    });
+    this.resolveScene = new THREE.Scene();
+    this.resolveScene.add(new THREE.Mesh(quadGeo, this.resolveMat));
+  }
+
+  resize(cssW, cssH){
+    this.cssW = Math.max(1, cssW);
+    this.cssH = Math.max(1, cssH);
+    const maxDim = Math.max(this.cssW, this.cssH);
+    const ss = maxDim * this.ss > this.maxDimPx ? this.maxDimPx / maxDim : this.ss;
+    this.curSS = ss;
+    const w = Math.max(2, Math.round(this.cssW * ss));
+    const h = Math.max(2, Math.round(this.cssH * ss));
+    this.w = w; this.h = h;
+    this.mrt.setSize(w, h);
+    this.edgeRT.setSize(w, h);
+    this.blurHRT.setSize(w, h);
+    this.smoothRT.setSize(w, h);
+    if (this.mboRT) {
+      this.mboRT.setSize(w, h);
+      this.mboMat.uniforms.uRes.value.set(w, h);
+    }
+    this.edgeMat.uniforms.uRes.value.set(w, h);
+    this.edgeMat.uniforms.uSS.value = ss;
+    this.resolveMat.uniforms.uRes.value.set(w, h);
+    this.resolveMat.uniforms.uSS.value = ss;
+  }
+
+  computeScissor(obj, camera){
+    if (!obj) return null;
+    obj.updateWorldMatrix(true, true);
+    _scBox.setFromObject(obj);
+    if (_scBox.isEmpty()) return null;
+    const mn = _scBox.min, mx = _scBox.max;
+    let u0 = 1, v0 = 1, u1 = 0, v1 = 0;
+    for (let i = 0; i < 8; i++){
+      _scPt.set(i & 1 ? mx.x : mn.x, i & 2 ? mx.y : mn.y, i & 4 ? mx.z : mn.z).project(camera);
+      if (_scPt.z > 1.0 || _scPt.z < -1.0) return null;
+      const u = _scPt.x * 0.5 + 0.5, v = _scPt.y * 0.5 + 0.5;
+      if (u < u0) u0 = u; if (u > u1) u1 = u;
+      if (v < v0) v0 = v; if (v > v1) v1 = v;
+    }
+    const padU = 28 / this.cssW, padV = 28 / this.cssH;
+    u0 = Math.max(0, u0 - padU); u1 = Math.min(1, u1 + padU);
+    v0 = Math.max(0, v0 - padV); v1 = Math.min(1, v1 + padV);
+    if (u1 <= u0 || v1 <= v0) return null;
+    return {
+      fx: Math.floor(u0 * this.w), fy: Math.floor(v0 * this.h),
+      fw: Math.max(1, Math.ceil((u1 - u0) * this.w)), fh: Math.max(1, Math.ceil((v1 - v0) * this.h)),
+      cx: Math.floor(u0 * this.cssW), cy: Math.floor(v0 * this.cssH),
+      cw: Math.max(1, Math.ceil((u1 - u0) * this.cssW)), ch: Math.max(1, Math.ceil((v1 - v0) * this.cssH)),
+    };
+  }
+
+  render(scene, camera, {simple = false, boundsObj = null} = {}){
+    const r = this.renderer;
+    const prevAutoClear = r.autoClear;
+    const prevTarget = r.getRenderTarget();
+    const sc = this.computeScissor(boundsObj, camera);
+    const doMbo = this.useMbo && !simple;
+    const doPartSmooth = this.usePartSmooth && !simple;
+    const doInt = this.useSmoothInt && !simple;
+
+    // Pass 1: 4-Attachment MRT G-Buffer (fast full-FBO clear, then render geometry)
+    r.setScissorTest(false);
+    r.autoClear = true;
+    r.setRenderTarget(this.mrt);
+    r.setClearColor(0x000000, 0);
+    r.clear(true, true, false);
+    r.render(scene, camera);
+
+    // Helper: clear full RT (fast GPU metadata clear), then run fullscreen quad strictly inside tight scissor box!
+    // Note: Three.js renderer.setScissor() always multiplies by pixelRatio, so divide FBO texel bounds by dpr!
+    const invDpr = 1 / r.getPixelRatio();
+    const runQuad = (rt, scObj, quadScene) => {
+      r.setRenderTarget(rt);
+      r.setScissorTest(false);
+      r.clear(true, false, false);
+      if (scObj) {
+        r.setScissorTest(true);
+        r.setScissor(scObj.fx * invDpr, scObj.fy * invDpr, scObj.fw * invDpr, scObj.fh * invDpr);
+      }
+      r.render(quadScene, this.quadCam);
+    };
+
+    // Pass 2: Raw Coverage + Part-ID + (skipped for simple capsule!) Occlusion + Creases + Albedo
+    const eu = this.edgeMat.uniforms;
+    eu.uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+    eu.uAspect.value = camera.aspect;
+    eu.uSimple.value = simple ? 1.0 : 0.0;
+    runQuad(this.edgeRT, sc, this.edgeScene);
+
+    // Pass 3a & 3b: Separable 15-tap Gaussian Stage 1 (H then V)
+    const bu = this.blurMat.uniforms;
+    const finalSilSigma = doMbo ? this.silSigma3 : (doPartSmooth ? this.silSigma2 : (simple ? this.silSigma3 : this.silSigma1));
+    bu.uSilSigma.value = (doMbo || doPartSmooth) ? this.silSigma1 : finalSilSigma;
+    bu.uIntSigma.value = this.intSigma1;
+    bu.uPartSigma.value = this.partSigma;
+    bu.uBlurInt.value = doInt ? 1.0 : 0.0;
+
+    bu.tSrc.value = this.edgeRT.texture;
+    bu.uDir.value.set(1 / this.w, 0);
+    runQuad(this.blurHRT, sc, this.blurScene);
+
+    bu.tSrc.value = this.blurHRT.texture;
+    bu.uDir.value.set(0, 1 / this.h);
+    runQuad(this.smoothRT, sc, this.blurScene);
+
+    // Pass 3c-3e (prizes): 1-Cycle fast Part-ID Stroke Mean Curvature Flow inside tight scissor box (zero shrinkage, zero sawtooth!)
+    if (doPartSmooth) {
+      const mu = this.mboMat.uniforms;
+      mu.uIntMin.value = this.mbo1.intMin;
+      mu.uIntSpan.value = this.mbo1.intSpan;
+      mu.uPrune.value = -1.0;
+      runQuad(this.mboRT, sc, this.mboScene);
+
+      bu.uSilSigma.value = this.silSigma2;
+      bu.uPartSigma.value = this.partSigma2;
+      bu.uBlurInt.value = 0.0;
+      bu.tSrc.value = this.mboRT.texture;
+      bu.uDir.value.set(1 / this.w, 0);
+      runQuad(this.blurHRT, sc, this.blurScene);
+
+      bu.tSrc.value = this.blurHRT.texture;
+      bu.uDir.value.set(0, 1 / this.h);
+      runQuad(this.smoothRT, sc, this.blurScene);
+    }
+
+    // Pass 3c-3h (legacy MBO path, unused when usePartSmooth=true)
+    if (doMbo) {
+      const mu = this.mboMat.uniforms;
+      const runMbo = (cfg, sSil, sInt) => {
+        mu.uIntMin.value = cfg.intMin;
+        mu.uIntSpan.value = cfg.intSpan;
+        mu.uRelLo.value = cfg.relLo;
+        mu.uRelHi.value = cfg.relHi;
+        mu.uRidgeSpan.value = cfg.span;
+        mu.uCoreLo.value = cfg.coreLo;
+        mu.uBridge.value = cfg.bridge ?? 0.0;
+        mu.uPrune.value = cfg.prune ?? 0.0;
+        runQuad(this.mboRT, sc, this.mboScene);
+
+        bu.uSilSigma.value = sSil;
+        bu.uIntSigma.value = sInt;
+        bu.tSrc.value = this.mboRT.texture;
+        bu.uDir.value.set(1 / this.w, 0);
+        runQuad(this.blurHRT, sc, this.blurScene);
+
+        bu.tSrc.value = this.blurHRT.texture;
+        bu.uDir.value.set(0, 1 / this.h);
+        runQuad(this.smoothRT, sc, this.blurScene);
+      };
+      runMbo(this.mbo1, this.silSigma2, this.intSigma2);
+      runMbo(this.mbo2, this.silSigma3, this.intSigma3);
+    }
+
+    // Pass 4: Fast Analytical erfinv() + Level-Set + Adaptive RGSS Resolve
+    const ru = this.resolveMat.uniforms;
+    ru.uNear.value = camera.near;
+    ru.uFar.value = camera.far;
+    ru.uOpacity.value = this.opacity;
+    ru.uSilFinalSigma.value = finalSilSigma;
+    ru.uUseSmoothInt.value = doInt ? 1.0 : 0.0;
+    r.setRenderTarget(prevTarget);
+    r.autoClear = false;
+    if (sc && prevTarget === null) {
+      r.setScissorTest(true);
+      r.setScissor(sc.cx, sc.cy, sc.cw, sc.ch);
+    } else {
+      r.setScissorTest(false);
+    }
+    r.render(this.resolveScene, this.quadCam);
+    r.setScissorTest(false);
+    r.autoClear = prevAutoClear;
+  }
+}
+
+/* ---------------- main overlay three setup ---------------- */
+const canvas = $('gl');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:false, alpha:true, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+renderer.autoClear = false;
+
+const bgScene = new THREE.Scene();     // sunburst rays, glow, expanding rings (behind hero)
+const heroScene = new THREE.Scene();   // big capsule + 3D prizes (rendered through InkPipeline)
+const spriteScene = new THREE.Scene(); // 360° AI-video turntable sprite prizes (zero shader edge noise!)
+const fxScene = new THREE.Scene();     // confetti, stars, puffs (analytical SDF ink borders, in front of hero!)
+const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 100);
+const camBase = new THREE.Vector3(0, 0, 7);
+
+const heroInk = new InkPipeline(renderer, {
+  ss: IS_GRID ? 1.5 : 2.0,
+  maxDimPx: IS_GRID ? 960 : 1920,
+  outerOut: 2.15,
+  outerIn: 0.62,
+  partLevel: 0.135,
+  useMbo: false,
+  usePartSmooth: false,
+  silSigma: 2.05,
+  silSigma2: 2.05,
+  silSigma3: 2.05,
+  partSigma: 1.22,
+  useSmoothInt: false,
+  occLo: 4.5,
+  occHi: 8.0,
+});
+
+function resize(){
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camBase.z = Math.max(7, 3.1 / (2 * Math.tan(THREE.MathUtils.degToRad(17.5)) * camera.aspect));
+  camera.updateProjectionMatrix();
+  heroInk.resize(w, h);
+}
+addEventListener('resize', resize); resize();
+
+/* ---------------- rounded cartoon shapes ---------------- */
+function starShape(r1, r2, round = 0.22){
+  const pts = [];
+  for (let i = 0; i < 10; i++){
+    const r = i % 2 ? r2 : r1;
+    const a = Math.PI / 2 + i * Math.PI / 5;
+    pts.push(new THREE.Vector2(Math.cos(a) * r, Math.sin(a) * r));
+  }
+  const s = new THREE.Shape();
+  for (let i = 0; i < 10; i++){
+    const prev = pts[(i + 9) % 10], curr = pts[i], next = pts[(i + 1) % 10];
+    const t = i % 2 === 0 ? round : round * 0.65;
+    const a = curr.clone().lerp(prev, t);
+    const b = curr.clone().lerp(next, t);
+    if (i === 0) s.moveTo(a.x, a.y); else s.lineTo(a.x, a.y);
+    s.quadraticCurveTo(curr.x, curr.y, b.x, b.y);
+  }
+  s.closePath();
+  return s;
+}
+
+/* ---------------- hero capsule (analytical seam, clean split halves) ---------------- */
+function rainbowTex(){
+  const c = document.createElement('canvas'); c.width = 4; c.height = 256; const x = c.getContext('2d');
+  const cols = ['#ff9bc8','#ffb77a','#ffe27a','#a8f0cf','#9fd3ff','#cdb6ff'];
+  cols.forEach((col,i)=>{ x.fillStyle = col; x.fillRect(0, i*256/cols.length, 4, 256/cols.length+1); });
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.magFilter = THREE.NearestFilter; return t;
+}
+const RAINBOW = rainbowTex();
+const capsule = new THREE.Group(); heroScene.add(capsule); capsule.visible = false;
+const R = 0.62;
+const topMesh = new THREE.Mesh(
+  new THREE.SphereGeometry(R, 72, 36, 0, Math.PI*2, 0, Math.PI/2),
+  toonMat({partId: 10, creaseGain: 0.0, strokeScale: 1.0, seamWidth: 0.021})
+);
+const botMesh = new THREE.Mesh(
+  new THREE.SphereGeometry(R, 72, 36, 0, Math.PI*2, Math.PI/2, Math.PI/2),
+  toonMat({color:'#fff8ee', partId: 10, creaseGain: 0.0, strokeScale: 1.0, seamWidth: 0.021})
+);
+const innerMat = () => toonMat({color:'#fff8ee', shade:'#d0c5ea', deepShade:'#9586be', partId: 10, creaseGain: 0.0, strokeScale: 1.0, side: THREE.BackSide});
+const topInner = new THREE.Mesh(new THREE.SphereGeometry(R*0.982, 72, 36, 0, Math.PI*2, 0, Math.PI/2), innerMat());
+const botInner = new THREE.Mesh(new THREE.SphereGeometry(R*0.982, 72, 36, 0, Math.PI*2, Math.PI/2, Math.PI/2), innerMat());
+const topPivot = new THREE.Group(), botPivot = new THREE.Group();
+topPivot.add(topMesh, topInner); botPivot.add(botMesh, botInner); capsule.add(topPivot, botPivot);
+function styleCapsule(t, { resetPose = true } = {}){
+  const m = topMesh.material.uniforms;
+  const b = botMesh.material.uniforms;
+  if (t.cap === 'holo'){
+    m.holo.value = 1.0; m.map.value = null; m.hasMap.value = 0.0; m.color.value.set('#ffffff');
+    b.holo.value = 0.0; b.color.value.set('#fffdf8'); b.shade.value.set('#ddd3c6'); b.deepShade.value.set('#b5a99a');
+  } else {
+    m.holo.value = 0.0; m.map.value = null; m.hasMap.value = 0.0;
+    const sh = t.capShade || '#b9a9e6';
+    m.color.value.set(t.cap); m.shade.value.set(sh); m.deepShade.value.set(sh).multiplyScalar(0.68);
+    b.holo.value = 0.0; b.color.value.set('#fffdf8'); b.shade.value.set('#ddd3c6'); b.deepShade.value.set('#b5a99a');
+  }
+  if (resetPose) {
+    topMesh.material.uniforms.partId.value = 10;
+    botMesh.material.uniforms.partId.value = 10;
+    topPivot.position.set(0,0,0); topPivot.rotation.set(0,0,0);
+    botPivot.position.set(0,0,0); botPivot.rotation.set(0,0,0);
+  }
+  heroInk.opacity = 1;
+}
+
+/* ---------------- the 3D capsule machine (inside the app, so it blurs with the UI) ---------------- */
+const mc = $('mc');
+const mRenderer = new THREE.WebGLRenderer({canvas: mc, antialias:false, alpha:true, powerPreference:'high-performance'});
+mRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+mRenderer.setClearColor(0x000000, 0);
+mRenderer.autoClear = false;
+
+const mBgScene = new THREE.Scene();      // Colorfigures flat graphic cast shadow
+const mOpaqueScene = new THREE.Scene();  // solid machine parts + capsules (through machineInk)
+const mOverlayScene = new THREE.Scene(); // crisp text + ghost case shell + analytical-rim glass dome
+const mCam = new THREE.PerspectiveCamera(30, 1, 0.1, 50);
+mCam.position.set(0, 1.10, 9.85); mCam.lookAt(0, -0.06, 0);
+
+const machineInk = new InkPipeline(mRenderer, {
+  ss: IS_GRID ? 1.5 : 2.0,
+  maxDimPx: IS_GRID ? 920 : 1400,
+  outerOut: 2.25,
+  outerIn: 0.65,
+  partLevel: 0.115,
+  silSigma: 2.15,
+  intSigma: 1.25,
+  partSigma: 1.25,
+  intLevel: 0.28,
+  useSmoothInt: false,
+  occLo: 4.8,
+  occHi: 9.0,
+  concavLo: 0.30,
+  concavHi: 0.55,
+  convexLo: 0.80,
+  convexHi: 0.98,
+});
+
+let domeMat = null;
+function mResize(){
+  const w = mc.clientWidth, h = mc.clientHeight;
+  if (!w || !h) return;
+  const dpr = Math.min(devicePixelRatio, 2);
+  mRenderer.setPixelRatio(dpr);
+  mRenderer.setSize(w, h, false);
+  mCam.aspect = w / h;
+  mCam.updateProjectionMatrix();
+  machineInk.resize(w, h);
+  if (domeMat) domeMat.uniforms.uRimPx.value = 2.85 * dpr;
+}
+addEventListener('resize', mResize); mResize();
+
+const BASE_YAW = 0.25; // Colorfigures 3/4 stance: front-right lit, left wall shaded, cast shadow lower-left
+const machine = new THREE.Group(); machine.rotation.y = BASE_YAW; mOpaqueScene.add(machine);
+const machineOverlay = new THREE.Group(); machineOverlay.rotation.y = BASE_YAW; mOverlayScene.add(machineOverlay);
+
+let nextPartId = 1;
+function roundedBox(w, h, d, r, color, {creaseGain = 0.0, strokeScale = 1.0, flatFill = false, boxLine = 0.0, shade = '#c4b7ec', deepShade = '#7e6db8', directShade = false} = {}){
+  const sh = new THREE.Shape(), x = -w/2, y = -h/2;
+  sh.moveTo(x+r, y); sh.lineTo(x+w-r, y); sh.quadraticCurveTo(x+w, y, x+w, y+r); sh.lineTo(x+w, y+h-r); sh.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  sh.lineTo(x+r, y+h); sh.quadraticCurveTo(x, y+h, x, y+h-r); sh.lineTo(x, y+r); sh.quadraticCurveTo(x, y, x+r, y);
+  const bev = Math.min(r*0.42, d*0.28);
+  const g = new THREE.ExtrudeGeometry(sh, {depth: Math.max(0.001, d - bev*2), bevelEnabled:true, bevelThickness:bev, bevelSize:bev*0.8, bevelSegments:5, curveSegments:18});
+  g.translate(0, 0, -(d - bev*2)/2);
+  const boxEdge = boxLine > 0 ? [w*0.5, h*0.5, bev*0.26, r] : null;
+  return new THREE.Mesh(g, toonMat({color, shade, deepShade, directShade, partId: nextPartId++, creaseGain, strokeScale, flatFill, boxEdge, boxLineW: boxLine}));
+}
+
+function makeCapsule(r, strokeScale = 0.72){
+  const pid = nextPartId++;
+  const top = new THREE.Mesh(
+    new THREE.SphereGeometry(r, 40, 20, 0, Math.PI*2, 0, Math.PI/2),
+    toonMat({partId: pid, creaseGain: 0.0, strokeScale, seamWidth: r * 0.075, side: THREE.FrontSide})
+  );
+  const bot = new THREE.Mesh(
+    new THREE.SphereGeometry(r, 40, 20, 0, Math.PI*2, Math.PI/2, Math.PI/2),
+    toonMat({color:'#fff8ee', shade:'#d0c5ea', deepShade:'#9586be', partId: pid, creaseGain: 0.0, strokeScale, seamWidth: r * 0.075, side: THREE.FrontSide})
+  );
+  const g = new THREE.Group(); g.add(top, bot); return {g, top, bot};
+}
+
+function capColor(c, col, shade = null){
+  const m = c.top.material.uniforms;
+  const b = c.bot.material.uniforms;
+  if (col === 'holo'){
+    m.holo.value = 1.0; m.map.value = null; m.hasMap.value = 0.0; m.color.value.set('#ffffff');
+    b.holo.value = 0.0; b.color.value.set('#fffdf8'); b.shade.value.set('#ddd3c6'); b.deepShade.value.set('#b5a99a');
+  } else {
+    m.holo.value = 0.0; m.map.value = null; m.hasMap.value = 0.0;
+    m.color.value.set(col);
+    if (shade) {
+      m.shade.value.set(shade);
+      m.deepShade.value.set(shade).multiplyScalar(0.68);
+    }
+    b.holo.value = 0.0; b.color.value.set('#fffdf8'); b.shade.value.set('#ddd3c6'); b.deepShade.value.set('#b5a99a');
+  }
+}
+
+// body, collar, cap (bright harmonious Capsule Club cel palettes + crisp analytical bevel & rim lines!)
+const mBody = roundedBox(2.3, 1.7, 1.4, 0.34, '#ff9bc8', {creaseGain: 0.0, strokeScale: 1.05, boxLine: 1.12, directShade: true, shade: '#e874ad', deepShade: '#c7548f'});
+mBody.position.y = -0.9; machine.add(mBody);
+
+const collar = new THREE.Mesh(
+  new THREE.CylinderGeometry(1.0, 1.08, 0.26, 72),
+  toonMat({color:'#ffe27a', shade:'#f0be43', deepShade:'#d49a22', directShade: true, partId: nextPartId++, creaseGain: 0.0, strokeScale: 1.0, cylRim: [1.0, 0.13, 2.12]})
+);
+collar.position.y = 0.07; machine.add(collar);
+
+const topCap = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.36, 0.485, 0.25, 64),
+  toonMat({color:'#ff9bc8', shade:'#e874ad', deepShade:'#c7548f', directShade: true, partId: nextPartId++, creaseGain: 0.0, strokeScale: 0.95, cylRim: [0.36, 0.125, 1.98]})
+);
+topCap.position.y = 2.07; machine.add(topCap);
+
+const capStarGeo = new THREE.ExtrudeGeometry(starShape(0.135, 0.066, 0.26), {depth:0.035, bevelEnabled:true, bevelThickness:0.012, bevelSize:0.008, bevelSegments:3, curveSegments:10});
+capStarGeo.center();
+const capStar = new THREE.Mesh(capStarGeo, toonMat({color:'#ffe27a', shade:'#f0be43', deepShade:'#d49a22', directShade: true, partId: nextPartId++, creaseGain: 0.0, strokeScale: 0.75}));
+capStar.position.set(0, 2.07, 0.435); machine.add(capStar);
+
+// dome capsules: randomized mix across all 5 rarity tiers (positions, rotations & colors fresh every load!)
+const DOME_C = new THREE.Vector3(0, 0.98, 0), DR = 1.08;
+const domeCaps = [];
+{
+  const palette = [
+    ['#68c3ff','#488ed6'], ['#5ce09e','#37a86f'], ['#b07aff','#7844cc'], ['#ff5268','#bd243c'], ['holo', null]
+  ];
+  const cols = Array.from({ length: 16 }, () => palette[(Math.random() * palette.length) | 0]);
+  for (let tries = 0; domeCaps.length < cols.length && tries < 6000; tries++){
+    const p = new THREE.Vector3((Math.random()*2-1)*0.82, -0.74 + Math.random()*0.98, (Math.random()*2-1)*0.82).add(DOME_C);
+    if (p.distanceTo(DOME_C) > 0.83 || domeCaps.some(c => c.base.distanceTo(p) < 0.4)) continue;
+    const c = makeCapsule(0.20, 0.72); const [col, sh] = cols[domeCaps.length];
+    capColor(c, col, sh); c.g.position.copy(p);
+    c.g.rotation.set(Math.random()*6.28, Math.random()*6.28, Math.random()*6.28);
+    machine.add(c.g); domeCaps.push({...c, base:p.clone()});
+  }
+}
+
+// glass dome: translucent lavender tint + lower-left cel crescent + upper-right vector gloss (matched to Colorfigures LIGHT!)
+domeMat = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3,
+  uniforms: {
+    uInk: {value: INK_COL},
+    uRimPx: {value: 2.85 * Math.min(devicePixelRatio, 2)},
+  },
+  vertexShader: /* glsl */`
+    out vec3 vN;
+    out vec3 vV;
+    out vec3 vLocal;
+    void main(){
+      vLocal = normalize(position);
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vN = normalize(normalMatrix * normal);
+      vV = normalize(-mv.xyz);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: /* glsl */`
+    precision highp float;
+    uniform vec3 uInk;
+    uniform float uRimPx;
+    in vec3 vN;
+    in vec3 vV;
+    in vec3 vLocal;
+    out vec4 fragColor;
+
+    vec3 linearToSRGB(vec3 c){
+      c = max(c, vec3(0.0));
+      return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    }
+
+    // Signed distance to a rotated pill/capsule in 2D
+    float sdPill(vec2 p, vec2 a, vec2 b, float r){
+      vec2 pa = p - a, ba = b - a;
+      float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+      return length(pa - ba * h) - r;
+    }
+
+    void main(){
+      vec3 n = normalize(vN);
+      vec3 v = normalize(vV);
+      float ndv = clamp(dot(n, v), 0.0, 1.0);
+
+      // Exact linear screen-space radial coordinate r in [0..1] on the projected sphere silhouette
+      float r = sqrt(max(0.0, 1.0 - ndv * ndv));
+      float dr = max(fwidth(r), 1e-4);
+      float pxFromEdge = (1.0 - r) / dr;
+
+      // Analytical constant-width outer ink rim + crisp topCap & collar junction seams!
+      float outerAA = smoothstep(0.0, 1.0, pxFromEdge);
+      float rimMask = 1.0 - smoothstep(uRimPx - 0.75, uRimPx + 0.75, pxFromEdge);
+
+      float fwY = max(fwidth(vLocal.y), 1e-4);
+      float pxTop = max(0.0, (0.8935 - vLocal.y) / fwY);
+      float pxBot = max(0.0, (vLocal.y - (-0.7224)) / fwY);
+      float seamW = uRimPx * 0.76;
+      float topSeam = 1.0 - smoothstep(seamW - 0.70, seamW + 0.70, pxTop);
+      float botSeam = 1.0 - smoothstep(seamW - 0.70, seamW + 0.70, pxBot);
+      float inkMask = max(rimMask, max(topSeam, botSeam));
+
+      // Subtle glass fill + lower-left cel crescent shadow (opposite upper-right shoulder light!)
+      float baseFade = smoothstep(-0.722, -0.62, vLocal.y);
+      vec3 glassCol = vec3(0.93, 0.89, 1.0);
+      float glassAlpha = 0.16 * baseFade;
+      float cres = smoothstep(0.18, 0.24, dot(n.xy, normalize(vec2(-0.7, -0.65)))) * smoothstep(0.55, 0.62, r) * baseFade;
+      glassCol = mix(glassCol, vec3(0.60, 0.48, 0.85), cres * 0.45);
+      glassAlpha = mix(glassAlpha, 0.28 * baseFade, cres);
+
+      // Crisp upper-right cartoon pill gloss + tiny dot sparkle in view-aligned normal space
+      vec2 q = n.xy;
+      float d1 = sdPill(q, vec2(0.56, 0.38), vec2(0.34, 0.62), 0.068);
+      float d2 = length(q - vec2(0.64, 0.18)) - 0.036;
+      float fw1 = max(fwidth(d1), 0.005);
+      float fw2 = max(fwidth(d2), 0.005);
+      float shine = max(1.0 - smoothstep(-fw1, fw1, d1), 1.0 - smoothstep(-fw2, fw2, d2)) * baseFade;
+
+      vec3 col = mix(glassCol, vec3(1.0), shine * 0.95);
+      float a = max(glassAlpha, shine * 0.88);
+
+      col = mix(col, uInk, inkMask);
+      a = mix(a, 1.0, inkMask) * outerAA;
+      if (a < 0.004) discard;
+      fragColor = vec4(linearToSRGB(col), a);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+  depthTest: true,
+  side: THREE.FrontSide,
+});
+// Truncated sphere meeting topCap bottom edge (theta=0.466 -> y=1.945, r=0.485) & collar top (theta=2.378 -> y=0.200) to the sub-pixel!
+const dome = new THREE.Mesh(new THREE.SphereGeometry(DR, 96, 64, 0, Math.PI*2, 0.466, 2.378 - 0.466), domeMat);
+dome.position.copy(DOME_C);
+machineOverlay.add(dome);
+
+// front panel, crisp high-res label, 5 plump rounded 3D star buttons
+const panel = roundedBox(2.02, 0.72, 0.14, 0.17, '#fff8ee', {creaseGain: 0.0, strokeScale: 0.95, boxLine: 0.96, directShade: true, shade: '#e8dff5', deepShade: '#cfc2e6'});
+panel.position.set(0, -0.44, 0.72); machine.add(panel);
+
+const labelCanvas = document.createElement('canvas'); labelCanvas.width = 1024; labelCanvas.height = 192;
+const labelTex = new THREE.CanvasTexture(labelCanvas);
+labelTex.colorSpace = THREE.SRGBColorSpace;
+labelTex.anisotropy = Math.min(4, mRenderer.capabilities.getMaxAnisotropy());
+function drawLabel(){
+  const x = labelCanvas.getContext('2d'); x.clearRect(0,0,1024,192);
+  x.fillStyle = INK; x.font = '700 96px system-ui, sans-serif';
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText("扭一次", 512, 102); labelTex.needsUpdate = true;
+}
+drawLabel(); document.fonts?.ready.then(drawLabel);
+const label = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.18, 0.222),
+  new THREE.MeshBasicMaterial({map:labelTex, transparent:true, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-2})
+);
+label.position.set(0, -0.23, 0.798); machineOverlay.add(label);
+
+const starGeo = new THREE.ExtrudeGeometry(starShape(0.148, 0.074, 0.24), {
+  depth: 0.045, bevelEnabled: true, bevelThickness: 0.022, bevelSize: 0.012, bevelSegments: 4, curveSegments: 10,
+});
+starGeo.translate(0, 0, -0.0225);
+const starMeshes = [];
+for (let i = 0; i < 3; i++){
+  const m = new THREE.Mesh(starGeo, toonMat({color:'#ffffff', shade:'#d7cdf0', deepShade:'#9687c2', partId: nextPartId++, creaseGain: 0.0, strokeScale: 0.85}));
+  m.position.set((i-1)*0.5, -0.535, 0.805);
+  m.userData = {n:i+1, z:0.805, lift:0, press:0};
+  machine.add(m); starMeshes.push(m);
+}
+function paint3d(n){ starMeshes.forEach((m,k) => m.material.uniforms.color.value.set(k < n ? '#ffe27a' : '#ffffff')); }
+
+// chute + tray, and the ball that drops out
+const chuteM = roundedBox(0.90, 0.58, 0.07, 0.20, '#4e3388', {creaseGain: 0.0, strokeScale: 0.95, flatFill: true});
+chuteM.position.set(0, -1.12, 0.70); machine.add(chuteM);
+
+const tray = roundedBox(1.10, 0.19, 0.44, 0.085, '#ffe27a', {creaseGain: 0.0, strokeScale: 0.95, boxLine: 1.04, directShade: true, shade: '#f0be43', deepShade: '#d49a22'});
+tray.position.set(0, -1.44, 0.85); machine.add(tray);
+
+// Colorfigures flat graphic cast shadow: compact cool-indigo swept polygon anchored cleanly to the cabinet base, falling lower-left!
+function buildCastShadowGeo(){
+  const pts = [];
+  const hw = 1.10, hd = 0.66, r = 0.34, segs = 10;
+  const corners = [[hw-r, hd-r, 0], [-(hw-r), hd-r, Math.PI/2], [-(hw-r), -(hd-r), Math.PI], [hw-r, -(hd-r), 1.5*Math.PI]];
+  const basePts = [];
+  for (const [cx, cz, a0] of corners){
+    for (let i = 0; i <= segs; i++){
+      const a = a0 + (i / segs) * (Math.PI / 2);
+      basePts.push([cx + Math.cos(a) * r, cz + Math.sin(a) * r]);
+    }
+  }
+  // Compact Colorfigures shadow length (never clips card margin, anchors solidly under the shaded left wall!)
+  const shDx = -0.58, shDz = 0.22;
+  for (const [x, z] of basePts){
+    pts.push([x, z], [x + shDx, z + shDz]);
+  }
+  // 2D Andrew's monotone chain convex hull for a single crisp non-overlapping silhouette
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0]-o[0])*(b[1]-o[1]) - (a[1]-o[1])*(b[0]-o[0]);
+  const lo = [], up = [];
+  for (const p of pts){ while (lo.length >= 2 && cross(lo[lo.length-2], lo[lo.length-1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--){ const p = pts[i]; while (up.length >= 2 && cross(up[up.length-2], up[up.length-1], p) <= 0) up.pop(); up.push(p); }
+  lo.pop(); up.pop();
+  const hull = lo.concat(up);
+  const sh = new THREE.Shape();
+  hull.forEach(([x, z], i) => i ? sh.lineTo(x, -z) : sh.moveTo(x, -z));
+  sh.closePath();
+  return new THREE.ShapeGeometry(sh);
+}
+// Soft hovering ground shadow on pure white (breathes subtly with the floating machine bob!)
+const floorShadowMat = new THREE.ShaderMaterial({
+  uniforms: { uCol: {value: new THREE.Color('#3d2470')}, uOp: {value: 0.22} },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv * 2.0 - 1.0; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    uniform vec3 uCol; uniform float uOp; varying vec2 vUv;
+    void main(){
+      float r = length(vUv);
+      float a = pow(max(0.0, 1.0 - r), 1.95) * uOp;
+      if (a < 0.003) discard;
+      gl_FragColor = vec4(uCol, a);
+      #include <colorspace_fragment>
+    }`,
+  transparent: true, depthWrite: false,
+});
+const floorShadow = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 2.3), floorShadowMat);
+floorShadow.rotation.x = -Math.PI/2;
+floorShadow.position.set(-0.08, -2.14, 0.02);
+mBgScene.add(floorShadow);
+
+/* ---------------- Colorfigures See-through internal working gacha mechanism ---------------- */
+function gearShape(teeth, rOut, rIn, holeR = 0.06){
+  const sh = new THREE.Shape();
+  const step = (Math.PI * 2) / teeth;
+  for (let i = 0; i < teeth; i++){
+    const a0 = i * step;
+    const a1 = a0 + step * 0.18;
+    const a2 = a0 + step * 0.30;
+    const a3 = a0 + step * 0.56;
+    const a4 = a0 + step * 0.68;
+    if (i === 0) sh.moveTo(Math.cos(a0) * rIn, Math.sin(a0) * rIn);
+    else sh.lineTo(Math.cos(a0) * rIn, Math.sin(a0) * rIn);
+    sh.lineTo(Math.cos(a1) * rIn, Math.sin(a1) * rIn);
+    sh.lineTo(Math.cos(a2) * rOut, Math.sin(a2) * rOut);
+    sh.lineTo(Math.cos(a3) * rOut, Math.sin(a3) * rOut);
+    sh.lineTo(Math.cos(a4) * rIn, Math.sin(a4) * rIn);
+  }
+  sh.closePath();
+  if (holeR > 0){
+    const h = new THREE.Path();
+    h.absarc(0, 0, holeR, 0, Math.PI * 2, true);
+    sh.holes.push(h);
+  }
+  return sh;
+}
+function makeGear(teeth, rOut, rIn, depth, color, shade, deepShade, holeR = 0.065){
+  const g = new THREE.ExtrudeGeometry(gearShape(teeth, rOut, rIn, holeR), {
+    depth, bevelEnabled: true, bevelThickness: 0.012, bevelSize: 0.008, bevelSegments: 2, curveSegments: 8,
+  });
+  g.translate(0, 0, -depth / 2);
+  return new THREE.Mesh(g, toonMat({color, shade, deepShade, partId: nextPartId++, creaseGain: 0.0, strokeScale: 0.68}));
+}
+
+const mechGroup = new THREE.Group();
+mechGroup.visible = false; // zero GPU cost while closed!
+machine.add(mechGroup);
+
+const steel = (strokeScale = 0.66) => toonMat({color:'#e5ebf3', shade:'#bcc5d6', deepShade:'#7e89a3', partId: nextPartId++, creaseGain: 0.0, strokeScale});
+const slate = (strokeScale = 0.70) => toonMat({color:'#6a608a', shade:'#504770', deepShade:'#362f52', partId: nextPartId++, creaseGain: 0.0, strokeScale});
+const brass = (strokeScale = 0.70) => toonMat({color:'#ffe27a', shade:'#dfbd5c', deepShade:'#9c7d48', partId: nextPartId++, creaseGain: 0.0, strokeScale});
+const copper = (strokeScale = 0.66) => toonMat({color:'#ff9d6e', shade:'#d6764c', deepShade:'#8d4632', partId: nextPartId++, creaseGain: 0.0, strokeScale});
+
+// 1. Anchored steel chassis base plate, rear mechanism backplate, & side stanchions
+const basePlate = roundedBox(1.88, 0.09, 1.02, 0.14, '#dfe6f0', {strokeScale: 0.70, shade: '#b7c1d4', deepShade: '#79859e'});
+basePlate.position.set(0, -1.58, -0.04); mechGroup.add(basePlate);
+
+const backPlate = roundedBox(1.76, 1.32, 0.07, 0.12, '#d5deec', {strokeScale: 0.68, shade: '#aeb9ce', deepShade: '#737f99'});
+backPlate.position.set(0, -0.88, -0.44); mechGroup.add(backPlate);
+
+for (const sx of [-0.84, 0.84]){
+  const post = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.38, 0.12), steel(0.65));
+  post.position.set(sx, -0.88, -0.36); mechGroup.add(post);
+  const strut = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.08, 0.76), steel(0.62));
+  strut.position.set(sx, -0.535, 0.02); mechGroup.add(strut);
+}
+
+// 2. Top rotary capsule dispenser drum under yellow collar (slotted wheel + 4 brass paddles)
+const dispenserDrum = new THREE.Group();
+dispenserDrum.position.set(0, -0.25, -0.06);
+mechGroup.add(dispenserDrum);
+const drumHub = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.44, 24), steel(0.68));
+drumHub.position.y = 0.07; dispenserDrum.add(drumHub);
+const drumRing = new THREE.Mesh(new THREE.CylinderGeometry(0.43, 0.43, 0.19, 36), toonMat({color:'#b8d0ec', shade:'#90abd0', deepShade:'#5c7399', partId: nextPartId++, creaseGain: 0.0, strokeScale: 0.70, cylRim: [0.43, 0.095, 1.55]}));
+dispenserDrum.add(drumRing);
+for (let i = 0; i < 4; i++){
+  const pad = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.15, 0.06), brass(0.64));
+  const a = i * Math.PI * 0.5;
+  pad.position.set(Math.cos(a) * 0.25, 0, Math.sin(a) * 0.25);
+  pad.rotation.y = -a;
+  dispenserDrum.add(pad);
+}
+
+// 3. Forward-sloping steel internal prize chute channel (slopes DOWN toward +Z front tray mouth!)
+// Positive rotation.x tilts +Z downward: (0,-0.74,-0.12) -> (0,-1.31,+0.62) cleanly below the 5-star row!
+const CHUTE_POS = new THREE.Vector3(0, -1.03, 0.25);
+const CHUTE_TILT = 0.66; // +X rotation tilts +Z DOWN toward tray!
+const chuteGroup = new THREE.Group();
+chuteGroup.position.copy(CHUTE_POS);
+chuteGroup.rotation.x = CHUTE_TILT;
+mechGroup.add(chuteGroup);
+const chuteFloor = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.055, 0.94), toonMat({color:'#c9d7ea', shade:'#9eb0cc', deepShade:'#667896', partId: nextPartId++, creaseGain: 0.0, strokeScale: 0.70}));
+chuteGroup.add(chuteFloor);
+for (const sx of [-0.28, 0.28]){
+  const rail = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.19, 0.94), steel(0.66));
+  rail.position.set(sx, 0.085, 0); chuteGroup.add(rail);
+}
+// Central rear pedestal bracket tucked cleanly under the chute & bolted to basePlate (unobstructed front view!)
+const chutePedestal = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.62, 0.12), steel(0.64));
+chutePedestal.position.set(0, -1.24, -0.02); mechGroup.add(chutePedestal);
+
+// 4. Left bay: 3 physically meshed interlocking spur gears (exact pitch radius contact, Z-facing for crisp readability!)
+const gearA = makeGear(12, 0.345, 0.255, 0.11, '#ffe27a', '#dfbd5c', '#9c7d48', 0.068); // Rp = 0.30
+gearA.position.set(-0.62, -0.82, -0.16); mechGroup.add(gearA);
+
+const gearB = makeGear(8, 0.245, 0.155, 0.11, '#a8f0cf', '#7bcba8', '#4c8e74', 0.052);  // Rp = 0.20, D = 0.50 above A
+gearB.position.set(-0.56, -0.324, -0.16); mechGroup.add(gearB);
+
+const gearC = makeGear(8, 0.245, 0.155, 0.11, '#cdb6ff', '#a389df', '#6c54a8', 0.052);  // Rp = 0.20, D = 0.50 below A
+gearC.position.set(-0.66, -1.318, -0.16); mechGroup.add(gearC);
+
+// Stub axles anchoring all 3 left gears cleanly into backPlate
+for (const [gx, gy] of [[-0.62, -0.82], [-0.56, -0.324], [-0.66, -1.318]]){
+  const ax = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.048, 0.34, 16), steel(0.64));
+  ax.rotation.x = Math.PI / 2; ax.position.set(gx, gy, -0.26); mechGroup.add(ax);
+}
+// Horizontal steel coupling shaft from upper mint gear B straight into the rotary dispenser drum!
+const topDriveShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.56, 14), steel(0.62));
+topDriveShaft.rotation.z = Math.PI / 2; topDriveShaft.position.set(-0.28, -0.28, -0.12); mechGroup.add(topDriveShaft);
+
+// 5. Right bay: bolted drive motor + brass endcap + forward-facing pink drive gear + cross-drive rod + copper power conduit!
+const motorBody = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.20, 0.46, 28), slate(0.72));
+motorBody.position.set(0.64, -1.25, -0.10); mechGroup.add(motorBody);
+const motorCap = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.20, 0.10, 28), brass(0.68));
+motorCap.position.set(0.64, -0.99, -0.10); mechGroup.add(motorCap);
+const motorBase = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.08, 0.42), steel(0.64));
+motorBase.position.set(0.64, -1.51, -0.10); mechGroup.add(motorBase);
+const motorShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.26, 16), steel(0.62));
+motorShaft.position.set(0.64, -0.84, -0.10); mechGroup.add(motorShaft);
+
+const gearD = makeGear(8, 0.22, 0.145, 0.10, '#ff9bc8', '#db80ab', '#8c4c7e', 0.05);
+gearD.position.set(0.64, -0.80, -0.20); mechGroup.add(gearD);
+const gearDAx = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.044, 0.30, 14), steel(0.62));
+gearDAx.rotation.x = Math.PI / 2; gearDAx.position.set(0.64, -0.80, -0.30); mechGroup.add(gearDAx);
+
+// Cross-chassis steel drive shaft tying motor bay to Gear A hub across backplate
+const crossShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 1.26, 14), steel(0.60));
+crossShaft.rotation.z = Math.PI / 2; crossShaft.position.set(0.0, -0.82, -0.32); mechGroup.add(crossShaft);
+
+// Curved copper power conduit looping clearly from motor side up to the front 5-star switch rack
+const conduitCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(0.80, -1.10, -0.02),
+  new THREE.Vector3(0.86, -0.86, 0.12),
+  new THREE.Vector3(0.84, -0.64, 0.26),
+  new THREE.Vector3(0.76, -0.535, 0.38),
+]);
+const conduit = new THREE.Mesh(new THREE.TubeGeometry(conduitCurve, 24, 0.042, 12, false), copper(0.64));
+mechGroup.add(conduit);
+
+// 6. Front upper 5-star mechanical switch bar + 5 sliding plungers behind starMeshes!
+const switchBar = roundedBox(1.74, 0.15, 0.16, 0.045, '#6a608a', {strokeScale: 0.70, shade: '#504770', deepShade: '#362f52'});
+switchBar.position.set(0, -0.535, 0.38); mechGroup.add(switchBar);
+
+const plungers = [];
+for (let i = 0; i < 5; i++){
+  const pg = new THREE.Group();
+  const px = (i - 2) * 0.348;
+  pg.position.set(px, -0.535, 0.58);
+  const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.42, 14), steel(0.60));
+  rod.rotation.x = Math.PI / 2; pg.add(rod);
+  const springCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.062, 0.09, 16), copper(0.62));
+  springCollar.rotation.x = Math.PI / 2; springCollar.position.z = -0.05; pg.add(springCollar);
+  mechGroup.add(pg);
+  plungers.push({g: pg, z0: 0.58});
+}
+
+// Translucent Colorfigures frosted ghost shell for See-through mode (lives in mOverlayScene, depth-tested over mechGroup!)
+function makeGhostMat(baseHex, boxEdge, boxLineW, topFadeY = 99.0){
+  return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: {
+      uColor: {value: new THREE.Color(baseHex)},
+      uInk: {value: INK_COL},
+      uAlpha: {value: 0.20},
+      uLineAlpha: {value: 0.58},
+      boxEdge: {value: new THREE.Vector4(...boxEdge)},
+      boxLineW: {value: boxLineW},
+      uTopFadeY: {value: topFadeY},
+    },
+    vertexShader: /* glsl */`
+      out vec3 vN; out vec3 vV; out vec3 vLocal;
+      void main(){
+        vLocal = position;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vN = normalize(normalMatrix * normal);
+        vV = normalize(-mv.xyz);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      precision highp float;
+      uniform vec3 uColor, uInk;
+      uniform float uAlpha, uLineAlpha, boxLineW, uTopFadeY;
+      uniform vec4 boxEdge;
+      in vec3 vN, vV, vLocal;
+      out vec4 fragColor;
+      vec3 linearToSRGB(vec3 c){
+        c = max(c, vec3(0.0));
+        return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+      }
+      float sdRoundRect2D(vec2 p, vec2 b, float r){
+        vec2 q = abs(p) - (b - vec2(r));
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+      }
+      void main(){
+        vec3 n = normalize(vN);
+        vec3 v = normalize(vV);
+        float ndv = clamp(dot(n, v), 0.0, 1.0);
+        float fres = pow(1.0 - ndv, 2.2);
+        float rim = smoothstep(0.58, 0.86, 1.0 - ndv);
+        float bCov = 0.0;
+        if (boxEdge.x > 0.0 && boxLineW > 0.0) {
+          float sd = sdRoundRect2D(vLocal.xy, boxEdge.xy, boxEdge.w);
+          float fwB = max(fwidth(sd), 1e-5);
+          bCov = 1.0 - smoothstep(boxLineW - 0.65, boxLineW + 0.65, abs(sd - boxEdge.z) / fwB);
+        }
+        // Keep yellow collar crisp & un-tinted right where the cabinet top shoulder meets it
+        float collarClear = 1.0 - smoothstep(uTopFadeY - 0.10, uTopFadeY + 0.02, vLocal.y) * smoothstep(0.95, 0.55, abs(vLocal.x));
+        float lineM = max(bCov * 0.85, rim * 0.72);
+        vec3 fillC = mix(uColor, vec3(1.0), 0.28 + fres * 0.25);
+        vec3 col = mix(fillC, uInk, lineM);
+        float a = clamp((uAlpha * (0.68 + fres * 0.92) + lineM * uLineAlpha) * collarClear, 0.0, 0.94);
+        if (a < 0.005) discard;
+        fragColor = vec4(linearToSRGB(col), a);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    side: THREE.FrontSide,
+  });
+}
+
+const ghostGroup = new THREE.Group();
+ghostGroup.visible = false;
+machineOverlay.add(ghostGroup);
+const ghostBodyMat = makeGhostMat('#ff9bc8', [1.15, 0.85, 0.34*0.42*0.26, 0.34], 1.15, 0.82);
+const ghostBody = new THREE.Mesh(mBody.geometry, ghostBodyMat);
+ghostBody.position.copy(mBody.position); ghostGroup.add(ghostBody);
+const ghostPanelMat = makeGhostMat('#fff8ee', [1.01, 0.36, 0.14*0.28*0.26, 0.17], 0.85);
+const ghostPanel = new THREE.Mesh(panel.geometry, ghostPanelMat);
+ghostPanel.position.copy(panel.position); ghostGroup.add(ghostPanel);
+
+// See-through button toggle state (default OFF -> zero overhead until toggled!)
+let xray = 0, xrayT = 0, mechAngle = 0, mechBoost = 0;
+function setXray(on, instant = false){
+  xrayT = on ? 1 : 0;
+  if (instant) xray = xrayT;
+}
+
+const MR = 0.24, mCap = makeCapsule(MR, 0.85); mCap.g.visible = false; machine.add(mCap.g);
+const TRAY_Y = -1.35 + MR;
+
+// pointer: hover + press the 3D stars
+const ray = new THREE.Raycaster(), mPtr = new THREE.Vector2(9, 9); let hoverN = 0, tiltX = 0, tiltY = 0;
+function pickStar(e){
+  const r = mc.getBoundingClientRect(); mPtr.set(((e.clientX - r.left)/r.width)*2-1, -((e.clientY - r.top)/r.height)*2+1);
+  ray.setFromCamera(mPtr, mCam); const hit = ray.intersectObjects(starMeshes, false)[0]; return hit ? hit.object.userData.n : 0;
+}
+mc.addEventListener('pointermove', e => {
+  const r = mc.getBoundingClientRect(); tiltX = ((e.clientX - r.left)/r.width)*2-1; tiltY = ((e.clientY - r.top)/r.height)*2-1;
+  if (busy) return; const n = pickStar(e); if (n !== hoverN){ hoverN = n; paint(n); mc.classList.toggle('hot', !!n); }
+});
+mc.addEventListener('pointerleave', () => { tiltX = tiltY = 0; if (!busy){ hoverN = 0; paint(0); mc.classList.remove('hot'); } });
+function requestPull(){ window.parent.postMessage({ type: 'draw' }, window.location.origin); }
+mc.addEventListener('click', e => { if (pickStar(e)) requestPull(); });
+
+let rattle = 0, thunk = 0, mT = 0;
+function pressStar(n){ starMeshes[n-1].userData.press = 1; rattle = 1; thunk = 1; mechBoost = 1; }
+function stepMachine(dt){
+  mT += dt;
+  if (!window.__freeze){
+    const targetY = busy ? 0.08 : BASE_YAW + Math.sin(mT*0.50)*0.16 + tiltX*0.24;
+    const targetX = busy ? 0 : tiltY*0.05;
+    machine.rotation.y += (targetY - machine.rotation.y) * Math.min(1, dt*(busy ? 7 : 2.5));
+    machine.rotation.x += (targetX - machine.rotation.x) * Math.min(1, dt*3);
+    const bob = Math.sin(mT * 1.75);
+    machine.position.y = 0.16 + bob * 0.115;
+    machine.rotation.z = busy ? 0 : Math.sin(mT * 1.15 + 0.6) * 0.022;
+    floorShadow.scale.setScalar(1.0 - bob * 0.09);
+    floorShadowMat.uniforms.uOp.value = 0.26 - bob * 0.055;
+  } else {
+    machine.position.y = 0.16;
+    machine.rotation.z = 0;
+    floorShadow.scale.setScalar(1.0);
+    floorShadowMat.uniforms.uOp.value = 0.26;
+  }
+  machineOverlay.rotation.copy(machine.rotation);
+  machineOverlay.position.copy(machine.position);
+  floorShadow.position.x = -0.06 - machine.rotation.y * 0.16;
+
+  // Smooth See-through dissolve between solid cabinet and ghost shell + working interior
+  xray += (xrayT - xray) * Math.min(1, dt * 8.5);
+  if (Math.abs(xrayT - xray) < 0.002) xray = xrayT;
+  const xrOn = xray > 0.02;
+  mechGroup.visible = xrOn;
+  ghostGroup.visible = xrOn;
+  mBody.visible = !xrOn;
+  panel.visible = !xrOn;
+  chuteM.visible = !xrOn;
+  const e = xray * xray * (3 - 2 * xray);
+  label.material.opacity = Math.max(0, 1.0 - e * 1.15); // fully disappears in See-through so text never collides with gears!
+  label.visible = label.material.opacity > 0.01;
+  if (xrOn){
+    ghostBodyMat.uniforms.uAlpha.value = 0.78 - e * 0.68; // 0.78 -> 0.10 crisp airy frosted acrylic shell
+    ghostPanelMat.uniforms.uAlpha.value = 0.50 - e * 0.48; // 0.50 -> 0.02 ultra-clean cutaway
+    ghostBodyMat.uniforms.uLineAlpha.value = 0.82 - e * 0.34;
+    ghostPanelMat.uniforms.uLineAlpha.value = 0.52 - e * 0.38;
+  }
+
+  rattle = Math.max(0, rattle - dt*2.2); thunk = Math.max(0, thunk - dt*3.5);
+  mechBoost = Math.max(0, mechBoost - dt*1.35);
+  domeCaps.forEach((c, i) => {
+    const a = rattle*0.07;
+    c.g.position.set(c.base.x + Math.sin(mT*47 + i)*a, c.base.y + Math.abs(Math.sin(mT*39 + i*2))*a*1.4, c.base.z + Math.cos(mT*43 + i)*a);
+    c.g.rotation.z += rattle*dt*8*(i%2?1:-1);
+  });
+  const sx = 1 + Math.sin(thunk*Math.PI)*0.03, sy = 1 - Math.sin(thunk*Math.PI)*0.04;
+  mBody.scale.set(sx, sy, 1);
+  ghostBody.scale.set(sx, sy, 1);
+  starMeshes.forEach((m, i) => {
+    const u = m.userData;
+    u.lift += ((u.n === hoverN && !busy ? 1 : 0) - u.lift)*Math.min(1, dt*14);
+    u.press = Math.max(0, u.press - dt*3);
+    const dz = u.lift*0.04 - Math.sin(u.press*Math.PI)*0.055;
+    m.position.z = u.z + dz;
+    m.scale.setScalar(1 + u.lift*0.12);
+    if (xrOn) plungers[i].g.position.z = plungers[i].z0 + dz * 1.15;
+  });
+
+  // Animate internal interlocking gear train + rotary dispenser drum when See-through is visible!
+  if (xrOn){
+    mechAngle += dt * (0.65 + mechBoost * 5.2);
+    gearA.rotation.z = mechAngle;
+    gearB.rotation.z = -mechAngle * 1.5 + 0.38; // exact 12:8 tooth ratio!
+    gearC.rotation.z = -mechAngle * 1.5 + 0.22; // exact 12:8 tooth ratio!
+    gearD.rotation.z = -mechAngle * 1.5;
+    dispenserDrum.rotation.y = mechAngle * 0.9;
+  }
+
+  // Render 3-layer machine: flat graphic shadow -> supersampled MRT ink pass -> ghost shell + crisp text + glass dome
+  mRenderer.setRenderTarget(null);
+  mRenderer.setClearColor(0x000000, 0);
+  mRenderer.clear(true, true, false);
+  mRenderer.render(mBgScene, mCam);
+  machineInk.render(mOpaqueScene, mCam, {simple: true});
+  mRenderer.render(mOverlayScene, mCam);
+}
+
+function mCapScreen(){
+  machine.updateMatrixWorld(); mCam.updateMatrixWorld();
+  const p = new THREE.Vector3(); mCap.g.getWorldPosition(p); const r = mc.getBoundingClientRect();
+  const right = new THREE.Vector3().setFromMatrixColumn(mCam.matrixWorld, 0);
+  const c = p.clone().project(mCam), e = p.clone().addScaledVector(right, MR*mCap.g.scale.x).project(mCam);
+  const x = r.left + (c.x+1)/2*r.width, y = r.top + (1-c.y)/2*r.height, ex = r.left + (e.x+1)/2*r.width;
+  return {x, y, rpx: Math.abs(ex - x)};
+}
+const unitsPerPx = () => 2*camBase.z*Math.tan(THREE.MathUtils.degToRad(camera.fov/2)) / innerHeight;
+
+/* ---------------- sunburst rays (rarity-colored + Platinum/Holographic prismatic mode) ---------------- */
+const rays = new THREE.Mesh(new THREE.PlaneGeometry(30, 30), new THREE.ShaderMaterial({
+  uniforms:{ t:{value:0}, a:{value:0}, c1:{value:new THREE.Color('#fff')}, holo:{value:0}, n:{value:14} },
+  vertexShader:`varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader:`uniform float t,a,holo,n; uniform vec3 c1; varying vec2 vUv;
+    vec3 holoRay(float k){
+      k = mod(k, 6.0);
+      if(k < 1.0) return vec3(0.92, 0.95, 1.00); // platinum silver
+      if(k < 2.0) return vec3(0.62, 0.90, 1.00); // holo cyan
+      if(k < 3.0) return vec3(1.00, 0.72, 0.94); // holo rose
+      if(k < 4.0) return vec3(0.96, 0.98, 1.00); // bright silver
+      if(k < 5.0) return vec3(0.70, 1.00, 0.85); // holo mint
+      return vec3(0.84, 0.76, 1.00);             // holo lilac
+    }
+    void main(){
+      vec2 p = vUv - .5;
+      float ang = atan(p.y, p.x) / 6.2831853 + .5;
+      float r = length(p);
+      float s = ang * n + t;
+      float f = fract(s);
+      float fw = min(0.25, max(fwidth(s), 0.002));
+      float band = clamp(smoothstep(0.5 - fw, 0.5 + fw, f) * (1.0 - smoothstep(1.0 - fw, 1.0, f)), 0.0, 1.0);
+      vec3 col = holo > .5 ? holoRay(floor(s)) : c1;
+      float fade = smoothstep(.5, .04, r);
+      gl_FragColor = vec4(col, band * a * fade);
+      #include <colorspace_fragment>
+    }`,
+  transparent:true, depthWrite:false,
+}));
+rays.position.z = -3; bgScene.add(rays);
+
+/* ---------------- anime manga radial speed lines (around screen edges!) ---------------- */
+const speedLines = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), new THREE.ShaderMaterial({
+  uniforms: { t: {value: 0}, a: {value: 0}, col: {value: new THREE.Color('#ff5268')}, ink: {value: INK_COL}, holo: {value: 0} },
+  vertexShader: `varying vec2 vP; void main(){ vP = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform float t, a, holo;
+    uniform vec3 col, ink;
+    varying vec2 vP;
+    float hash(float x){ return fract(sin(x * 127.1 + 311.7) * 43758.5453); }
+    vec3 holoCol(float k){
+      k = mod(k, 5.0);
+      if (k < 1.0) return vec3(0.92, 0.96, 1.00);
+      if (k < 2.0) return vec3(0.60, 0.90, 1.00);
+      if (k < 3.0) return vec3(1.00, 0.70, 0.94);
+      if (k < 4.0) return vec3(0.70, 1.00, 0.85);
+      return vec3(1.00, 0.93, 0.65);
+    }
+    void main(){
+      if (a < 0.005) discard;
+      float r = length(vP);
+      float ang = atan(vP.y, vP.x) / 6.2831853 + 0.5;
+      float segs = 56.0;
+      float id = floor(ang * segs);
+      float local = fract(ang * segs) - 0.5;
+      float rnd = hash(id + floor(t * 14.0) * 19.0);
+      float innerR = 1.65 + rnd * 1.45;
+      float reach = smoothstep(innerR, innerR + 1.5, r);
+      float halfW = (0.04 + 0.24 * rnd) * reach;
+      float d = abs(local) - halfW;
+      float fw = max(fwidth(local), 0.015);
+      float mask = (1.0 - smoothstep(-fw, fw, d)) * step(0.32, rnd);
+      if (mask < 0.01) discard;
+      float border = 1.0 - smoothstep(-fw, fw, d + 0.055 * reach);
+      vec3 fillC = holo > 0.5 ? holoCol(id) : (rnd > 0.78 ? vec3(1.0) : col);
+      vec3 c = mix(ink, fillC, border);
+      gl_FragColor = vec4(c, mask * a * 0.88);
+      #include <colorspace_fragment>
+    }`,
+  transparent: true, depthWrite: false,
+}));
+speedLines.position.z = -2.2; bgScene.add(speedLines);
+
+/* ---------------- anime impact frame (stark manga black/white/rarity flash!) ---------------- */
+const impactMesh = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), new THREE.ShaderMaterial({
+  uniforms: { a: {value: 0}, invert: {value: 0}, seed: {value: 0}, col: {value: new THREE.Color('#ff5268')}, ink: {value: new THREE.Color('#180b38')} },
+  vertexShader: `varying vec2 vP; void main(){ vP = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform float a, invert, seed;
+    uniform vec3 col, ink;
+    varying vec2 vP;
+    float hash(float x){ return fract(sin(x * 91.7 + seed * 37.3) * 43758.5453); }
+    void main(){
+      if (a < 0.01) discard;
+      float r = length(vP);
+      float ang = atan(vP.y, vP.x) / 6.2831853 + 0.5;
+      float n = 34.0;
+      float id = floor(ang * n);
+      float f = fract(ang * n) - 0.5;
+      float rnd = hash(id);
+      float spikeR = 0.65 + rnd * 1.15;
+      float w = (0.12 + rnd * 0.34) * smoothstep(spikeR * 0.4, spikeR + 1.4, r);
+      float ray = step(abs(f), w);
+      float core = step(r, 0.85 + 0.45 * sin(ang * 24.0 + seed));
+      float bright = max(ray, core);
+      vec3 fg = invert > 0.5 ? ink : vec3(1.0);
+      vec3 bg = invert > 0.5 ? vec3(1.0) : ink;
+      vec3 c = mix(bg, mix(fg, col, 0.25 * (1.0 - core)), bright);
+      gl_FragColor = vec4(c, a);
+      #include <colorspace_fragment>
+    }`,
+  transparent: true, depthWrite: false,
+}));
+impactMesh.position.z = -0.35; bgScene.add(impactMesh);
+
+/* ---------------- anime singularity cross-flare + crackling electric lightning fissures (replaces flat diamond!) ---------------- */
+const crackBeam = new THREE.Mesh(new THREE.PlaneGeometry(18, 18), new THREE.ShaderMaterial({
+  uniforms: { a: {value: 0}, thick: {value: 0.1}, col: {value: new THREE.Color('#ff5268')}, ink: {value: INK_COL}, holo: {value: 0}, t: {value: 0} },
+  vertexShader: `varying vec2 vP; void main(){ vP = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform float a, thick, holo, t;
+    uniform vec3 col, ink;
+    varying vec2 vP;
+    float hash1(float x){ return fract(sin(x * 127.1 + 311.7) * 43758.5453); }
+    vec3 holoC(float x){
+      float k = fract(x * 0.22 - t * 1.8) * 4.0;
+      if (k < 1.0) return mix(vec3(0.58,0.92,1.0), vec3(1.0,0.66,0.94), k);
+      if (k < 2.0) return mix(vec3(1.0,0.66,0.94), vec3(1.0,0.94,0.58), k - 1.0);
+      if (k < 3.0) return mix(vec3(1.0,0.94,0.58), vec3(0.62,1.0,0.84), k - 2.0);
+      return mix(vec3(0.62,1.0,0.84), vec3(0.58,0.92,1.0), k - 3.0);
+    }
+    // Sharp stepped triangle-wave zigzag for crisp hand-drawn anime lightning bolts
+    float zigzag(float x, float s){
+      float f = floor(x);
+      float fr = fract(x);
+      float a0 = hash1(f + s * 17.3) * 2.0 - 1.0;
+      float a1 = hash1(f + 1.0 + s * 17.3) * 2.0 - 1.0;
+      return mix(a0, a1, fr);
+    }
+    void main(){
+      if (a < 0.01) discard;
+      float p = clamp(thick, 0.02, 1.4);
+      float r = length(vP);
+      float stepT = floor(t * 20.0); // crisp anime 20fps crackling lightning cadence!
+
+      // 1. Blazing pinpoint singularity core pulsing right out of the cracking capsule seam (keeps splitting halves visible!)
+      float coreR = 0.14 + p * 0.50;
+      float dCore = r - coreR;
+
+      // 2. Razor-sharp exponential 4-axis anamorphic flare needles (zero bloated flat diamond!)
+      float hW = (0.028 + p * 0.20) * exp(-abs(vP.x) * (0.48 - 0.14 * min(p, 1.0)));
+      float dH = abs(vP.y) - hW;
+      float vW = (0.022 + p * 0.16) * exp(-abs(vP.y) * (0.58 - 0.14 * min(p, 1.0)));
+      float dV = abs(vP.x) - vW;
+      vec2 rot45 = vec2(vP.x + vP.y, vP.y - vP.x) * 0.70710678;
+      float d1W = (0.016 + p * 0.10) * exp(-abs(rot45.x) * 0.85);
+      float d2W = (0.016 + p * 0.10) * exp(-abs(rot45.y) * 0.85);
+      float dFlare = min(min(dH, dV), min(abs(rot45.y) - d1W, abs(rot45.x) - d2W));
+
+      // 3. 6 animated jagged anime electric lightning bolts ripping radially outward!
+      float dBolt = 99.0;
+      float boltReach = 1.6 + p * 5.8;
+      for (int i = 0; i < 6; i++){
+        float fi = float(i);
+        float baseAng = fi * 1.04719755 + (hash1(fi * 7.1 + stepT * 0.37) - 0.5) * 0.48;
+        vec2 dir = vec2(cos(baseAng), sin(baseAng));
+        vec2 perp = vec2(-dir.y, dir.x);
+        float along = dot(vP, dir);
+        if (along > 0.10 && along < boltReach){
+          float across = dot(vP, perp);
+          float frac = along / boltReach;
+          float amp = (0.14 + 0.34 * p) * sin(frac * 3.14159);
+          float offset = (zigzag(along * 2.4 + stepT * 1.3, fi + stepT) * 0.72 +
+                          zigzag(along * 5.2 - stepT * 2.1, fi + 9.0 + stepT) * 0.28) * amp;
+          float bThick = (0.024 + 0.055 * p) * (1.0 - frac * 0.88);
+          dBolt = min(dBolt, abs(across - offset) - bThick);
+        }
+      }
+
+      float d = min(min(dCore, dFlare), dBolt);
+      float fw = max(fwidth(vP.x), 0.014);
+      float inkW = 0.048 + p * 0.025;
+      float outA = 1.0 - smoothstep(-fw, fw, d - inkW);
+      if (outA < 0.01) discard;
+      float colA = 1.0 - smoothstep(-fw, fw, d);
+      float hotCore = 1.0 - smoothstep(-fw, fw, min(min(dCore + coreR * 0.42, dFlare + 0.032), dBolt + 0.022));
+      vec3 beamC = holo > 0.5 ? holoC(r * 0.75 + atan(vP.y, vP.x)) : col;
+      vec3 c = mix(ink, mix(beamC, vec3(1.0), hotCore), colA);
+      gl_FragColor = vec4(c, outA * a);
+      #include <colorspace_fragment>
+    }`,
+  transparent: true, depthWrite: false, depthTest: false,
+}));
+crackBeam.position.z = 0.65; crackBeam.renderOrder = 8; fxScene.add(crackBeam);
+
+/* glow disc behind capsule (charge pulse) */
+const glow = new THREE.Mesh(new THREE.CircleGeometry(1, 64), new THREE.MeshBasicMaterial({color:'#fff3b0', transparent:true, opacity:0, depthWrite:false, blending:THREE.AdditiveBlending}));
+glow.position.z = -1; bgScene.add(glow);
+
+/* ---------------- rings (single-mesh analytical SDF ink border; supports outward blast OR inward implosion) ---------------- */
+const RING_GEO = new THREE.PlaneGeometry(2.2, 2.2);
+const FX_QUAD_GEO = new THREE.PlaneGeometry(2.4, 2.4);
+const FX_POS_VERT = `varying vec2 vP; void main(){ vP = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`;
+const RING_FRAG = `uniform vec3 uCol, uInk; uniform float uOp, uTh; varying vec2 vP;
+  void main(){
+    float r = length(vP);
+    float fw = max(fwidth(r), 0.004);
+    float dOuter = abs(r - 0.94) - uTh;
+    float dInner = abs(r - 0.94) - max(uTh - fw * 3.0, uTh * 0.42);
+    float aOut = 1.0 - smoothstep(-fw, fw, dOuter);
+    float aIn  = 1.0 - smoothstep(-fw, fw, dInner);
+    if (aOut < 0.004) discard;
+    vec3 c = mix(uInk, uCol, aIn);
+    gl_FragColor = vec4(c, aOut * uOp);
+    #include <colorspace_fragment>
+  }`;
+const BURST_FRAG = `
+  uniform vec3 uCol, uCore, uInk;
+  uniform float uHolo, uSpikes, uSeed, uOuterR, uInnerR, uOp;
+  varying vec2 vP;
+  vec3 holoC(float ang){
+    float k = fract(ang / 6.2831853 * 3.0 + uSeed) * 5.0;
+    if (k < 1.0) return mix(vec3(0.92,0.96,1.0), vec3(0.56,0.90,1.0), k);
+    if (k < 2.0) return mix(vec3(0.56,0.90,1.0), vec3(1.0,0.66,0.94), k - 1.0);
+    if (k < 3.0) return mix(vec3(1.0,0.66,0.94), vec3(1.0,0.94,0.60), k - 2.0);
+    if (k < 4.0) return mix(vec3(1.0,0.94,0.60), vec3(0.64,1.0,0.84), k - 3.0);
+    return mix(vec3(0.64,1.0,0.84), vec3(0.92,0.96,1.0), k - 4.0);
+  }
+  void main(){
+    float r = length(vP);
+    float ang = atan(vP.y, vP.x);
+    float t1 = 1.0 - abs(sin(ang * uSpikes * 0.5 + uSeed));
+    float t2 = 1.0 - abs(sin(ang * (uSpikes * 0.5 - 3.0) - uSeed * 1.7));
+    float t3 = 0.5 + 0.5 * sin(ang * (uSpikes + 5.0) + uSeed * 2.3);
+    float spike = 0.24 + 0.56 * pow(t1, 2.85) + 0.24 * pow(t2, 2.2) + 0.08 * t3;
+    float dOut = r - spike * uOuterR;
+    float dHole = (uInnerR > 0.001) ? (spike * uInnerR - r) : -99.0;
+    float d = max(dOut, dHole);
+    float pxR = max(fwidth(r), 0.003);
+    float fw = min(max(fwidth(d), pxR), pxR * 3.0);
+    float alpha = 1.0 - smoothstep(-fw, fw, d);
+    if (alpha < 0.008) discard;
+    float border = pxR * 3.1;
+    float fill = (uInnerR < 0.01 && r < uOuterR * 0.22) ? 1.0 : (1.0 - smoothstep(-fw, fw, d + border));
+    vec3 outerC = uHolo > 0.5 ? holoC(ang) : uCol;
+    float rNorm = r / max(spike * uOuterR, 0.05);
+    float fwC = max(pxR / max(uOuterR, 0.1), 0.02);
+    float coreMix = 1.0 - smoothstep(0.58 - fwC, 0.58 + fwC, rNorm);
+    vec3 col = mix(uInk, mix(outerC, uCore, coreMix), fill);
+    gl_FragColor = vec4(col, alpha * uOp);
+    #include <colorspace_fragment>
+  }`;
+const WAVE_FRAG = `
+  uniform vec3 uCol, uCore, uInk;
+  uniform float uHolo, uSeed, uOp, uTh;
+  varying vec2 vP;
+  vec3 holoC(float ang){
+    float k = fract(ang / 6.2831853 * 2.0 + uSeed) * 4.0;
+    if (k < 1.0) return mix(vec3(0.58,0.92,1.0), vec3(1.0,0.68,0.94), k);
+    if (k < 2.0) return mix(vec3(1.0,0.68,0.94), vec3(1.0,0.94,0.60), k - 1.0);
+    if (k < 3.0) return mix(vec3(1.0,0.94,0.60), vec3(0.64,1.0,0.84), k - 2.0);
+    return mix(vec3(0.64,1.0,0.84), vec3(0.58,0.92,1.0), k - 3.0);
+  }
+  void main(){
+    float r = length(vP);
+    float ang = atan(vP.y, vP.x);
+    float wave = 0.86 + 0.068 * sin(ang * 11.0 + uSeed) + 0.036 * sin(ang * 19.0 - uSeed * 1.9);
+    float dOuter = abs(r - wave) - uTh;
+    float fw = max(fwidth(r), 0.005);
+    float aOut = 1.0 - smoothstep(-fw, fw, dOuter);
+    if (aOut < 0.006) discard;
+    float aFill = 1.0 - smoothstep(-fw, fw, dOuter + max(fw * 3.0, uTh * 0.34));
+    float aCore = 1.0 - smoothstep(-fw, fw, abs(r - (wave + uTh * 0.22)) - uTh * 0.32);
+    vec3 baseC = uHolo > 0.5 ? holoC(ang) : uCol;
+    vec3 c = mix(uInk, mix(baseC, uCore, aCore * 0.85), aFill);
+    gl_FragColor = vec4(c, aOut * uOp);
+    #include <colorspace_fragment>
+  }`;
+const SLASH_FRAG = `
+  uniform vec3 uCol, uCore, uInk;
+  uniform float uHolo, uSweep, uThick, uOp;
+  varying vec2 vP;
+  vec3 holoC(float t){
+    float k = fract(t) * 4.0;
+    if (k < 1.0) return mix(vec3(0.58,0.90,1.0), vec3(1.0,0.68,0.94), k);
+    if (k < 2.0) return mix(vec3(1.0,0.68,0.94), vec3(1.0,0.94,0.62), k - 1.0);
+    if (k < 3.0) return mix(vec3(1.0,0.94,0.62), vec3(0.66,1.0,0.84), k - 2.0);
+    return mix(vec3(0.66,1.0,0.84), vec3(0.58,0.90,1.0), k - 3.0);
+  }
+  void main(){
+    float r = length(vP);
+    float ang = atan(vP.y, vP.x);
+    float normA = abs(ang) / max(uSweep * 0.5, 0.05);
+    if (normA > 1.05) discard;
+    float taper = pow(max(0.0, 1.0 - normA * normA), 0.72);
+    float halfW = uThick * taper;
+    float d = abs(r - 0.85) - halfW;
+    float fw = max(fwidth(d), 0.005);
+    float aOut = 1.0 - smoothstep(-fw, fw, d);
+    if (aOut < 0.008) discard;
+    float border = min(fw * 2.8, halfW * 0.48);
+    float aFill = 1.0 - smoothstep(-fw, fw, d + border);
+    float aCore = 1.0 - smoothstep(-fw, fw, d + halfW * 0.55);
+    vec3 baseC = uHolo > 0.5 ? holoC(ang * 0.4 + 0.5) : uCol;
+    vec3 c = mix(uInk, mix(baseC, uCore, aCore * 0.85), aFill);
+    gl_FragColor = vec4(c, aOut * uOp);
+    #include <colorspace_fragment>
+  }`;
+
+const activeFxMeshes = new Set();
+function trackFx(parent, mesh, mat){
+  const rec = {parent, mesh, mat};
+  parent.add(mesh); activeFxMeshes.add(rec);
+  return () => {
+    if (!activeFxMeshes.has(rec)) return;
+    activeFxMeshes.delete(rec);
+    parent.remove(mesh); mat.dispose();
+  };
+}
+function ring(color, delay = 0, max = 7, dur = 700, {implode = false, startScale = 0.4, thick = 0.08} = {}){
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uCol: {value: new THREE.Color(color)}, uInk: {value: INK_COL}, uOp: {value: 1}, uTh: {value: thick} },
+    vertexShader: FX_POS_VERT,
+    fragmentShader: RING_FRAG,
+    transparent: true, depthWrite: false,
+  });
+  const m = new THREE.Mesh(RING_GEO, mat);
+  m.position.z = -0.5; m.scale.setScalar(implode ? max : 0.01);
+  const cleanup = trackFx(bgScene, m, mat);
+  wait(delay).then(()=>tween(dur, e => {
+    if (implode) {
+      m.scale.setScalar(max * (1 - e) + 0.15);
+      mat.uniforms.uOp.value = Math.sin(e * Math.PI);
+    } else {
+      m.scale.setScalar(startScale + e * max);
+      mat.uniforms.uOp.value = 1 - e;
+    }
+  }, implode ? easeInCubic : easeOutCubic).then(cleanup));
+}
+
+/* ---------------- jagged anime starburst explosion crown (instant snap + razor manga spikes!) ---------------- */
+const easeOutQuart = t => 1 - (1 - t) ** 4;
+function spawnAnimeBurst({color = '#ff5268', core = '#ffffff', holo = false, spikes = 14, maxScale = 4.2, dur = 520, delay = 0, rot = 0, z = -0.25} = {}){
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uCol: {value: new THREE.Color(color)},
+      uCore: {value: new THREE.Color(core)},
+      uInk: {value: INK_COL},
+      uHolo: {value: holo ? 1.0 : 0.0},
+      uSpikes: {value: spikes},
+      uSeed: {value: rot + Math.random() * 6.28},
+      uOuterR: {value: 0.2},
+      uInnerR: {value: 0.0},
+      uOp: {value: 1.0},
+    },
+    vertexShader: FX_POS_VERT,
+    fragmentShader: BURST_FRAG,
+    transparent: true, depthWrite: false,
+  });
+  const m = new THREE.Mesh(FX_QUAD_GEO, mat);
+  m.position.z = z; m.rotation.z = rot; m.scale.setScalar(0.1);
+  const cleanup = trackFx(bgScene, m, mat);
+  return wait(delay).then(() => tween(dur, e => {
+    const exp = easeOutQuart(e);
+    m.scale.setScalar(0.45 + exp * maxScale);
+    m.rotation.z = rot + e * 0.42;
+    mat.uniforms.uOuterR.value = 0.34 + exp * 0.84;
+    mat.uniforms.uInnerR.value = e > 0.22 ? easeInCubic((e - 0.22) / 0.78) * 1.18 : 0.0;
+    mat.uniforms.uOp.value = e > 0.76 ? 1.0 - (e - 0.76) / 0.24 : 1.0;
+  }, lin).then(cleanup));
+}
+
+/* ---------------- rippled anime pressure shockwave ring (dynamic blast contour!) ---------------- */
+function spawnShockWave({color = '#ff5268', core = '#ffffff', holo = false, maxScale = 7.2, dur = 680, delay = 0, thick = 0.10, z = -0.35} = {}){
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uCol: {value: new THREE.Color(color)},
+      uCore: {value: new THREE.Color(core)},
+      uInk: {value: INK_COL},
+      uHolo: {value: holo ? 1.0 : 0.0},
+      uSeed: {value: Math.random() * 6.28},
+      uOp: {value: 1.0},
+      uTh: {value: thick},
+    },
+    vertexShader: FX_POS_VERT,
+    fragmentShader: WAVE_FRAG,
+    transparent: true, depthWrite: false,
+  });
+  const m = new THREE.Mesh(FX_QUAD_GEO, mat);
+  m.position.z = z; m.scale.setScalar(0.2);
+  const cleanup = trackFx(bgScene, m, mat);
+  return wait(delay).then(() => tween(dur, e => {
+    const k = easeOutQuart(e);
+    m.scale.setScalar(0.35 + k * maxScale);
+    m.rotation.z = e * 0.45;
+    mat.uniforms.uTh.value = thick * (1.0 - e * 0.65);
+    mat.uniforms.uOp.value = e > 0.55 ? 1.0 - (e - 0.55) / 0.45 : 1.0;
+  }, lin).then(cleanup));
+}
+
+/* ---------------- anime tapered energy slash crescents (whipping charge & detonation slashes!) ---------------- */
+function spawnSlashArc({color = '#ff5268', core = '#ffffff', holo = false, radius = 1.6, sweep = 2.1, thick = 0.14, rot0 = 0, spin = 3.2, dur = 420, delay = 0, expand = 1.8, z = 0.25} = {}){
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uCol: {value: new THREE.Color(color)},
+      uCore: {value: new THREE.Color(core)},
+      uInk: {value: INK_COL},
+      uHolo: {value: holo ? 1.0 : 0.0},
+      uSweep: {value: sweep},
+      uThick: {value: thick},
+      uOp: {value: 1.0},
+    },
+    vertexShader: FX_POS_VERT,
+    fragmentShader: SLASH_FRAG,
+    transparent: true, depthWrite: false,
+  });
+  const m = new THREE.Mesh(FX_QUAD_GEO, mat);
+  m.position.z = z; m.rotation.z = rot0; m.scale.setScalar(radius);
+  const cleanup = trackFx(fxScene, m, mat);
+  return wait(delay).then(() => tween(dur, e => {
+    const k = easeOutCubic(e);
+    m.scale.setScalar(radius + k * expand);
+    m.rotation.z = rot0 + k * spin;
+    mat.uniforms.uThick.value = thick * (1.0 - e * 0.82);
+    mat.uniforms.uOp.value = e > 0.65 ? 1.0 - (e - 0.65) / 0.35 : 1.0;
+  }, lin).then(cleanup));
+}
+
+/* ---------------- instanced anime SDF particle systems (all crisp #3d2470 ink-outlined!) ---------------- */
+// kind: 0 = confetti card, 1 = 5-point star, 2 = cel-shaded anime smoke plume (with hollow pop-out!),
+//       3 = velocity-aligned anime speed-streak, 4 = 4-point kirakira anime sparkle!
+function makeSdfSystem(kind, sizeW, sizeH, max){
+  const geo = new THREE.PlaneGeometry(sizeW, sizeH);
+  const progArr = new Float32Array(max);
+  const progAttr = new THREE.InstancedBufferAttribute(progArr, 1);
+  geo.setAttribute('aProg', progAttr);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uInk: {value: INK_COL}, uKind: {value: kind} },
+    vertexShader: `
+      attribute float aProg;
+      varying vec2 vUv;
+      varying vec3 vCol;
+      varying float vProg;
+      void main(){
+        vUv = uv * 2.0 - 1.0;
+        vProg = aProg;
+        #ifdef USE_INSTANCING_COLOR
+          vCol = instanceColor;
+        #else
+          vCol = vec3(1.0);
+        #endif
+        gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      uniform vec3 uInk;
+      uniform float uKind;
+      varying vec2 vUv;
+      varying vec3 vCol;
+      varying float vProg;
+
+      float sdBox(vec2 p, vec2 b, float r){
+        vec2 q = abs(p) - b + r;
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+      }
+      float sdStar5(vec2 p, float r, float rf){
+        const vec2 k1 = vec2(0.809016994375, -0.587785252292);
+        const vec2 k2 = vec2(-k1.x, k1.y);
+        p.x = abs(p.x);
+        p -= 2.0*max(dot(k1,p),0.0)*k1;
+        p -= 2.0*max(dot(k2,p),0.0)*k2;
+        p.x = abs(p.x);
+        p.y -= r;
+        vec2 ba = rf*vec2(-k1.y,k1.x) - vec2(0,1);
+        float h = clamp(dot(p,ba)/dot(ba,ba), 0.0, r);
+        return length(p - ba*h) * sign(p.y*ba.x - p.x*ba.y);
+      }
+      // Sleek razor-pointed 4-point anime kirakira star SDF
+      float sdStar4(vec2 p){
+        vec2 q = abs(p);
+        float d = (q.x + q.y) - 0.88;
+        float c = length(q - vec2(0.84, 0.84)) - 0.68;
+        return max(d, -c);
+      }
+
+      void main(){
+        float d, border;
+        vec3 fillCol = vCol;
+
+        if (uKind < 0.5) {
+          // 0: Confetti rounded card
+          d = sdBox(vUv, vec2(0.84, 0.78), 0.14);
+          border = 0.20;
+        } else if (uKind < 1.5) {
+          // 1: 5-point star
+          d = sdStar5(vec2(vUv.x, -vUv.y), 0.76, 0.46) - 0.04;
+          border = 0.14;
+        } else if (uKind < 2.5) {
+          // 2: Authentic plump 3-lobe cel-shaded anime explosion cloud with 2-tone crescent shadow & hollow pop-out!
+          float c0 = length(vUv - vec2( 0.00,  0.10)) - 0.56;
+          float c1 = length(vUv - vec2(-0.30, -0.14)) - 0.46;
+          float c2 = length(vUv - vec2( 0.30, -0.12)) - 0.44;
+          float dOut = min(c0, min(c1, c2));
+          // Classic cel-animated smoke ring cutout hole growing over second half of lifetime
+          float holeR = smoothstep(0.46, 0.98, vProg) * 0.88;
+          float dHole = holeR > 0.01 ? (holeR - length(vUv - vec2(-0.06, 0.06))) : -99.0;
+          d = max(dOut, dHole);
+          border = 0.088;
+          // Crisp 2-tone anime cloud shadow on lower-right!
+          float sh = smoothstep(0.06, 0.11, dot(vUv, normalize(vec2(0.65, -0.75))) - 0.14);
+          fillCol = mix(mix(vCol, vec3(1.0), 0.28), vCol * 0.78, sh);
+        } else if (uKind < 3.5) {
+          // 3: Velocity-aligned anime speed-spark (sharp diamond streak along +X)
+          vec2 q = vec2(abs(vUv.x), abs(vUv.y));
+          d = (q.x * 0.92 + q.y * 1.15) - 0.82;
+          border = 0.16;
+          float core = 1.0 - smoothstep(0.32, 0.38, length(vUv));
+          fillCol = mix(vCol, vec3(1.0), core * 0.85);
+        } else {
+          // 4: Sleek 4-point anime kirakira sparkle star (crisp star-shaped cel highlight!)
+          d = sdStar4(vUv);
+          border = 0.105;
+          float fwK = max(fwidth(d), 0.02);
+          float core = 1.0 - smoothstep(-fwK, fwK, d + 0.25);
+          fillCol = mix(vCol, vec3(1.0), core * 0.88);
+        }
+
+        float fw = min(0.14, max(fwidth(d), 0.016));
+        float alpha = 1.0 - smoothstep(-fw, fw, d);
+        if (alpha < 0.01) discard;
+        float fill = 1.0 - smoothstep(-fw, fw, d + max(border, fw * 2.2));
+        vec3 col = mix(uInk, fillCol, fill);
+        gl_FragColor = vec4(col, alpha);
+        #include <colorspace_fragment>
+      }`,
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+  });
+  const mesh = new THREE.InstancedMesh(geo, mat, max);
+  mesh.count = 0; mesh.frustumCulled = false;
+  fxScene.add(mesh);
+  return {mesh, progAttr, max, ps: [], kind};
+}
+
+const confetti  = makeSdfSystem(0, 0.24, 0.15, 340);
+const starsSys  = makeSdfSystem(1, 0.40, 0.40, 140);
+const smokeSys  = makeSdfSystem(2, 0.90, 0.90, 120);   // chunky cel-shaded anime smoke plumes!
+const streakSys = makeSdfSystem(3, 0.72, 0.15, 220);   // velocity-aligned anime speed-sparks!
+const kiraSys   = makeSdfSystem(4, 0.48, 0.48, 150);   // 4-point anime kirakira sparkles!
+const ALL_FX = [confetti, starsSys, smokeSys, streakSys, kiraSys];
+
+const PASTELS = ['#ff9bc8','#a8f0cf','#ffe27a','#cdb6ff','#9fd3ff','#ffffff'];
+const tmpC = new THREE.Color(), tmpM = new THREE.Matrix4(), tmpQ = new THREE.Quaternion(), tmpE = new THREE.Euler(), tmpS = new THREE.Vector3();
+
+function burst(sys, n, {speed = 5, colors = PASTELS, up = 2, life = 2.2, g = -7, size = 1, drag = 0.985, origin = [0,0,0], ringR = 0, zSpread = 2} = {}){
+  for (let i = 0; i < n && sys.ps.length < sys.max; i++){
+    const a = (ringR > 0 ? (i / n) * Math.PI * 2 + (Math.random() - 0.5) * 0.45 : Math.random() * Math.PI * 2);
+    const s = speed * (0.45 + Math.random() * 0.65);
+    const ox = origin[0] + Math.cos(a) * ringR, oy = origin[1] + Math.sin(a) * ringR, oz = origin[2] + (Math.random() - 0.5) * zSpread;
+    sys.ps.push({
+      p: new THREE.Vector3(ox, oy, oz),
+      v: new THREE.Vector3(Math.cos(a) * s, Math.sin(a) * s + up, (Math.random() - 0.5) * zSpread),
+      r: new THREE.Vector3(Math.random()*6, Math.random()*6, Math.random()*6),
+      rv: new THREE.Vector3((Math.random()-.5)*12, (Math.random()-.5)*12, (Math.random()-.5)*10),
+      c: colors[(Math.random()*colors.length)|0],
+      life: life * (0.75 + Math.random() * 0.45), age: 0, g, size: size * (0.72 + Math.random() * 0.56), drag,
+    });
+  }
+}
+
+/* Inward-rushing anime suction sparks (DBZ / sakuga energy charge anticipation!) */
+function suckSparks(n, {colors = PASTELS, radius = 3.6, speed = 8.5, life = 0.38, size = 1.0} = {}){
+  for (let i = 0; i < n && streakSys.ps.length < streakSys.max; i++){
+    const a = Math.random() * Math.PI * 2;
+    const rad = radius * (0.7 + Math.random() * 0.55);
+    const sp = speed * (0.75 + Math.random() * 0.5);
+    streakSys.ps.push({
+      p: new THREE.Vector3(Math.cos(a) * rad, Math.sin(a) * rad, (Math.random() - 0.5) * 0.8),
+      v: new THREE.Vector3(-Math.cos(a) * sp, -Math.sin(a) * sp, 0),
+      r: new THREE.Vector3(0, 0, a + Math.PI),
+      rv: new THREE.Vector3(0, 0, 0),
+      c: colors[(Math.random()*colors.length)|0],
+      life, age: 0, g: 0, size: size * (0.7 + Math.random() * 0.5), drag: 0.99,
+    });
+  }
+}
+
+function stepSystem(sys, dt){
+  sys.ps = sys.ps.filter(q => (q.age += dt) < q.life);
+  const progArr = sys.progAttr.array;
+  sys.ps.forEach((q, i) => {
+    q.v.y += q.g * dt; q.v.multiplyScalar(Math.pow(q.drag, dt * 60));
+    q.p.addScaledVector(q.v, dt); q.r.addScaledVector(q.rv, dt);
+    const prog = q.age / q.life;
+    progArr[i] = prog;
+
+    if (sys.kind === 2) {
+      // Anime smoke plume: fast pop-in, billows up smoothly, keeps plump until hollow pop-out snaps away!
+      const pop = Math.min(1, prog * 6.5);
+      const k = q.size * (0.35 + 0.85 * easeOutCubic(pop)) * (1.0 - Math.max(0, prog - 0.88) / 0.12);
+      tmpQ.setFromEuler(tmpE.set(0, 0, q.r.z * 0.15));
+      tmpS.set(k, k, k);
+    } else if (sys.kind === 3) {
+      // Velocity-aligned anime speed-streak: points along velocity and stretches with speed!
+      const ang = Math.atan2(q.v.y, q.v.x);
+      const sp = Math.hypot(q.v.x, q.v.y);
+      const fade = Math.min(1, (1 - prog) * 3.5);
+      const sx = q.size * (0.65 + Math.min(2.2, sp * 0.18)) * fade;
+      const sy = q.size * (0.6 + 0.4 * fade);
+      tmpQ.setFromEuler(tmpE.set(0, 0, ang));
+      tmpS.set(sx, sy, 1);
+    } else if (sys.kind === 1 || sys.kind === 4) {
+      // Billboarded crisp 2D stars & 4-point kirakira sparkles
+      const pop = Math.min(1, prog * 7.0);
+      const fade = Math.min(1, (1 - prog) * 3.2);
+      const k = q.size * pop * fade;
+      tmpQ.setFromEuler(tmpE.set(0, 0, q.r.z * (sys.kind === 4 ? 0.25 : 1.0)));
+      tmpS.set(k, k, k);
+    } else {
+      // Confetti: playful tilt without razor-thin edge slivers
+      const k = q.size * Math.min(1, (q.life - q.age) * 3);
+      tmpQ.setFromEuler(tmpE.set(Math.sin(q.r.x) * 0.95, Math.sin(q.r.y) * 0.95, q.r.z));
+      tmpS.set(k, k, k);
+    }
+
+    tmpM.compose(q.p, tmpQ, tmpS);
+    sys.mesh.setMatrixAt(i, tmpM);
+    sys.mesh.setColorAt(i, tmpC.set(q.c));
+  });
+  sys.mesh.count = sys.ps.length;
+  sys.mesh.instanceMatrix.needsUpdate = true;
+  sys.progAttr.needsUpdate = true;
+  if (sys.mesh.instanceColor) sys.mesh.instanceColor.needsUpdate = true;
+}
+
+/* ---------------- Capsule Club Series 01 — All 50 Collectible Holographic Vinyl Character Stickers! ---------------- */
+const prizeRoot = new THREE.Group(); heroScene.add(prizeRoot);
+const texLoader = new THREE.TextureLoader();
+let nextPrizePid = 20;
+
+// The parent page decides the prize; this catalog only carries the next draw.
+const CATALOG = [{ id: 'lulu', tier: 1, name: '噜噜', line: '', kind: 'photo', size: 3.18 }];
+const toyById = Object.fromEntries(CATALOG.map(t => [t.id, t]));
+const toyObjs = {};          // id -> THREE.Group (3D mesh or turntable proxy)
+const toyLoadProms = {};     // id -> Promise<THREE.Group>
+const availableIds = new Set();
+const collected = new Set();
+const lastPulledByTier = {};
+
+let ownedBase = 0, ownTotal = 22, ownedAfter = 0, againPrice = 10, canPayNow = true;
+function syncAgain(){ const button = $('again'); if (!button) return; const next = againState(canPayNow, againPrice); button.disabled = next.disabled; button.textContent = next.label; }
+function updateCollPill(bump = false){
+  const el = $('collPill');
+  const owned = ownedBase;
+  el.textContent = (owned >= ownTotal && ownTotal > 0)
+    ? `已有 ${owned}/${ownTotal} ★ 集齐了`
+    : `已有 ${owned}/${ownTotal}`;
+  if (bump){
+    el.classList.remove('bump');
+    void el.offsetWidth;
+    el.classList.add('bump');
+    setTimeout(() => el.classList.remove('bump'), 420);
+  }
+}
+
+// Each star sticks strictly to its dedicated rarity tier (1★..5★), drawing randomly from that tier's prize pool
+function rollRandomToy(starN){
+  const tierPool = CATALOG.filter(t => t.tier === starN && availableIds.has(t.id));
+  const candidates = tierPool.length ? tierPool : CATALOG.filter(t => availableIds.has(t.id));
+  if (!candidates.length) return CATALOG[0];
+  if (candidates.length === 1) return candidates[0];
+  const prevId = lastPulledByTier[starN];
+  // Genuine random draw within the tier's pool (slightly favors uncollected & non-repeat so discovering the pool feels great without rigid A/B alternation)
+  const weights = candidates.map(t => {
+    let w = 1.0;
+    if (!collected.has(t.id)) w *= 1.45;
+    if (t.id === prevId) w *= 0.45;
+    return w;
+  });
+  let r = Math.random() * weights.reduce((a, b) => a + b, 0);
+  let toy = candidates[candidates.length - 1];
+  for (let i = 0; i < candidates.length; i++){
+    r -= weights[i];
+    if (r <= 0){ toy = candidates[i]; break; }
+  }
+  lastPulledByTier[starN] = toy.id;
+  return toy;
+}
+
+const TT_VERT = /* glsl */`
+  out vec2 vUv;
+  void main(){
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+const TT_FRAG = /* glsl */`
+  precision highp float;
+  uniform sampler2D uTex;
+  uniform vec4 uCell;     // xy = cell origin UV, zw = cell size UV
+  uniform vec2 uHalfPx;   // half-texel inset guard preventing atlas neighbor bleed
+  in vec2 vUv;
+  out vec4 fragColor;
+  vec3 linearToSRGB(vec3 c){
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+  }
+  void main(){
+    vec2 cellUv = uCell.xy + mix(uHalfPx, uCell.zw - uHalfPx, vUv);
+    vec4 s = texture(uTex, cellUv);
+    if (s.a < 0.006) discard;
+    fragColor = vec4(linearToSRGB(s.rgb), s.a);
+  }
+`;
+
+function ensureToyLoaded(toy){
+  if (toyObjs[toy.id]) return Promise.resolve(toyObjs[toy.id]);
+  if (toyLoadProms[toy.id]) return toyLoadProms[toy.id];
+  toyLoadProms[toy.id] = (async () => {
+    const tex = await Promise.race([
+      texLoader.loadAsync(toy.url),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('定妆图 10 秒没加载出来')), 10_000)),
+    ]);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const quad = new THREE.Mesh(
+      new THREE.PlaneGeometry(toy.size || 3.18, toy.size || 3.18),
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, alphaTest: 0.01, depthWrite: false }),
+    );
+    quad.visible = false;
+    spriteScene.add(quad);
+
+    const spin = new THREE.Group();
+    spin.visible = false;
+    spin.userData.isTurntable = true;
+    spin.userData.isSticker = true;
+    spin.userData.tt = { quad, rec: { setTilt: (y, x, z) => quad.rotation.set(x, y, z) } };
+    toyObjs[toy.id] = spin;
+    return spin;
+  })();
+  return toyLoadProms[toy.id];
+}
+
+function syncTurntable(p){
+  const tt = p?.userData?.tt;
+  if (!tt) return;
+  const { quad, rec } = tt;
+  quad.visible = p.visible;
+  if (!p.visible) return;
+  quad.position.copy(p.position);
+  quad.scale.copy(p.scale);
+  rec.setTilt(p.rotation.y, p.rotation.x, p.rotation.z);
+}
+
+async function probeAvailableToys(){
+  updateCollPill(false);
+  window.parent.postMessage({ type: 'ready' }, window.location.origin);
+}
+
+/* ---------------- tiny tween engine with time scale ---------------- */
+let timeScale = 1; const tweens = new Set();
+const easeOutCubic = t => 1 - (1-t)**3, easeInCubic = t => t*t*t, easeInOut = t => t<.5 ? 4*t*t*t : 1-(-2*t+2)**3/2;
+const easeOutBack = (t, s = 1.9) => 1 + (s+1)*(t-1)**3 + s*(t-1)**2;
+const easeOutElastic = t => t === 0 || t === 1 ? t : 2**(-10*t) * Math.sin((t*10 - .75) * (2*Math.PI)/3) + 1;
+const lin = t => t;
+function tween(ms, fn, ease = easeOutCubic){ return new Promise(res => tweens.add({t:0, ms, fn, ease, res})); }
+const wait = ms => tween(ms, () => {}, lin);
+let shake = 0, punch = 0, flicker = null;
+
+/* ---------------- flow ---------------- */
+let busy = false, current = 0, currentToy = null, currentObj = null, lastRevealWasNew = false;
+let spinVel = 0.6, dragging = false, lastX = 0, idleSpin = true, bobT = 0;
+const dim = $('dim'), flash = $('flash'), app = $('app'), result = $('result');
+function doFlash(o, ms = 420, col = '#ffffff'){
+  flash.style.background = col; flash.style.transition = 'none'; flash.style.opacity = o;
+  flash.offsetWidth; flash.style.transition = `opacity ${ms}ms ease-out`; flash.style.opacity = 0;
+}
+async function doImpactFrame(col, beats = 1){
+  probe?.impact?.()
+  const u = impactMesh.material.uniforms;
+  u.col.value.set(col);
+  for (let b = 0; b < beats; b++){
+    u.seed.value = Math.random() * 100;
+    u.invert.value = b % 2;
+    u.a.value = 1;
+    await wait(62);
+  }
+  u.a.value = 0;
+}
+function speedIn(n, a, ms = 320){
+  const T = TIERS[n], u = speedLines.material.uniforms;
+  u.holo.value = T.cap === 'holo' ? 1 : 0;
+  u.col.value.set(T.main);
+  const a0 = u.a.value;
+  return tween(ms, e => { u.a.value = a0 + (a - a0) * e; });
+}
+function applyTag(T){
+  const el = $('rTag');
+  el.textContent = T.tag;
+  if (T.tagBg === 'holo'){ el.classList.add('holo'); el.style.background = ''; }
+  else { el.classList.remove('holo'); el.style.background = T.tagBg; }
+}
+function screenWorld(x, y){
+  const v = new THREE.Vector3((x/innerWidth)*2-1, -(y/innerHeight)*2+1, 0.5).unproject(camera);
+  const d = v.sub(camera.position).normalize(); return camera.position.clone().addScaledVector(d, -camera.position.z / d.z);
+}
+const CAPS = 1.3;   // capsule size once it's front and center
+
+async function pull(starN, btn, forcedToyId = null){
+  if (busy || !availableIds.size) return;
+  busy = true;
+  const restoreScale = timeScale;
+  const toy = (forcedToyId && toyById[forcedToyId] && availableIds.has(forcedToyId))
+    ? toyById[forcedToyId]
+    : rollRandomToy(starN);
+  const n = toy.tier;
+  const pre = preOpenProfile();
+  timeScale = pre.timeScale;
+  current = n;
+  currentToy = toy;
+  const T = TIERS[n];
+  // Kick off turntable atlas fetch immediately while dome rattles & capsule drops (hidden behind 3s+ of FX!)
+  const toyReady = ensureToyLoaded(toy);
+  starsEl.classList.add('locked');
+  flicker?.stop();
+  flicker = createFlicker(paint, { onSettle: () => probe?.settled?.(performance.now()) }); probe?.started?.(performance.now());
+  pressStar(starPress());
+  styleCapsule(TIERS[1]); camera.position.copy(camBase); capsule.rotation.set(0, 0, 0);
+
+  if (RM){
+    await wait(200);
+    app.classList.add('recede'); dim.style.backgroundColor = pre.dimCol; dim.style.opacity = String(pre.dim);
+    capsule.visible = true; capsule.position.set(0,0,0); capsule.scale.setScalar(CAPS);
+    await tween(240, e => capsule.scale.setScalar(CAPS*(1 - e*0.25)));
+    capsule.visible = false;
+    await applyTierAtFlash(n);
+  } else {
+    // the rarity-colored ball drops down the internal ramp (visible in See-through!) and bounces into the tray
+    capColor(mCap, pre.cap, pre.capShade);
+    if (xray > 0.35){
+      await wait(200);
+      mCap.g.visible = true;
+      // Roll visibly right on top of the forward-sloping chute channel!
+      const cA = new THREE.Vector3(0, -0.58, 0.04);
+      const cB = new THREE.Vector3(0, -1.04, 0.66);
+      mCap.g.scale.setScalar(0.84);
+      mCap.g.position.copy(cA);
+      mCap.g.rotation.set(0, 0, 0.3);
+      await tween(360, e => {
+        mCap.g.position.lerpVectors(cA, cB, e);
+        mCap.g.rotation.x = e * 4.5;
+        mCap.g.scale.setScalar(0.84 + 0.14 * e);
+      }, easeInCubic);
+      await tween(150, e => {
+        mCap.g.position.y = cB.y + (TRAY_Y - cB.y) * e;
+        mCap.g.position.z = cB.z + (0.90 - cB.z) * e;
+        mCap.g.rotation.x = 4.5 + e * 1.4;
+        mCap.g.scale.setScalar(0.98 + 0.02 * e);
+      }, easeOutCubic);
+    } else {
+      await wait(430);
+      mCap.g.visible = true;
+      const y0 = -0.98, z0 = 0.62, z1 = 0.9;
+      mCap.g.position.set(0, y0, z0); mCap.g.rotation.set(0.3, 0, 0.5); mCap.g.scale.setScalar(0.6);
+      await tween(260, e => { mCap.g.position.y = y0 + (TRAY_Y - y0)*e; mCap.g.position.z = z0 + (z1 - z0)*e; mCap.g.scale.setScalar(0.6 + 0.4*e); }, easeInCubic);
+    }
+    await tween(380, e => { mCap.g.position.y = TRAY_Y + Math.abs(Math.sin(e*Math.PI*2))*(1-e)*0.18; mCap.g.rotation.z = 0.5*(1-e); mCap.g.rotation.x = 0.3*(1-e); }, lin);
+    // Land the stars before the capsule can cover the panel, and hold them there.
+    await flicker.settle();
+    await wait(Number(pre.trayWait));
+    // hand-off: same spot, same size, now in the front canvas
+    const {x, y, rpx} = mCapScreen(); mCap.g.visible = false;
+    stepMachine(0); // flush empty tray once before freezing machine during blur transition!
+    const from = screenWorld(x, y), s0 = rpx*unitsPerPx()/R;
+    capsule.visible = true; capsule.position.copy(from); capsule.scale.setScalar(s0);
+    // ...then it comes forward, front and center, bigger, as the UI falls back
+    app.classList.add('recede');
+    flicker.stop();
+    dim.style.backgroundColor = pre.dimCol;
+    dim.style.opacity = String(pre.dim);
+    const fly = (a, b) => tween(Number(pre.forwardMs) * (b - a), e => {
+      const g = a + (b - a) * e, k = easeOutCubic(g);
+      capsule.position.set(from.x*(1-k), from.y*(1-k) + Math.sin(g*Math.PI)*0.7, Math.sin(g*Math.PI)*1.2);
+      capsule.scale.setScalar(s0 + (CAPS - s0)*easeOutBack(g, 1.2));
+      capsule.rotation.z = (1-k) * Number(pre.rotation);
+      capsule.rotation.y = k * Math.PI * 2;
+    }, lin);
+    await fly(0, 0.6);
+    await fly(0.6, 1);
+    capsule.rotation.y = 0;
+    if (probe?.flight) { camera.position.copy(camBase); camera.rotation.set(0, 0, 0); probe.flight(); await new Promise((resolve) => { probe.resume = resolve }) }
+    probe?.beforeOpen?.();
+    if (probe?.charge) setTimeout(async () => { probe.charge(); await new Promise((resolve) => { probe.resumeCharge = resolve }) }, 220);
+    await OPEN[n](n);
+  }
+  currentObj = await toyReady;
+  await reveal(toy, currentObj);
+  timeScale = restoreScale;
+  busy = false;
+}
+
+/* each tier's rarity-colored anime sakuga explosion opening: 1★ Blue → 2★ Green → 3★ Purple → 4★ Red → 5★ Platinum/Holo */
+const wobble = (amp, cycles, ms) => tween(ms, e => { capsule.rotation.z = Math.sin(e*cycles*Math.PI*2) * amp * (1-e*0.3); }, lin);
+function popHalves({up = 4, side = 1.6, spin = 6, ms = 900, sad = false} = {}){
+  topMesh.material.uniforms.partId.value = 10;
+  botMesh.material.uniforms.partId.value = 11;
+  const sx = Math.random() > .5 ? 1 : -1;
+  return Promise.all([
+    tween(ms, e => {
+      topPivot.position.set(sx*side*e, sad ? 0.35*Math.sin(e*Math.PI) - e*4 : up*e - 3.5*e*e, 0);
+      topPivot.rotation.z = sx*spin*e;
+      heroInk.opacity = 1 - Math.max(0, e-.6)/.4;
+    }, lin),
+    tween(ms, e => {
+      botPivot.position.set(-sx*side*e*0.8, sad ? -e*e*4 : -2.6*e*e, 0);
+      botPivot.rotation.z = -sx*spin*0.6*e;
+    }, lin),
+  ]).then(() => { capsule.visible = false; heroInk.opacity = 1; });
+}
+
+/** Switches every tier-owned look exactly under the first burst flash. */
+async function applyTierAtFlash(n){
+  timeScale = preOpenProfile().timeScale;
+  if (n !== 5) { capsule.position.set(0, 0, 0); capsule.scale.setScalar(CAPS); capsule.rotation.set(0, 0, 0) }
+  if (probe?.preFlash) { await new Promise((resolve) => setTimeout(resolve, 140)); probe.preFlash(); await new Promise((resolve) => { probe.resume = resolve }) }
+  const opened = flashValues(n);
+  clearTimeout(dimTimer);
+  dim.style.transition = 'none';
+  dim.style.backgroundColor = opened.dimCol;
+  dim.style.opacity = String(opened.dim);
+  styleCapsule(TIERS[n], { resetPose: n !== 5 });
+  capColor(mCap, opened.cap, opened.capShade);
+  timeScale = opened.timeScale;
+  requestAnimationFrame(restoreDimTransition);
+}
+
+const OPEN = {
+  // 1★ COMMON · BLUE: snappy comic blue puff-pop with crisp burst, wavy ring & cel smoke!
+  1: async (n) => {
+    const T = TIERS[1];
+    await wobble(0.12, 1.5, 420);
+    await tween(120, e => capsule.scale.setScalar(CAPS * (1 - e * 0.14)), easeInCubic);
+    await applyTierAtFlash(n);
+    doFlash(0.28, 280, '#d6f0ff'); shake = 0.06; punch = 0.14;
+    if (probe?.flash) { setTimeout(() => probe.flash(), 40); await new Promise((resolve) => { probe.resumeFlash = resolve }) }
+    spawnAnimeBurst({color: T.main, core: T.core, spikes: 12, maxScale: 2.35, dur: 420});
+    spawnShockWave({color: T.main, core: '#ffffff', maxScale: 3.4, dur: 520, thick: 0.085});
+    ring('#ffffff', 55, 2.8, 460, {thick: 0.06});
+    burst(smokeSys, 16, {speed: 3.0, colors: T.smoke, up: 0.5, life: 1.0, g: 0.4, size: 0.96, drag: 0.91, ringR: 0.25, zSpread: 0.5});
+    burst(streakSys, 18, {speed: 7.5, colors: T.fx, up: 0.2, life: 0.45, g: 0, size: 0.85, drag: 0.92, zSpread: 0.5});
+    burst(kiraSys, 8, {speed: 3.2, colors: T.fx, up: 0.5, life: 0.95, g: -1.0, size: 0.82, drag: 0.95});
+    await popHalves({sad: true, side: 0.55, spin: 0.9, ms: 780});
+  },
+
+  // 2★ UNCOMMON · GREEN: punchy emerald double starburst, twin crescent slashes, shockwave & billowing cel smoke!
+  2: async (n) => {
+    const T = TIERS[2];
+    await wobble(0.19, 2, 460);
+    suckSparks(16, {colors: T.fx, radius: 3.0, speed: 8.5, life: 0.26, size: 0.88});
+    await tween(150, e => capsule.scale.setScalar(CAPS * (1 - e * 0.18)), easeInCubic);
+    await applyTierAtFlash(n);
+    doFlash(0.46, 360, '#d8ffec'); shake = 0.12; punch = 0.26;
+    if (probe?.flash) { setTimeout(() => probe.flash(), 40); await new Promise((resolve) => { probe.resumeFlash = resolve }) }
+    spawnAnimeBurst({color: T.main, core: T.core, spikes: 14, maxScale: 3.6, dur: 480});
+    spawnAnimeBurst({color: '#ffe878', core: '#ffffff', spikes: 10, maxScale: 2.6, dur: 380, delay: 45, rot: 0.5});
+    spawnSlashArc({color: T.main, core: '#ffffff', radius: 0.9, sweep: 2.5, thick: 0.14, rot0: 0.4, spin: 4.2, expand: 2.3, dur: 420});
+    spawnSlashArc({color: '#adffd5', core: '#ffffff', radius: 0.85, sweep: 2.2, thick: 0.11, rot0: 3.3, spin: -3.8, expand: 2.0, dur: 390, delay: 35});
+    spawnShockWave({color: T.main, core: '#ffffff', maxScale: 5.4, dur: 600, thick: 0.10});
+    ring('#ffffff', 75, 4.4, 540, {thick: 0.08});
+    burst(smokeSys, 24, {speed: 4.4, colors: T.smoke, up: 0.5, life: 1.05, g: 0.5, size: 1.12, drag: 0.90, ringR: 0.35, zSpread: 0.6});
+    burst(streakSys, 36, {speed: 10.5, colors: T.fx, up: 0, life: 0.50, g: 0, size: 1.05, drag: 0.93, zSpread: 0.7});
+    burst(kiraSys, 18, {speed: 4.4, colors: T.fx, up: 0.7, life: 1.2, g: -1.2, size: 0.95, drag: 0.95});
+    burst(confetti, 68, {speed: 6.4, colors: T.fx});
+    await popHalves({up: 3.8, side: 1.7, spin: 6.4, ms: 720});
+  },
+
+  // 3★ RARE · PURPLE: violet vortex spin, electric fissure snap, 1-beat impact frame & triple-layer violet blast!
+  3: async (n) => {
+    const T = TIERS[3];
+    suckSparks(24, {colors: T.fx, radius: 3.5, speed: 9.8, life: 0.32, size: 0.95});
+    spawnSlashArc({color: T.main, core: '#ffffff', radius: 1.0, sweep: 2.2, thick: 0.11, rot0: 0.2, spin: 5.4, expand: 0.35, dur: 540});
+    spawnSlashArc({color: '#ff9ae8', core: '#ffffff', radius: 1.0, sweep: 2.2, thick: 0.11, rot0: Math.PI + 0.2, spin: 5.4, expand: 0.35, dur: 540});
+    await tween(540, e => { capsule.rotation.y = e*e*15; capsule.position.y = Math.sin(e*Math.PI)*0.24; }, lin);
+    ring(T.main, 0, 3.2, 220, {implode: true, thick: 0.07});
+    topMesh.material.uniforms.partId.value = 10;
+    botMesh.material.uniforms.partId.value = 11;
+    const cu = crackBeam.material.uniforms;
+    cu.holo.value = 0; cu.col.value.set(T.main); cu.a.value = 1;
+    await tween(210, e => {
+      capsule.scale.setScalar(CAPS * (1 - easeInCubic(e) * 0.22));
+      capsule.rotation.z = Math.sin(e * Math.PI * 10) * 0.14;
+      topPivot.position.y = e * 0.08;
+      cu.thick.value = 0.08 + easeOutCubic(e) * 0.45;
+    }, lin);
+    await doImpactFrame(T.main, 1);
+    cu.a.value = 0;
+
+    await applyTierAtFlash(n);
+    doFlash(0.76, 460, '#f3e5ff'); shake = 0.20; punch = 0.46;
+    if (probe?.flash) { setTimeout(() => probe.flash(), 40); await new Promise((resolve) => { probe.resumeFlash = resolve }) }
+    rayIn(3, 0.48); speedIn(3, 0.72, 140);
+    spawnAnimeBurst({color: T.main, core: '#ffffff', spikes: 16, maxScale: 4.9, dur: 540});
+    spawnAnimeBurst({color: '#ff9ae8', core: '#ffffff', spikes: 13, maxScale: 3.8, dur: 450, delay: 40, rot: 0.42});
+    spawnAnimeBurst({color: '#ffffff', core: '#ffffff', spikes: 10, maxScale: 2.9, dur: 360, delay: 85, rot: 1.05});
+    spawnSlashArc({color: T.main, core: '#ffffff', radius: 0.9, sweep: 2.7, thick: 0.16, rot0: -0.4, spin: 4.5, expand: 3.0, dur: 460});
+    spawnSlashArc({color: '#ff9ae8', core: '#ffffff', radius: 0.9, sweep: 2.5, thick: 0.14, rot0: 2.2, spin: -4.2, expand: 2.7, dur: 440, delay: 35});
+    spawnSlashArc({color: '#dec4ff', core: '#ffffff', radius: 0.85, sweep: 2.2, thick: 0.12, rot0: 4.4, spin: 4.0, expand: 2.4, dur: 410, delay: 70});
+    spawnShockWave({color: T.main, core: '#ffffff', maxScale: 7.0, dur: 660, thick: 0.11});
+    spawnShockWave({color: '#ff9ae8', core: '#ffffff', maxScale: 5.8, dur: 600, delay: 70, thick: 0.09});
+    ring('#ffffff', 120, 5.4, 600, {thick: 0.08});
+    burst(smokeSys, 32, {speed: 5.4, colors: T.smoke, up: 0.4, life: 1.1, g: 0.5, size: 1.24, drag: 0.90, ringR: 0.4, zSpread: 0.7});
+    burst(streakSys, 56, {speed: 12.8, colors: T.fx, up: 0, life: 0.54, g: 0, size: 1.18, drag: 0.93, zSpread: 0.8});
+    burst(kiraSys, 28, {speed: 5.6, colors: T.fx, up: 0.9, life: 1.4, g: -1.5, size: 1.1, drag: 0.95});
+    burst(starsSys, 18, {speed: 6.0, colors: T.fx, up: 1.0, life: 1.45, g: -4.2, size: 0.96});
+    burst(confetti, 110, {speed: 7.5, colors: T.fx});
+    wait(720).then(() => speedIn(3, 0.20, 500));
+    await popHalves({up: 4.8, side: 2.2, spin: 9.2, ms: 720});
+  },
+
+  // 4★ SUPER RARE · RED: crimson charges, coiled compression + electric lightning cross-flare, 2-beat impact frame, massive red-gold blast!
+  4: async (n) => {
+    const T = TIERS[4];
+    glow.material.color.set('#ff6b7d');
+    for (let i = 0; i < 3; i++){
+      shake = 0.07 + i * 0.06; punch = 0.06 + i * 0.07;
+      suckSparks(16 + i * 6, {colors: T.fx, radius: 3.8, speed: 10.5 + i * 2.4, life: 0.28, size: 1.05});
+      ring(i === 2 ? '#ffbe55' : T.main, 0, 3.0 + i * 0.65, 240, {implode: true, thick: 0.07});
+      spawnSlashArc({color: i === 1 ? '#ffbe55' : T.main, core: '#fff5cc', radius: 1.05, sweep: 2.4, thick: 0.13, rot0: i * 2.1, spin: 5.2, expand: 0.65, dur: 340});
+      tween(240, e => { glow.scale.setScalar(0.85 + (i + e) * 0.30); glow.material.opacity = 0.18 + (i + e) * 0.08; });
+      await tween(260, e => {
+        capsule.rotation.z = Math.sin(e * Math.PI * 7) * (0.13 + i * 0.09);
+        capsule.scale.setScalar(CAPS * (1 + Math.sin(e * Math.PI) * (0.10 + i * 0.05)));
+      }, lin);
+      burst(kiraSys, 8 + i * 4, {speed: 3.8 + i, colors: T.fx, life: 0.85, g: 0});
+      await wait(140 - i * 35);
+    }
+
+    // Coiled singularity compression + blazing crimson-gold cross-flare & crackling lightning bolts!
+    topMesh.material.uniforms.partId.value = 10;
+    botMesh.material.uniforms.partId.value = 11;
+    speedIn(4, 0.55, 160);
+    const cu = crackBeam.material.uniforms;
+    cu.holo.value = 0; cu.col.value.set(T.main); cu.a.value = 1;
+    await tween(290, e => {
+      const k = easeOutCubic(e);
+      capsule.scale.setScalar(CAPS * (1.0 - k * 0.24));
+      capsule.rotation.z = Math.sin(e * Math.PI * 14) * 0.16;
+      topPivot.position.y = k * 0.11; topPivot.rotation.z = k * 0.10;
+      cu.thick.value = 0.12 + k * 0.82;
+      shake = 0.12 + k * 0.14;
+    }, lin);
+    await wait(45);
+
+    // 2-BEAT STARK HIGH-CONTRAST ANIME IMPACT FRAME!
+    await doImpactFrame(T.main, 2);
+    cu.a.value = 0;
+
+    // MASSIVE CRIMSON-AND-GOLD SAKUGA EXPLOSION!
+    await applyTierAtFlash(n);
+    doFlash(0.95, 560, '#ffe8ea'); shake = 0.32; punch = 0.70;
+    if (probe?.flash) { setTimeout(() => probe.flash(), 40); await new Promise((resolve) => { probe.resumeFlash = resolve }) }
+    tween(460, e => { glow.material.opacity = 0.55 * (1 - e); glow.scale.setScalar(1.8 + e * 5.8); });
+    rayIn(4, 0.70, 180); speedIn(4, 0.95, 100);
+    spawnAnimeBurst({color: T.main, core: '#fff9d6', spikes: 18, maxScale: 6.0, dur: 580});
+    spawnAnimeBurst({color: '#ffbe55', core: '#ffffff', spikes: 14, maxScale: 4.8, dur: 490, delay: 38, rot: 0.42});
+    spawnAnimeBurst({color: '#ff8da0', core: '#ffffff', spikes: 12, maxScale: 3.8, dur: 420, delay: 78, rot: 1.05});
+    spawnAnimeBurst({color: '#ffffff', core: '#fff9d6', spikes: 10, maxScale: 3.0, dur: 340, delay: 115, rot: 1.7});
+    spawnSlashArc({color: T.main, core: '#fff5cc', radius: 1.0, sweep: 2.9, thick: 0.20, rot0: 0.2, spin: 5.0, expand: 3.8, dur: 480});
+    spawnSlashArc({color: '#ffbe55', core: '#ffffff', radius: 0.95, sweep: 2.7, thick: 0.17, rot0: 2.4, spin: -4.8, expand: 3.4, dur: 460, delay: 32});
+    spawnSlashArc({color: '#ff99a8', core: '#ffffff', radius: 0.9, sweep: 2.5, thick: 0.15, rot0: 4.5, spin: 4.4, expand: 3.0, dur: 430, delay: 65});
+    spawnShockWave({color: T.main, core: '#fff5cc', maxScale: 8.2, dur: 740, thick: 0.125});
+    spawnShockWave({color: '#ffbe55', core: '#ffffff', maxScale: 7.0, dur: 680, delay: 70, thick: 0.105});
+    ring('#ffffff', 135, 6.2, 640, {thick: 0.085});
+    burst(smokeSys, 44, {speed: 6.4, colors: T.smoke, up: 0.5, life: 1.25, g: 0.5, size: 1.44, drag: 0.89, ringR: 0.45, zSpread: 0.8});
+    burst(streakSys, 88, {speed: 15.0, colors: T.fx, up: 0, life: 0.60, g: 0, size: 1.35, drag: 0.93, zSpread: 1.0});
+    burst(kiraSys, 42, {speed: 6.8, colors: T.fx, up: 1.1, life: 1.6, g: -1.5, size: 1.25, drag: 0.95});
+    burst(starsSys, 28, {speed: 7.2, colors: T.fx, up: 1.2, life: 1.65, g: -4.5, size: 1.10});
+    burst(confetti, 165, {speed: 9.0, colors: T.fx});
+    wait(820).then(() => speedIn(4, 0.30, 600));
+    await popHalves({up: 5.8, side: 2.8, spin: 11, ms: 700});
+  },
+
+  // 5★ MYTHICAL · PLATINUM / HOLOGRAPHIC: Trigger-style prismatic supernova, singularity lightning cross-flare, 3-beat impact frame!
+  5: async (n) => {
+    const T = TIERS[5];
+    glow.material.color.set('#d8f0ff');
+    tween(850, e => { capsule.position.y = e * 0.22; }, easeInOut);
+    burst(kiraSys, 24, {speed: 1.8, colors: T.fx, g: 0, life: 3.4, up: 0, drag: 0.985, size: 1.15});
+    for (let i = 0; i < 4; i++){
+      shake = 0.08 + i * 0.07; punch = 0.11 + i * 0.10;
+      suckSparks(20 + i * 6, {colors: T.fx, radius: 4.2, speed: 11.5 + i * 2.8, life: 0.28, size: 1.15});
+      ring(T.fx[i % T.fx.length], 0, 3.5 + i * 0.55, 240, {implode: true, thick: 0.075});
+      spawnSlashArc({holo: true, core: '#ffffff', radius: 1.05, sweep: 2.6, thick: 0.135, rot0: i * 1.6, spin: (i % 2 ? 5.8 : -5.8), expand: 0.9, dur: 360});
+      spawnSlashArc({holo: true, core: '#ffffff', radius: 1.05, sweep: 2.2, thick: 0.10, rot0: i * 1.6 + Math.PI, spin: (i % 2 ? 5.8 : -5.8), expand: 0.7, dur: 360});
+      tween(340, e => { glow.scale.setScalar(0.95 + (i + e) * 0.32); glow.material.opacity = 0.22 + (i + e) * 0.09; }, easeOutCubic);
+      await tween(270, e => {
+        capsule.rotation.z = Math.sin(e * Math.PI * 8) * (0.12 + i * 0.085);
+        capsule.scale.setScalar(CAPS * (1 + Math.sin(e * Math.PI) * (0.10 + i * 0.07)));
+      }, lin);
+      ring(T.fx[(i + 2) % T.fx.length], 0, 3.2 + i * 0.95, 460);
+      await wait(140 - i * 28);
+    }
+
+    if (probe?.preImpact) { probe.preImpact(); await new Promise((resolve) => { probe.resumeImpact = resolve }) }
+
+    // Slow-mo singularity compression + blazing Platinum/Holographic cross-flare & crackling rainbow lightning bolts!
+    topMesh.material.uniforms.partId.value = 10;
+    botMesh.material.uniforms.partId.value = 11;
+    timeScale = 0.24; rayIn(5, 0.45, 220); speedIn(5, 0.78, 160);
+    const cu = crackBeam.material.uniforms;
+    cu.holo.value = 1; cu.col.value.set('#eef4ff'); cu.a.value = 1;
+    await tween(400, e => {
+      const k = easeOutCubic(e);
+      capsule.scale.setScalar(CAPS * (1.0 - k * 0.26));
+      capsule.rotation.z = Math.sin(e * Math.PI * 16) * 0.16;
+      topPivot.position.y = k * 0.16; topPivot.rotation.z = k * 0.16;
+      cu.thick.value = 0.14 + k * 1.05;
+      shake = 0.16 + k * 0.18;
+    }, lin);
+    await wait(55);
+    timeScale = 1;
+
+    // 3-BEAT STARK BLACK-AND-WHITE / PRISMATIC ANIME IMPACT FRAME!
+    await applyTierAtFlash(n);
+    await doImpactFrame('#a6e4ff', 3);
+    cu.a.value = 0;
+
+    // COLOSSAL PLATINUM / HOLOGRAPHIC SUPERNOVA SAKUGA DETONATION!
+    doFlash(1.0, 760, '#ffffff'); shake = 0.42; punch = 0.95;
+    if (probe?.flash) { setTimeout(() => probe.flash(), 40); await new Promise((resolve) => { probe.resumeFlash = resolve }) }
+    tween(580, e => { glow.material.opacity = 0.68 * (1 - e); glow.scale.setScalar(2.0 + e * 7.2); }, easeOutCubic);
+    rayIn(5, 0.90, 160); speedIn(5, 1.0, 90);
+    spawnAnimeBurst({holo: true, core: '#ffffff', spikes: 20, maxScale: 7.2, dur: 660});
+    spawnAnimeBurst({color: '#eef4ff', core: '#ffffff', spikes: 16, maxScale: 5.8, dur: 560, delay: 36, rot: 0.35});
+    spawnAnimeBurst({holo: true, core: '#ffffff', spikes: 14, maxScale: 4.8, dur: 480, delay: 75, rot: 0.88});
+    spawnAnimeBurst({color: '#ffb8ee', core: '#ffffff', spikes: 12, maxScale: 3.9, dur: 410, delay: 115, rot: 1.52});
+    spawnAnimeBurst({holo: true, core: '#ffffff', spikes: 10, maxScale: 3.2, dur: 350, delay: 155, rot: 2.15});
+    spawnSlashArc({holo: true, core: '#ffffff', radius: 1.0, sweep: 3.1, thick: 0.22, rot0: 0.2, spin: 5.6, expand: 4.8, dur: 540});
+    spawnSlashArc({holo: true, core: '#ffffff', radius: 1.0, sweep: 2.9, thick: 0.20, rot0: 1.8, spin: -5.4, expand: 4.4, dur: 520, delay: 28});
+    spawnSlashArc({color: '#eef4ff', core: '#ffffff', radius: 0.95, sweep: 2.7, thick: 0.17, rot0: 3.5, spin: 5.0, expand: 4.0, dur: 480, delay: 60});
+    spawnSlashArc({holo: true, core: '#ffffff', radius: 0.9, sweep: 2.5, thick: 0.15, rot0: 5.1, spin: -4.6, expand: 3.6, dur: 450, delay: 92});
+    spawnShockWave({holo: true, core: '#ffffff', maxScale: 9.6, dur: 820, thick: 0.14});
+    spawnShockWave({holo: true, core: '#ffffff', maxScale: 8.2, dur: 740, delay: 70, thick: 0.12});
+    spawnShockWave({color: '#ffffff', core: '#ffffff', maxScale: 7.0, dur: 680, delay: 140, thick: 0.10});
+    ['#eef4ff','#a6e4ff','#ffb8ee','#b5ffd8','#fff0a6','#ffffff'].forEach((c, i) => ring(c, i * 65, 9.2, 860, {thick: 0.095}));
+    burst(smokeSys, 60, {speed: 7.6, colors: T.smoke, up: 0.5, life: 1.35, g: 0.4, size: 1.58, drag: 0.89, ringR: 0.5, zSpread: 1.0});
+    burst(streakSys, 120, {speed: 17.5, colors: T.fx, up: 0, life: 0.66, g: 0, size: 1.48, drag: 0.93, zSpread: 1.1});
+    burst(kiraSys, 64, {speed: 8.4, colors: T.fx, up: 1.2, life: 1.9, g: -1.4, size: 1.38, drag: 0.95});
+    burst(starsSys, 46, {speed: 8.4, colors: T.fx, up: 1.3, life: 1.9, g: -4.5, size: 1.25});
+    burst(confetti, 230, {speed: 10.6, colors: T.fx});
+    wait(960).then(() => speedIn(5, 0.38, 700));
+    await popHalves({up: 6.8, side: 3.5, spin: 13, ms: 660});
+  },
+};
+
+function rayIn(n, a, ms = 450){
+  const T = TIERS[n], u = rays.material.uniforms;
+  if (T.rays === 'holo'){ u.holo.value = 1; u.n.value = 18; }
+  else { u.holo.value = 0; u.n.value = 14; u.c1.value.set(T.rays[0]); }
+  const a0 = u.a.value; return tween(ms, e => { u.a.value = a0 + (a - a0) * e; });
+}
+
+const PRIZE_Y = 1.15;
+async function reveal(toy, p){
+  heroInk.opacity = 1;
+  const n = toy.tier;
+  const T = TIERS[n];
+  const initRot = p.userData.isTurntable ? -0.18 : -0.6;
+  p.visible = true; p.position.set(0, PRIZE_Y, 0); p.rotation.set(0, initRot, 0);
+  if (RM){
+    p.scale.setScalar(1); doFlash(0.15, 300);
+  } else if (n === 1){
+    p.scale.setScalar(1); p.position.y = 4;
+    await tween(520, e => { p.position.y = 4 - (4 - PRIZE_Y)*e; }, easeInCubic);
+    shake = 0.05;
+    await tween(380, e => { const s = Math.sin(e*Math.PI); p.scale.set(1 + s*0.18, 1 - s*0.22, 1 + s*0.18); });
+  } else if (n === 2){
+    await tween(620, e => { p.scale.setScalar(easeOutBack(e)); p.position.y = PRIZE_Y + (1-e)*-0.6; });
+  } else if (n === 3){
+    await tween(900, e => { p.scale.setScalar(easeOutBack(e, 1.4)); p.rotation.y = initRot + (1-easeOutCubic(e))*Math.PI*4; }, lin);
+  } else {
+    await tween(n === 5 ? 1300 : 1000, e => { p.scale.setScalar(easeOutElastic(e)); p.position.y = -1.5 + (1.5 + PRIZE_Y)*easeOutCubic(e); p.rotation.y = initRot + (1-easeOutCubic(e))*Math.PI*(n === 5 ? 6 : 3); }, lin);
+  }
+  idleSpin = true;
+  const isNew = toy.isNew;
+  ownedBase = ownedAfter;
+  lastRevealWasNew = isNew;
+  updateCollPill(false);
+  applyTag(T);
+  flicker?.stop(false);
+  const copy = resultCopy(isNew);
+  $('rNew').classList.toggle('show', copy.isNew);
+  $('rName').textContent = toy.name; $('rLine').hidden = copy.line === ''; $('rLine').textContent = copy.line;
+  const links = $('rLinks');
+  links.innerHTML = ['送', '交换', '卖'].map((label, i) => `<button data-act="${['send','trade','sell'][i]}">${label}</button>`).join('');
+  links.classList.toggle('show', toy.actions !== false);
+  syncAgain();
+  window.parent.postMessage({ type: 'done' }, window.location.origin);
+  links.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => window.parent.postMessage({ type: b.dataset.act }, window.location.origin)));
+  document.documentElement.classList.add('sr-active');
+  result.classList.add('show'); canvas.classList.add('live');
+  emitComponentEvent('star-pull', 'pull', {
+    stars: n, id: toy.id, name: toy.name, tier: toy.tier, line: toy.line,
+    isNew, collected: collected.size, total: CATALOG.length,
+  });
+}
+
+async function clearPrize(){
+  clearTimeout(dimTimer); dim.style.transition = '';
+  if (busy || !currentObj) return; busy = true;
+  result.classList.remove('show'); canvas.classList.remove('live');
+  document.documentElement.classList.remove('sr-active');
+  const p = currentObj, u = rays.material.uniforms, a0 = u.a.value;
+  const su = speedLines.material.uniforms, sa0 = su.a.value;
+  await tween(RM ? 150 : 380, e => { p.scale.setScalar(1 - e); u.a.value = a0*(1-e); su.a.value = sa0*(1-e); }, easeInCubic);
+  p.visible = false;
+  if (p.userData.tt) p.userData.tt.quad.visible = false;
+  glow.material.opacity = 0; crackBeam.material.uniforms.a.value = 0; impactMesh.material.uniforms.a.value = 0;
+  dim.style.opacity = 0; app.classList.remove('recede');
+  hoverN = 0; paint(0); starsEl.classList.remove('locked');
+  starBtns[0].focus({preventScroll:true});
+  busy = false;
+}
+$('keep').addEventListener('click', () => window.parent.postMessage({ type: 'keep' }, window.location.origin));
+$('again').addEventListener('click', () => window.parent.postMessage({ type: 'again' }, window.location.origin));
+
+/* drag to spin & tilt holographic sticker in 3D */
+let lastY = 0;
+canvas.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; idleSpin = false; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  spinVel = dx * 0.45;
+  if (currentObj){
+    currentObj.rotation.y += dx * 0.012;
+    currentObj.rotation.x = Math.max(-0.55, Math.min(0.55, currentObj.rotation.x + dy * 0.008));
+  }
+});
+canvas.addEventListener('pointerup', () => { dragging = false; idleSpin = true; });
+
+/* ---------------- loop ---------------- */
+let last = performance.now(), rayT = 0, mainWasActive = true;
+function renderMain(){
+  const p = currentObj;
+  const hasPrize = !!(p && p.visible);
+  const hasCap = capsule.visible;
+  const hasBg = rays.material.uniforms.a.value > 0.004 || speedLines.material.uniforms.a.value > 0.004 ||
+    impactMesh.material.uniforms.a.value > 0.004 || glow.material.opacity > 0.004 || activeFxMeshes.size > 0;
+  const hasFx = crackBeam.material.uniforms.a.value > 0.004 || ALL_FX.some(s => s.ps.length > 0);
+  if (!hasPrize && !hasCap && !hasBg && !hasFx) {
+    if (mainWasActive) {
+      renderer.setRenderTarget(null);
+      renderer.setClearColor(0x000000, 0);
+      renderer.clear(true, true, false);
+      mainWasActive = false;
+    }
+    return;
+  }
+  mainWasActive = true;
+  renderer.setRenderTarget(null);
+  renderer.setClearColor(0x000000, 0);
+  renderer.clear(true, true, false);
+  if (hasBg) renderer.render(bgScene, camera);
+  const isTT = hasPrize && !!p.userData.isTurntable;
+  // Keep any non-active turntable quads hidden cleanly
+  for (const k in toyObjs){
+    const pr = toyObjs[k];
+    if (pr?.userData?.tt) pr.userData.tt.quad.visible = (pr === p && hasPrize);
+  }
+  if (hasCap || (hasPrize && !isTT)) {
+    // Simple fast path for smooth sphere capsule during flight/explosions + tight 3D scissor culling!
+    heroInk.render(heroScene, camera, {
+      simple: hasCap && !hasPrize,
+      boundsObj: (hasPrize && !isTT) ? p : capsule,
+    });
+  }
+  if (isTT) {
+    syncTurntable(p);
+    renderer.render(spriteScene, camera);
+  }
+  if (hasFx || activeFxMeshes.size > 0) renderer.render(fxScene, camera);
+}
+
+let _spVis = true, _spActive = !document.hidden, _spHotUntil = performance.now() + 2600, _spLastR = 0, _spCoolT = 0;
+function _markSpHot(ms = 5500){
+  _spHotUntil = Math.max(_spHotUntil, performance.now() + ms);
+  if (_spCoolT){ clearTimeout(_spCoolT); _spCoolT = 0; if (_spActive) requestAnimationFrame(frame); }
+}
+function _syncSpActive(){
+  const next = _spVis && !document.hidden;
+  if (next && !_spActive){
+    _spActive = true;
+    if (_spCoolT){ clearTimeout(_spCoolT); _spCoolT = 0; }
+    requestAnimationFrame(frame);
+  } else {
+    _spActive = next;
+    if (!_spActive && _spCoolT){ clearTimeout(_spCoolT); _spCoolT = 0; }
+  }
+}
+document.addEventListener('visibilitychange', _syncSpActive);
+if (typeof IntersectionObserver !== 'undefined'){
+  new IntersectionObserver(es => { _spVis = es.some(e => e.isIntersecting); _syncSpActive(); }, { threshold: 0.01 }).observe(mc);
+}
+if (IS_GRID){
+  window.addEventListener('pointerenter', () => _markSpHot(2000), { passive: true });
+  window.addEventListener('pointerdown', () => _markSpHot(6000), { passive: true });
+  window.addEventListener('pointermove', () => _markSpHot(1200), { passive: true });
+  window.addEventListener('click', () => _markSpHot(8000), { passive: true });
+  window.addEventListener('message', e => { if (e.data?.type === 'cc:hot') _markSpHot(e.data.ms || 5000); });
+}
+function frame(now){
+  if (!_spActive) return;
+  if (IS_GRID && !busy && !app.classList.contains('recede') && !mCap.g.visible && now >= _spHotUntil){
+    if (now - _spLastR < 66){
+      if (!_spCoolT){
+        _spCoolT = setTimeout(() => { _spCoolT = 0; if (_spActive) requestAnimationFrame(frame); }, Math.max(16, 66 - (now - _spLastR)));
+      }
+      return;
+    }
+  }
+  _spLastR = now;
+  const realDt = Math.max(0, Math.min(0.05, (now - last)/1000)); last = now;
+  const dt = realDt * timeScale;
+  holoTime.value += realDt;
+  stickerHoloTime.value = holoTime.value;
+  for (const tw of [...tweens]){
+    tw.t += dt*1000; const k = Math.min(1, tw.t / tw.ms); tw.fn(tw.ease(k));
+    if (k >= 1){ tweens.delete(tw); tw.res(); }
+  }
+  ALL_FX.forEach(s => stepSystem(s, dt));
+  rayT += dt * (current === 5 ? 0.35 : 0.22);
+  rays.material.uniforms.t.value = rayT;
+  speedLines.material.uniforms.t.value = holoTime.value;
+  crackBeam.material.uniforms.t.value = holoTime.value;
+
+  const p = currentObj;
+  if (p && p.visible && !busy && !dragging && !window.__freeze){
+    bobT += realDt;
+    if (p.userData.isSticker){
+      if (Math.abs(spinVel) > 0.25){
+        p.rotation.y += spinVel * realDt;
+        spinVel *= Math.exp(-3.2 * realDt);
+      } else if (idleSpin){
+        // Smoothly glide back toward front-facing holographic rainbow tilt-rock showcase!
+        const tgtY = Math.round(p.rotation.y / (Math.PI * 2)) * (Math.PI * 2) + Math.sin(bobT * 1.45) * 0.50;
+        const tgtX = Math.cos(bobT * 1.05) * 0.16;
+        p.rotation.y += (tgtY - p.rotation.y) * Math.min(1, realDt * 4.2);
+        p.rotation.x += (tgtX - p.rotation.x) * Math.min(1, realDt * 4.2);
+        p.rotation.z = Math.sin(bobT * 0.85) * 0.04;
+      }
+    } else {
+      const targetIdle = idleSpin ? (p.userData.isTurntable ? 0.85 : 0.6) : 0;
+      spinVel += (targetIdle - spinVel) * Math.min(1, realDt*2.5);
+      p.rotation.y += spinVel * realDt;
+    }
+    p.position.y = PRIZE_Y + Math.sin(bobT*2)*0.05;
+  }
+  shake *= Math.pow(0.0008, realDt); punch *= Math.pow(0.002, realDt);
+  camera.position.set(camBase.x + (Math.random()-.5)*shake, camBase.y + (Math.random()-.5)*shake, camBase.z - punch);
+  if (!window.__norender){
+    renderMain();
+    // Freeze 3D machine canvas while receded behind blur -> zero wasted GPU + silky CSS blur transition!
+    if (!app.classList.contains('recede') || mCap.g.visible) stepMachine(realDt);
+  }
+  requestAnimationFrame(frame);
+}
+window.addEventListener('message', e => {
+  if (e.data?.type === 'cc:pull'){
+    const s = Math.max(1, Math.min(3, Number(e.data.stars) || 3));
+    const btn = starBtns[s - 1];
+    if (btn && !busy) btn.click();
+  }
+});
+requestAnimationFrame(frame);
+
+const QS = new URLSearchParams(location.search);
+if (QS.has('norender')) window.__norender = true;
+if (QS.get('xr') === '1') setXray(true, true);
+function warmupMainGpu(){
+  const wRing = new THREE.Mesh(RING_GEO, new THREE.ShaderMaterial({uniforms:{uCol:{value:new THREE.Color('#fff')},uInk:{value:INK_COL},uOp:{value:0},uTh:{value:0.08}},vertexShader:FX_POS_VERT,fragmentShader:RING_FRAG,transparent:true,depthWrite:false}));
+  const wBurst = new THREE.Mesh(FX_QUAD_GEO, new THREE.ShaderMaterial({uniforms:{uCol:{value:new THREE.Color('#fff')},uCore:{value:new THREE.Color('#fff')},uInk:{value:INK_COL},uHolo:{value:0},uSpikes:{value:12},uSeed:{value:0},uOuterR:{value:0.5},uInnerR:{value:0},uOp:{value:0}},vertexShader:FX_POS_VERT,fragmentShader:BURST_FRAG,transparent:true,depthWrite:false}));
+  const wWave = new THREE.Mesh(FX_QUAD_GEO, new THREE.ShaderMaterial({uniforms:{uCol:{value:new THREE.Color('#fff')},uCore:{value:new THREE.Color('#fff')},uInk:{value:INK_COL},uHolo:{value:0},uSeed:{value:0},uOp:{value:0},uTh:{value:0.1}},vertexShader:FX_POS_VERT,fragmentShader:WAVE_FRAG,transparent:true,depthWrite:false}));
+  const wSlash = new THREE.Mesh(FX_QUAD_GEO, new THREE.ShaderMaterial({uniforms:{uCol:{value:new THREE.Color('#fff')},uCore:{value:new THREE.Color('#fff')},uInk:{value:INK_COL},uHolo:{value:0},uSweep:{value:2},uThick:{value:0.1},uOp:{value:0}},vertexShader:FX_POS_VERT,fragmentShader:SLASH_FRAG,transparent:true,depthWrite:false}));
+  bgScene.add(wRing, wBurst, wWave); fxScene.add(wSlash);
+  const visStates = {};
+  for (const k in toyObjs){
+    const p = toyObjs[k];
+    visStates[k] = p.visible;
+    p.visible = true;
+    if (p.userData.tt) p.userData.tt.quad.visible = true;
+  }
+  capsule.visible = true;
+  renderer.compile(bgScene, camera);
+  renderer.compile(spriteScene, camera);
+  renderer.compile(fxScene, camera);
+  heroInk.render(heroScene, camera, {simple: false});
+  renderer.render(spriteScene, camera);
+  bgScene.remove(wRing, wBurst, wWave); fxScene.remove(wSlash);
+  wRing.material.dispose(); wBurst.material.dispose(); wWave.material.dispose(); wSlash.material.dispose();
+  capsule.visible = false;
+  for (const k in toyObjs){
+    const p = toyObjs[k];
+    p.visible = visStates[k];
+    if (p.userData.tt) p.userData.tt.quad.visible = false;
+  }
+  renderer.setRenderTarget(null);
+  renderer.setClearColor(0x000000, 0);
+  renderer.clear(true, true, false);
+  mainWasActive = false;
+}
+
+probeAvailableToys().then(async () => {
+  // Preload 1 turntable immediately so spriteScene shader warms cleanly, rest stream on-demand during capsule drops!
+  const firstTT = CATALOG.find(t => t.kind === 'tt' && availableIds.has(t.id));
+  if (firstTT) await ensureToyLoaded(firstTT);
+  if (!window.__norender) warmupMainGpu();
+  updateCollPill(false);
+  $('sub').textContent = '准备好扭了';
+  starsEl.classList.remove('locked');
+  window.__ready = 1;
+});
+
+function hideAllToys(){
+  for (const k in toyObjs){
+    const p = toyObjs[k];
+    p.visible = false;
+    if (p.userData.tt) p.userData.tt.quad.visible = false;
+  }
+}
+
+window.__catalog = CATALOG;
+window.__available = () => [...availableIds];
+window.__pull = (starN = 5) => pull(starN, starBtns[starN - 1]);
+window.__pullToy = (id, starN) => {
+  const t = toyById[id];
+  return pull(starN ?? t?.tier ?? 5, starBtns[(starN ?? t?.tier ?? 5) - 1], id);
+};
+if (probe) probe.state = () => {
+  const mat = (c) => { const u = (c.top ?? topMesh).material.uniforms; return [u.color.value.getHexString(), u.shade?.value.getHexString(), u.holo?.value] }
+  return {
+    stars: starMeshes.map((m) => [m.position.x, m.position.y, m.position.z, m.scale.x, m.userData.press ?? 0]),
+    dim: [getComputedStyle(dim).backgroundColor, getComputedStyle(dim).opacity],
+    mCap: [mCap.g.position.toArray(), mCap.g.rotation.toArray(), mCap.g.scale.x, mCap.g.visible, mat(mCap)],
+    capsule: [capsule.position.toArray(), capsule.rotation.toArray(), capsule.scale.x, mat(capsule)],
+    camera: [camera.position.toArray(), camera.rotation.toArray()],
+    timeScale,
+  }
+};
+window.__starXY = n => { machine.updateMatrixWorld(); const p = new THREE.Vector3(); starMeshes[n-1].getWorldPosition(p); p.project(mCam); const r = mc.getBoundingClientRect(); return [r.left + (p.x+1)/2*r.width, r.top + (1-p.y)/2*r.height]; };
+window.__again = () => $('again').click();
+window.__clearFx = () => {
+  ALL_FX.forEach(s => { s.ps.length = 0; s.mesh.count = 0; });
+  for (const rec of [...activeFxMeshes]) {
+    activeFxMeshes.delete(rec);
+    rec.parent.remove(rec.mesh); rec.mat.dispose();
+  }
+  speedLines.material.uniforms.a.value = 0;
+  crackBeam.material.uniforms.a.value = 0;
+  impactMesh.material.uniforms.a.value = 0;
+};
+window.__showToy = async (id, rotY = -0.18) => {
+  const toy = toyById[id];
+  if (!toy) return;
+  hideAllToys();
+  capsule.visible = false;
+  window.__clearFx();
+  const p = await ensureToyLoaded(toy);
+  const n = toy.tier;
+  const pre = preOpenProfile();
+  timeScale = pre.timeScale;
+  current = n; currentToy = toy; currentObj = p;
+  const T = TIERS[n];
+  heroInk.opacity = 1;
+  app.classList.add('recede');
+  dim.style.backgroundColor = T.dimCol;
+  dim.style.opacity = T.dim;
+  if (n >= 3) rayIn(n, n === 5 ? 0.85 : n === 4 ? 0.6 : 0.42, 1);
+  else rays.material.uniforms.a.value = 0;
+  if (n >= 4) speedIn(n, n === 5 ? 0.34 : 0.24, 1);
+  p.visible = true; p.scale.setScalar(1); p.position.set(0, PRIZE_Y, 0); p.rotation.set(0, rotY, 0);
+  applyTag(T);
+  $('rNew').classList.remove('show');
+  $('rName').textContent = toy.name; $('rLine').hidden = true; $('rLine').textContent = '';
+  result.classList.add('show');
+};
+window.__showPrize = (n, rotY = -0.18) => {
+  const match = CATALOG.find(t => t.tier === n && availableIds.has(t.id));
+  return match ? window.__showToy(match.id, rotY) : null;
+};
+window.__showCapsule = (n = 5, explodeDemo = false) => {
+  hideAllToys();
+  result.classList.remove('show');
+  window.__clearFx();
+  current = n;
+  const T = TIERS[n];
+  styleCapsule(T);
+  app.classList.add('recede');
+  dim.style.backgroundColor = T.dimCol;
+  dim.style.opacity = T.dim;
+  rayIn(n, n === 5 ? 0.72 : n === 4 ? 0.55 : n === 3 ? 0.38 : 0.22, 1);
+  capsule.visible = true; capsule.position.set(0, 0, 0); capsule.scale.setScalar(CAPS);
+  if (explodeDemo) {
+    topMesh.material.uniforms.partId.value = 10;
+    botMesh.material.uniforms.partId.value = 11;
+    topPivot.position.set(0.24, 0.38, 0); topPivot.rotation.z = 0.32;
+    botPivot.position.set(-0.18, -0.22, 0); botPivot.rotation.z = -0.20;
+    const isHolo = T.cap === 'holo';
+    if (n >= 3) speedIn(n, n === 5 ? 0.92 : n === 4 ? 0.75 : 0.50, 1);
+    spawnAnimeBurst({color: T.main, core: T.core, holo: isHolo, spikes: 10 + n * 2, maxScale: 1.8 + n * 0.7, dur: 1800});
+    if (n >= 4) spawnAnimeBurst({color: isHolo ? '#eef4ff' : '#ffbe55', core: '#ffffff', holo: isHolo, spikes: 13, maxScale: 1.6 + n * 0.5, dur: 1500, rot: 0.45});
+    if (n >= 2) spawnSlashArc({color: T.main, core: '#ffffff', holo: isHolo, radius: 1.0, sweep: 2.5, thick: 0.16, rot0: 0.35, spin: 3.5, expand: 2.2, dur: 1600});
+    if (n >= 4) spawnSlashArc({color: isHolo ? '#a6e4ff' : '#ffbe55', core: '#ffffff', holo: isHolo, radius: 0.95, sweep: 2.3, thick: 0.14, rot0: 3.3, spin: -3.2, expand: 2.0, dur: 1600});
+    spawnShockWave({color: T.main, core: T.core, holo: isHolo, maxScale: 3.5 + n * 1.1, dur: 1800, thick: 0.11});
+    ring(T.main, 0, 2.5 + n * 0.8, 1800, {thick: 0.09});
+    burst(smokeSys, 14 + n * 7, {speed: 3.2 + n * 0.8, colors: T.smoke, up: 0.3, life: 2.2, g: 0.2, size: 0.95 + n * 0.14, drag: 0.90, ringR: 0.4, zSpread: 0.6});
+    burst(streakSys, 18 + n * 14, {speed: 7.2 + n * 1.6, colors: T.fx, up: 0, life: 1.4, g: 0, size: 1.0 + n * 0.12, drag: 0.93, zSpread: 0.7});
+    burst(kiraSys, 8 + n * 7, {speed: 4.0 + n * 0.8, colors: T.fx, up: 0.4, life: 2.2, g: -0.6, size: 1.0 + n * 0.09, drag: 0.94});
+    if (n >= 2) burst(confetti, 22 * n, {speed: 6.2, colors: T.fx, g: -2});
+  }
+};
+window.__showFissure = (n = 5, thick = 0.92) => {
+  hideAllToys();
+  result.classList.remove('show');
+  window.__clearFx();
+  current = n;
+  const T = TIERS[n];
+  styleCapsule(T);
+  app.classList.add('recede');
+  dim.style.backgroundColor = T.dimCol;
+  dim.style.opacity = T.dim;
+  rayIn(n, n === 5 ? 0.45 : 0.30, 1);
+  speedIn(n, n === 5 ? 0.78 : 0.55, 1);
+  capsule.visible = true; capsule.position.set(0, 0, 0); capsule.scale.setScalar(CAPS * 0.82);
+  topMesh.material.uniforms.partId.value = 10; botMesh.material.uniforms.partId.value = 11;
+  topPivot.position.set(0, 0.15, 0); topPivot.rotation.z = 0.14;
+  const cu = crackBeam.material.uniforms;
+  cu.holo.value = T.cap === 'holo' ? 1 : 0; cu.col.value.set(T.main); cu.thick.value = thick; cu.a.value = 1;
+};
+window.__showTrayBall = (n = 5) => {
+  capColor(mCap, TIERS[n].cap, TIERS[n].capShade);
+  mCap.g.visible = true;
+  mCap.g.position.set(0, TRAY_Y, 0.9);
+  mCap.g.rotation.set(0.1, 0, 0.15);
+  mCap.g.scale.setScalar(1);
+};
+window.__paint = n => { hoverN = n; paint(n); };
+window.__setXray = (on, instant = true) => setXray(!!on, instant);
+window.__showChuteDrop = (n = 5, t = 0.62) => {
+  setXray(true, true);
+  capColor(mCap, TIERS[n].cap, TIERS[n].capShade);
+  mCap.g.visible = true;
+  mCap.g.position.set(0, -0.58 + (-1.04 - (-0.58)) * t, 0.04 + (0.66 - 0.04) * t);
+  mCap.g.rotation.set(t * 4.5, 0, 0.25);
+  mCap.g.scale.setScalar(0.84 + 0.14 * t);
+};
+window.__setMachineRot = (ry = BASE_YAW, rx = 0) => {
+  machine.rotation.set(rx, ry, 0);
+  machineOverlay.rotation.copy(machine.rotation);
+  floorShadow.rotation.z = -ry * 0.55;
+};
+
+
+let seqPrize = 0;
+window.__starPullPlay = async (data) => {
+  try {
+    if (![1, 3, 5].includes(data.tier)) throw new Error(`档位不对：${data.tier}`)
+    while (busy) await wait(80);
+    const id = `lulu-${++seqPrize}`;
+    const toy = { id, tier: data.tier, name: data.name, line: data.line, kind: 'photo', size: 2.0, url: data.url, isNew: data.isNew, actions: data.actions };
+    toyById[id] = toy; CATALOG[0] = toy;
+    ownedBase = data.owned; ownTotal = data.total;
+    collected.clear();
+    ownedAfter = data.owned; ownedBase = ownedBefore(data.owned, data.isNew);
+    await ensureToyLoaded(toy);
+    availableIds.clear(); availableIds.add(id);
+    updateCollPill(false);
+    await pull(data.stars, null, id);
+  } catch (error) {
+    busy = false;
+    window.parent.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) }, window.location.origin);
+  }
+};
+const sendError = (message) => window.parent.postMessage({ type: 'error', message }, window.location.origin);
+window.addEventListener('error', (event) => sendError(event.message));
+window.addEventListener('unhandledrejection', (event) => sendError(event.reason instanceof Error ? event.reason.message : String(event.reason)));
+renderer.domElement.addEventListener('webglcontextlost', () => sendError('画面上下文丢了'));
+mRenderer.domElement.addEventListener('webglcontextlost', () => sendError('画面上下文丢了'));
+window.addEventListener('message', (event) => {
+  if (event.source !== window.parent || event.origin !== window.location.origin) return;
+  if (event.data?.type === 'play') { canPayNow = event.data.canPay !== false; if (event.data.price !== undefined) againPrice = event.data.price; void window.__starPullPlay(event.data); }
+  if (event.data?.type === 'init') { ownedBase = event.data.owned; ownTotal = event.data.total; againPrice = event.data.price ?? 10; canPayNow = event.data.canPay !== false; updateCollPill(false); }
+  if (event.data?.type === 'update') { canPayNow = event.data.canPay !== false; if (event.data.price !== undefined) againPrice = event.data.price; syncAgain(); }
+  if (event.data?.type === 'reset') { void clearPrize(); }
+});
+
+</script>
+</body>

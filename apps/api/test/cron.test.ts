@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { nextCronRun, parseCron } from '../src/cron.js'
 
@@ -54,13 +54,38 @@ describe('next run', () => {
   })
 })
 
-describe('bounded search', () => {
-  afterEach(() => vi.restoreAllMocks())
+describe('compatibility with stored expressions', () => {
+  it('rejects extended and six-field syntax the old parser never accepted', () => {
+    expect(() => parseCron('H * * * *')).toThrow(/cron/)
+    expect(() => parseCron('0 9 L * *')).toThrow(/cron/)
+    expect(() => parseCron('0 9 31 2 ?')).toThrow(/cron/)
+    expect(() => parseCron('0 0 9 * * *')).toThrow(/cron/)
+  })
 
-  it('does not walk every minute for an expression that never matches', () => {
-    const spy = vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+  it('a born-unreachable day still fires on a matching weekday', () => {
+    const next = nextCronRun(parseCron('0 9 31 2 1'), 'Asia/Shanghai', at('2026-01-01T00:00:00Z'))
+    expect(new Date(next!).toISOString()).toBe('2026-02-02T01:00:00.000Z')
+  })
+
+  it('applies a step without a range from the field minimum', () => {
+    const spec = parseCron('5/15 9 * * *')
+    expect([...spec.minute].sort((a, b) => a - b)).toEqual([5, 20, 35, 50])
+    expect(new Date(nextCronRun(spec, 'Asia/Shanghai', at('2026-01-01T00:00:00Z'))!).toISOString()).toBe('2026-01-01T01:05:00.000Z')
+  })
+
+  it('a star step in day-of-month still means weekday-only matching', () => {
+    const spec = parseCron('0 9 */2 * 1')
+    expect(spec.domStar).toBe(true)
+    const next = nextCronRun(spec, 'Asia/Shanghai', at('2026-01-04T00:00:00Z'))
+    expect(new Date(next!).toISOString()).toBe('2026-01-05T01:00:00.000Z')
+  })
+})
+
+describe('bounded search', () => {
+  it('answers an expression that never matches without scanning forever', () => {
+    const started = performance.now()
     const next = nextCronRun(parseCron('0 9 31 2 *'), 'Asia/Shanghai', at('2026-01-01T00:00:00Z'))
     expect(next).toBeNull()
-    expect(spy.mock.calls.length).toBeLessThan(10_000)
+    expect(performance.now() - started).toBeLessThan(100)
   })
 })

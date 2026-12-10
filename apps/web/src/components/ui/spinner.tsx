@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils"
-import { LoaderCircle, type IconProps } from '@/components/icons'
+import { LoaderCircle, type IconProps } from '@/components/icons-core'
 
 function Spinner({ className, ...props }: IconProps) {
   return (

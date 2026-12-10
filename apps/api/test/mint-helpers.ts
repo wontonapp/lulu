@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { constants, existsSync } from 'node:fs'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -8,6 +9,9 @@ import { promisify } from 'node:util'
 import { expect } from 'vitest'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
+import { Db } from '../src/db.js'
+import { Defaults } from '../src/gen/defaults.js'
+import { MintMedia } from '../src/gen/media.js'
 import type { MintPipeline } from '../src/mint/pipeline.js'
 import type { MintAction } from '../src/mint/constants.js'
 import type { MintFile } from '../src/mint/types.js'
@@ -20,6 +24,89 @@ import { findingOf, toReport, type AuditFinding } from '../src/mint/audit-levels
 
 export const apps: BuiltApp[] = []
 export const dirs: string[] = []
+
+/** Guards against stale templates after the fixture writer changes shape. */
+const FIXTURE_FORMAT = 7
+
+/**
+ * A DB already holding this exact fixture roster. Every case used to import
+ * the material into its own DB; now the first case after a change builds one
+ * and the rest copy it. The signature covers ids, names, prices and flags.
+ */
+let schemaSignature: Promise<string> | undefined
+
+/**
+ * Cached templates carry a user_version that makes Db skip every ensure_*
+ * migration, so the cache key has to cover the migration sources, not only
+ * the fixture rows.
+ */
+function schemaStamp(): Promise<string> {
+  schemaSignature ??= (async () => {
+    const files = [path.join(import.meta.dirname, '../src/db.ts')]
+    for (const name of await readdir(path.join(import.meta.dirname, '../src'), { recursive: true })) {
+      if (name.endsWith('schema.ts')) files.push(path.join(import.meta.dirname, '../src', name))
+    }
+    const hash = createHash('sha256')
+    for (const file of files.sort()) hash.update(await readFile(file))
+    return hash.digest('hex')
+  })()
+  return schemaSignature
+}
+
+async function templateDb(signature: string, defaultsDir: string, potionsDir: string): Promise<string> {
+  signature = `${await schemaStamp()}-${signature}`
+  const cache = process.env.ZING_TEST_CACHE
+  if (cache === undefined) throw new Error('ZING_TEST_CACHE missing (global setup did not run)')
+  const dir = path.join(cache, 'dbtemplates', signature)
+  const file = path.join(dir, 'test.db')
+  const ready = path.join(dir, 'ready')
+  if (existsSync(ready)) return file
+  await mkdir(path.dirname(dir), { recursive: true })
+  const lock = `${dir}.lock`
+  const deadline = Date.now() + 120_000
+  while (!existsSync(ready)) {
+    try {
+      await mkdir(lock)
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (Date.now() > deadline) await rm(lock, { recursive: true, force: true })
+      else {
+        const { promise, resolve } = Promise.withResolvers<void>()
+        setTimeout(resolve, 25)
+        await promise
+      }
+    }
+  }
+  if (existsSync(ready)) return file
+  const tmp = `${dir}.build-${randomUUID()}`
+  const db = new Db(path.join(tmp, 'test.db'))
+  let published = false
+  try {
+    const media = new MintMedia(db, path.join(tmp, 'mint'), 'ffmpeg', path.join(cache, 'derived'))
+    await media.init()
+    await new Defaults(db, media, { characters: defaultsDir, potions: potionsDir }, signature).ensure()
+    // A crash can leave a half-published tree; it has no ready file yet.
+    await rm(dir, { recursive: true, force: true })
+    await rename(tmp, dir)
+    // Rows were written under the build path; the published tree has another.
+    db.raw.prepare('UPDATE gen_files SET path = ? || substr(path, ?) WHERE path LIKE ?').run(dir, tmp.length + 1, `${tmp}/%`)
+    // Copies of a compact file are cheaper than copies of a loose one.
+    db.raw.exec('VACUUM')
+    // Copies take only test.db, so the WAL has to be empty before the marker.
+    db.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    await writeFile(ready, '')
+    published = true
+  } catch (error) {
+    await rm(lock, { recursive: true, force: true })
+    throw error
+  } finally {
+    db.close()
+    if (!published) await rm(tmp, { recursive: true, force: true })
+  }
+  await rm(lock, { recursive: true, force: true })
+  return file
+}
 
 export interface Clock {
   now(): number
@@ -88,15 +175,27 @@ export async function harness(
   dirs.push(dir)
   const passwordFile = path.join(dir, 'admin-password')
   await writeFile(passwordFile, 'admin-password-1')
-  const built = await buildApp({
+  const defaultsDir = extra.config?.defaultsDir ?? extra.defaultsDir ?? path.join(dir, 'defaults')
+  const potionsDir = extra.config?.defaultPotionsDir ?? extra.potionsDir ?? path.join(dir, 'potions')
+  // Without a fixture no case wants the 186 MB real roster; empty dirs scan instantly.
+  await mkdir(defaultsDir, { recursive: true })
+  await mkdir(potionsDir, { recursive: true })
+  const signature = await materialSignature([defaultsDir, potionsDir])
+  const template = await templateDb(signature, defaultsDir, potionsDir)
+  const previousTemplate = process.env.ZING_TEST_DB_TEMPLATE
+  if (template !== undefined) process.env.ZING_TEST_DB_TEMPLATE = template
+  let built: BuiltApp
+  try {
+    built = await buildApp({
     config: {
       dataDir: path.join(dir, 'data'),
       storageRoot: path.join(dir, 'storage'),
       artifactsDir: path.join(dir, 'artifacts'),
       dbPath: path.join(dir, 'test.db'),
       mintMediaDir: path.join(dir, 'mint'),
-      defaultsDir: extra.defaultsDir ?? path.join(dir, 'defaults'),
-      defaultPotionsDir: extra.potionsDir ?? path.join(dir, 'potions'),
+      defaultsDir,
+      defaultPotionsDir: potionsDir,
+      ...(signature === undefined ? {} : { defaultsSignature: signature }),
       sessionSecret: 'test-session-secret',
       previewSecret: 'test-preview-secret',
       apiKey: 'test-ops-key',
@@ -129,7 +228,11 @@ export async function harness(
         }
       : {}),
     logger: false,
-  })
+    })
+  } finally {
+    if (previousTemplate === undefined) delete process.env.ZING_TEST_DB_TEMPLATE
+    else process.env.ZING_TEST_DB_TEMPLATE = previousTemplate
+  }
   await built.app.ready()
   apps.push(built)
   return built
@@ -150,6 +253,17 @@ export async function admin(built: BuiltApp): Promise<string> {
   return login(built, 'admin', 'admin-password-1')
 }
 
+/** The signup bonus is covered by its own tests; older fixtures start from zero. */
+function clearSignupBonus(built: BuiltApp, username: string): void {
+  const row = built.db.userByUsername(username)
+  if (!row) return
+  const tx = randomUUID()
+  const at = Date.now()
+  built.db.raw
+    .prepare("INSERT INTO credit_entries (tx_id, account_id, delta, reason, ref, created_at) VALUES (?, ?, -10, 'signup_bonus', 'signup-bonus', ?), (?, 'issuance', 10, 'signup_bonus', 'signup-bonus', ?)")
+    .run(tx, `user:${row.id}`, at, tx, at)
+}
+
 export async function user(built: BuiltApp, adminCookie: string, username: string): Promise<string> {
   const created = await built.app.inject({
     method: 'POST',
@@ -158,6 +272,7 @@ export async function user(built: BuiltApp, adminCookie: string, username: strin
     payload: { username, password: 'password-123', displayName: username },
   })
   expect(created.statusCode, created.body).toBe(201)
+  clearSignupBonus(built, username)
   return login(built, username)
 }
 
@@ -166,8 +281,10 @@ let signups = 0
 /** A fresh ordinary account; kept under the old name where tests used it as a second user. */
 export async function guest(built: BuiltApp): Promise<string> {
   signups += 1
-  const response = await built.app.inject({ method: 'POST', url: '/api/auth/register', payload: { username: `guest${signups}`, password: 'password-123' } })
+  const username = `guest${signups}`
+  const response = await built.app.inject({ method: 'POST', url: '/api/auth/register', payload: { username, password: 'password-123' } })
   expect(response.statusCode, response.body).toBe(201)
+  clearSignupBonus(built, username)
   return cookieOf(response.headers['set-cookie'])
 }
 
@@ -197,7 +314,7 @@ export async function boundBalance(built: BuiltApp, userId: string): Promise<num
 
 export function call(
   built: BuiltApp,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   url: string,
   cookie: string,
   payload?: Record<string, unknown>,
@@ -338,17 +455,33 @@ export class FakeImage implements ImageBackend {
     }
   }
 }
-export async function makeClip(dir: string): Promise<string> {
-  const file = path.join(dir, `clip-${randomUUID()}.mp4`)
-  await promisify(execFile)('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=gray:s=64x64:d=4', '-pix_fmt', 'yuv420p', '-an', file])
+/**
+ * Same bytes every call, so the suite-wide cache generated by global setup is
+ * copied instead of re-encoded. Without it (single-file runs) we generate.
+ */
+async function fixtureClip(dir: string, name: string, args: string[]): Promise<string> {
+  const file = path.join(dir, `${name}-${randomUUID()}.mp4`)
+  const shared = process.env.ZING_TEST_CLIP_DIR === undefined ? '' : path.join(process.env.ZING_TEST_CLIP_DIR, `${name}.mp4`)
+  if (shared !== '' && existsSync(shared)) {
+    await copyFile(shared, file, constants.COPYFILE_FICLONE)
+    return file
+  }
+  await promisify(execFile)('ffmpeg', [...args, file])
+  if (shared !== '') {
+    const temp = `${shared}.${randomUUID()}`
+    await copyFile(file, temp)
+    await rename(temp, shared).catch(() => rm(temp, { force: true }))
+  }
   return file
 }
 
+export function makeClip(dir: string): Promise<string> {
+  return fixtureClip(dir, 'gray', ['-y', '-f', 'lavfi', '-i', 'color=c=gray:s=64x64:d=4', '-pix_fmt', 'yuv420p', '-an'])
+}
+
 /** Four seconds of grey picture with a 440 Hz tone, like a voiced model clip. */
-export async function makeAudioClip(dir: string): Promise<string> {
-  const file = path.join(dir, `voiced-${randomUUID()}.mp4`)
-  await promisify(execFile)('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=gray:s=64x64:d=4', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', file])
-  return file
+export function makeAudioClip(dir: string): Promise<string> {
+  return fixtureClip(dir, 'voiced', ['-y', '-f', 'lavfi', '-i', 'color=c=gray:s=64x64:d=4', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest'])
 }
 
 export interface FakeAgent extends MintAgentModel {
@@ -371,12 +504,11 @@ export interface FakeAgent extends MintAgentModel {
   /** What each clip audit was told and what it saw. */
   judgeCalls: { hasTail?: boolean; hasNose?: boolean; shares: number[] }[]
   imageMimes: string[]
+  collatedInputs: CollateInput[]
+  moderatedInputs: Parameters<MintAgentModel['moderate']>[0][]
   /** Photo looks the vision call returned, in call order. */
   photoCalls: number
   turnaroundMimes: { portrait: string; image: string }[]
-  /** Answers for the two duplicate checks. */
-  similarText: boolean
-  similarPortrait: boolean
   turnaroundIssues: string[][]
   turnaroundNoses: (boolean | undefined)[]
   /** Owner each model call claimed; `ops` means the caller forgot to pass one. */
@@ -387,8 +519,8 @@ export interface FakeAgent extends MintAgentModel {
 }
 
 /** One fake audit answer shaped like the real structured verdict. */
-function voteOf(findings: AuditFinding[], hasTail: boolean, hasNose: boolean): AuditResult {
-  const reports = findings.map((finding) => toReport(finding, hasTail, hasNose))
+function voteOf(findings: AuditFinding[], hasTail: boolean, hasNose: boolean, allowBody = false): AuditResult {
+  const reports = findings.map((finding) => toReport(finding, hasTail, hasNose, allowBody))
   return {
     issues: findings.filter((_finding, index) => reports[index]!.level === 'block').map((finding) => finding.detail),
     warnings: reports.filter((report) => report.level === 'warn').map((report) => report.text),
@@ -412,14 +544,14 @@ export function fakeAgent(options: { needsImage?: boolean; badDesign?: boolean; 
     judgeIssues: issues,
     imageIssues: portraitIssues,
     generates: 0,
-    similarText: false,
-    similarPortrait: false,
     portraitIssues,
     imageFindings: [],
     photoCalls: 0,
     judgeFindings: [],
     judgeCalls: [],
     imageMimes: [],
+    collatedInputs: [] as CollateInput[],
+    moderatedInputs: [] as Parameters<MintAgentModel['moderate']>[0][],
     turnaroundMimes: [],
     turnaroundIssues,
     turnaroundNoses,
@@ -430,6 +562,8 @@ export function fakeAgent(options: { needsImage?: boolean; badDesign?: boolean; 
     },
     async collate(input: CollateInput): Promise<Collated> {
       state.note(input.usage.userId)
+      state.collatedInputs.push(input)
+      const note = typeof input.request.signatureNote === 'string' ? input.request.signatureNote.trim() : ''
       const given = Array.isArray(input.request.actions) ? (input.request.actions as { name: string; motion?: string; durationSec: number }[]) : []
       const actions =
         input.kind === 'character'
@@ -445,14 +579,15 @@ export function fakeAgent(options: { needsImage?: boolean; badDesign?: boolean; 
         description: typeof input.request.description === 'string' ? input.request.description : '',
         actions: options.badDesign ? [] : actions,
         appearance: { animal: options.animal ?? 'fox', colors: ['grey fur'], accessories: [] },
-        signature: input.kind === 'character' ? { name: '歪头', durationSec: 3, motion: 'The character tilts its head to one side.' } : undefined,
+        signature: input.kind === 'character' ? { name: note === '' ? '歪头' : note.replace(/\s+/g, '').slice(0, 6), durationSec: 3, motion: 'The character tilts its head to one side.' } : undefined,
         needsImage: input.kind === 'character' || options.needsImage === true,
         imageReason: '要换外观',
-        summary: `我要做的变身是：${actions.map((action) => action.name).join('、') || '新角色'}${input.kind === 'character' ? '；特有动作：歪头（3 秒）' : ''}（${actions.reduce((sum, action) => sum + action.durationSec, 0)} 秒）`,
+        summary: `我要做的变身是：${actions.map((action) => action.name).join('、') || '新角色'}${input.kind === 'character' ? `；专属动作：${note === '' ? '歪头' : note}（3 秒）` : ''}（${actions.reduce((sum, action) => sum + action.durationSec, 0)} 秒）`,
       }
     },
     async moderate(input): Promise<Verdict> {
       state.note(input.usage.userId)
+      state.moderatedInputs.push(input)
       return { ok: true, issues: [] }
     },
     async inspectPhoto(input): Promise<PhotoLook> {
@@ -472,7 +607,7 @@ export function fakeAgent(options: { needsImage?: boolean; badDesign?: boolean; 
       }
       const findings = state.judgeFindings.shift() ?? (issues.shift() ?? []).map(findingOf)
       state.judgeCalls.push({ hasTail: input.hasTail, hasNose: input.hasNose, shares: input.shares })
-      return voteOf(findings, input.hasTail === true, input.hasNose === true)
+      return voteOf(findings, input.hasTail === true, input.hasNose === true, input.allowBody === true)
     },
     async judgeImage(input): Promise<AuditResult> {
       state.note(input.usage.userId)
@@ -480,22 +615,14 @@ export function fakeAgent(options: { needsImage?: boolean; badDesign?: boolean; 
       state.images.push(input.image)
       state.imageMimes.push(input.mime)
       const findings = state.imageFindings.shift() ?? (portraitIssues.shift() ?? []).map(findingOf)
-      return voteOf(findings, input.hasTail === true, input.hasNose === true)
-    },
-    async sameDesign(input): Promise<boolean> {
-      state.note(input.usage.userId)
-      return state.similarText
-    },
-    async samePortrait(input): Promise<boolean> {
-      state.note(input.usage.userId)
-      return state.similarPortrait
+      return voteOf(findings, input.hasTail === true, input.hasNose === true, input.allowBody === true)
     },
     async judgeTurnaround(input): Promise<AuditResult> {
       state.note(input.usage.userId)
       state.turnaroundNoses.push(input.nose)
       state.turnaroundMimes.push({ portrait: input.portraitMime, image: input.imageMime })
       const findings = (state.turnaroundIssues.shift() ?? []).map(findingOf)
-      return voteOf(findings, input.tail, input.nose === true)
+      return voteOf(findings, input.tail, input.nose === true, input.allowBody === true)
     },
   }
   return state
@@ -518,7 +645,7 @@ export async function mintItem(
   built: BuiltApp,
   cookie: string,
   kind: 'character' | 'transform',
-  options: { basePetId?: string; name?: string; actions?: MintAction[]; price?: number; operator?: string } = {},
+  options: { basePetId?: string; name?: string; actions?: MintAction[]; authorPrice?: number; operator?: string } = {},
 ): Promise<{ itemId: string; petId?: string }> {
   const name = options.name ?? `${kind === 'character' ? '团子' : '跃起'}${mintNames++}`
   const request = {
@@ -526,14 +653,15 @@ export async function mintItem(
     description: '测试用',
     actions: options.actions ?? (kind === 'transform' ? [{ name: 'jump', durationSec: 3 }] : []),
   }
-  const opened = await call(built, 'POST', '/api/mint/orders', cookie, {
+  const opened = await call(built, "POST", "/api/mint/orders", cookie, {
+
     kind,
     request,
     ...(options.basePetId ? { basePetId: options.basePetId } : {}),
   })
   expect(opened.statusCode, opened.body).toBe(201)
   const order = opened.json().order as Record<string, unknown>
-  const generated = await call(built, 'POST', `/api/mint/orders/${order.id}/drafts`, cookie)
+  const generated = await call(built, "POST", `/api/mint/orders/${order.id}/drafts`, cookie)
   expect(generated.statusCode, generated.body).toBe(202)
   let draftId = generated.json().draftId as string | undefined
   if (!draftId) {
@@ -546,21 +674,22 @@ export async function mintItem(
     const detail = (await call(built, 'GET', `/api/mint/orders/${order.id}`, cookie)).json().order as { drafts?: { id: string }[] }
     draftId = detail.drafts![0]!.id
   }
+  expect(await built.genScheduler.drain(15_000)).toBe(true)
   const confirmed = await call(built, 'POST', `/api/mint/orders/${order.id}/confirm`, cookie, { draftId, name })
   expect(confirmed.statusCode, confirmed.body).toBe(200)
   const item = confirmed.json().item as Record<string, unknown>
-  if (options.price !== undefined) {
-    const listed = await call(built, 'POST', `/api/mint/items/${item.id}/list`, options.operator ?? cookie, { price: options.price })
+  if (options.authorPrice !== undefined) {
+    const listed = await call(built, 'POST', `/api/mint/items/${item.id}/list`, options.operator ?? cookie, { authorPrice: options.authorPrice })
     expect(listed.statusCode, listed.body).toBe(200)
   }
-  const pets = await call(built, 'GET', '/api/mint/pets', cookie)
+  const pets = await call(built, "GET", "/api/mint/pets", cookie)
   const pet = ((pets.json().pets as Record<string, unknown>[]) ?? [])[0]
   return { itemId: item.id as string, ...(kind === 'character' && pet ? { petId: pet.id as string } : {}) }
 }
 
 export async function cleanup(): Promise<void> {
   for (const built of apps.splice(0)) await built.app.close().catch(() => undefined)
-  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
 }
 
 interface FixtureRole {
@@ -598,6 +727,32 @@ function roleIndex(roles: FixtureRole[]): Record<string, unknown> {
         ...(role.price === undefined ? {} : { price: role.price }),
       })),
   }
+}
+
+/** Content signature; an edit made after the fixture was written changes it. */
+async function materialSignature(dirs: string[]): Promise<string> {
+  const digest = createHash('sha256').update(`${FIXTURE_FORMAT}\0`)
+  const walk = async (dir: string, rel: string): Promise<void> => {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      digest.update(`${rel}:missing\0`)
+      return
+    }
+    for (const entry of entries.sort((left, right) => (left.name < right.name ? -1 : 1))) {
+      const file = path.join(dir, entry.name)
+      if (entry.isDirectory()) await walk(file, `${rel}${entry.name}/`)
+      else if (entry.isSymbolicLink()) digest.update(`${rel}${entry.name}:link:${await readlink(file).catch(() => '')}\0`)
+      else {
+        digest.update(`${rel}${entry.name}:`)
+        digest.update(await readFile(file).catch(() => Buffer.from('?')))
+        digest.update('\0')
+      }
+    }
+  }
+  for (const dir of dirs) await walk(dir, '')
+  return digest.digest('hex')
 }
 
 /** Writes a default-character material directory; returns the root. */

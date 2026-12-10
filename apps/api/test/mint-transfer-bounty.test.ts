@@ -1,3 +1,8 @@
+import { randomUUID } from 'node:crypto'
+import os from 'node:os'
+import { writeFile } from 'node:fs/promises'
+import path from 'node:path'
+
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { admin, balance, call, cleanup, clock, errorCode, grant, guest, harness, login, mintItem, pipelineDouble, user, userIdOf } from './mint-helpers.js'
@@ -14,7 +19,7 @@ async function setup(): Promise<{
   carol: string
   carolId: string
 }> {
-  const built = await harness({ pipeline: pipelineDouble().pipeline })
+  const built = await harness({ pipeline: pipelineDouble().pipeline, config: { dataDir: path.join(os.tmpdir(), `atelier-bounty-${randomUUID()}`) } })
   const adminCookie = await admin(built)
   const alice = await user(built, adminCookie, 'alice')
   const bob = await user(built, adminCookie, 'bob')
@@ -29,7 +34,7 @@ async function setup(): Promise<{
 describe('operator transfer', () => {
   it('sells the rights, burns the fee and keeps creator and copies', async () => {
     const { built, alice, aliceId, bob, bobId } = await setup()
-    const { itemId } = await mintItem(built, alice, 'character', { price: 3 })
+    const { itemId } = await mintItem(built, alice, 'character', { authorPrice: 3 })
     const sellerBefore = await balance(built, aliceId)
     const buyerBefore = await balance(built, bobId)
     const burnBefore = built.mint.credits.balance('burn')
@@ -52,7 +57,7 @@ describe('operator transfer', () => {
 
   it('carries the remaining copies with the rights, even when sold out', async () => {
     const { built, alice, bob } = await setup()
-    const { itemId } = await mintItem(built, alice, 'character', { price: 2 })
+    const { itemId } = await mintItem(built, alice, 'character', { authorPrice: 2 })
     for (let index = 0; index < 9; index += 1) {
       const bought = await call(built, 'POST', `/api/mint/items/${itemId}/buy`, bob)
       expect(bought.statusCode, bought.body).toBe(201)
@@ -87,55 +92,74 @@ describe('operator transfer', () => {
   })
 })
 
+async function deliverWithFile(built: Awaited<ReturnType<typeof setup>>['built'], bountyId: string, cookie: string, userId: string, ref: string) {
+  const taskId = `t-${ref}`
+  built.db.createTask({ id: taskId, userId, title: ref, prompt: ref, status: 'done' })
+  const file = path.join(built.config.storageRoot, `${ref}.txt`)
+  await writeFile(file, ref)
+  built.db.addDeliverable({ id: `d-${ref}`, taskId, path: file, name: `${ref}.txt`, size: ref.length, mime: 'text/plain' })
+  return call(built, 'POST', `/api/bounties/${bountyId}/deliveries`, cookie, { items: [{ kind: 'file', ref: `deliverable:d-${ref}` }] })
+}
+
 describe('bounties', () => {
   it('holds, pays on acceptance and zeroes escrow', async () => {
-    const { built, alice, aliceId, bob, bobId } = await setup()
+    const { built, alice, aliceId, bob, bobId, carol } = await setup()
     const bobBefore = await balance(built, bobId)
-    const created = await call(built, 'POST', '/api/mint/bounties', alice, { title: '画一只猫', credits: 10 })
+    const created = await call(built, 'POST', '/api/bounties', alice, { title: '画一只猫', description: 'x', reward: 10 })
     expect(created.statusCode, created.body).toBe(201)
     const bountyId = (created.json().bounty as Record<string, unknown>).id as string
     expect(await balance(built, aliceId)).toBe(90)
 
-    expect((await call(built, 'POST', `/api/mint/bounties/${bountyId}/take`, bob)).statusCode).toBe(200)
-    expect((await call(built, 'POST', `/api/mint/bounties/${bountyId}/deliver`, bob, { deliverableRef: 'ZING-C-000001' })).statusCode).toBe(200)
-    const paid = await call(built, 'POST', `/api/mint/bounties/${bountyId}/accept`, alice)
+    expect((await call(built, 'POST', `/api/bounties/${bountyId}/take`, bob)).statusCode).toBe(200)
+    const delivered = await deliverWithFile(built, bountyId, bob, bobId, 'a')
+    expect(delivered.statusCode, delivered.body).toBe(201)
+    const deliveryId = (delivered.json().delivery as { id: string }).id
+    const paid = await call(built, 'POST', `/api/bounties/${bountyId}/settle`, alice, { deliveryId })
     expect(paid.statusCode, paid.body).toBe(200)
     expect(await balance(built, bobId)).toBe(bobBefore + 10)
     expect(built.mint.credits.balance('escrow')).toBe(0)
-    expect((paid.json().bounty as Record<string, unknown>).status).toBe('paid')
+    expect((paid.json().bounty as Record<string, unknown>).status).toBe('settled')
+    const payout = (paid.json().payouts as { to: unknown; amount: number; reason: string; userId?: string }[])[0]!
+    expect(payout).toMatchObject({ to: { id: bobId }, amount: 10, reason: 'best' })
+    expect(payout.userId).toBeUndefined()
+    for (const cookie of [alice, bob, carol]) {
+      const shown = (await call(built, 'GET', `/api/bounties/${bountyId}`, cookie)).json().bounty as { payouts: unknown[] }
+      expect(shown.payouts).toEqual(paid.json().payouts)
+    }
   })
 
   it('pays a taker who never held a point', async () => {
     const { built, adminCookie, alice } = await setup()
     await user(built, adminCookie, 'dave')
     const dave = await login(built, 'dave')
-    const created = await call(built, 'POST', '/api/mint/bounties', alice, { title: '新来的', credits: 4 })
+    const created = await call(built, 'POST', '/api/bounties', alice, { title: '新来的', description: 'x', reward: 4 })
     const id = (created.json().bounty as Record<string, unknown>).id as string
-    await call(built, 'POST', `/api/mint/bounties/${id}/take`, dave)
-    await call(built, 'POST', `/api/mint/bounties/${id}/deliver`, dave, { deliverableRef: 'x' })
-    const paid = await call(built, 'POST', `/api/mint/bounties/${id}/accept`, alice)
+    await call(built, 'POST', `/api/bounties/${id}/take`, dave)
+    const delivered = await deliverWithFile(built, id, dave, await userIdOf(built, 'dave'), 'b')
+    const deliveryId = (delivered.json().delivery as { id: string }).id
+    const paid = await call(built, 'POST', `/api/bounties/${id}/settle`, alice, { deliveryId })
     expect(paid.statusCode, paid.body).toBe(200)
     expect(await balance(built, await userIdOf(built, 'dave'))).toBe(4)
   })
 
   it('refunds a cancelled open bounty and an expired one', async () => {
     const movable = clock()
-    const built = await harness({ pipeline: pipelineDouble().pipeline, clock: movable })
+    const built = await harness({ pipeline: pipelineDouble().pipeline, clock: movable, config: { dataDir: path.join(os.tmpdir(), `atelier-bounty-${randomUUID()}`) } })
     const adminCookie = await admin(built)
     const alice = await user(built, adminCookie, 'alice')
     const aliceId = await userIdOf(built, 'alice')
     await grant(built, adminCookie, aliceId, 50)
 
-    const first = await call(built, 'POST', '/api/mint/bounties', alice, { title: '一', credits: 10 })
+    const first = await call(built, 'POST', '/api/bounties', alice, { title: '一', description: 'x', reward: 10 })
     const firstId = (first.json().bounty as Record<string, unknown>).id as string
-    const cancelled = await call(built, 'POST', `/api/mint/bounties/${firstId}/cancel`, alice)
+    const cancelled = await call(built, 'POST', `/api/bounties/${firstId}/cancel`, alice)
     expect(cancelled.statusCode, cancelled.body).toBe(200)
     expect(await balance(built, aliceId)).toBe(50)
 
-    const second = await call(built, 'POST', '/api/mint/bounties', alice, { title: '二', credits: 10 })
+    const second = await call(built, 'POST', '/api/bounties', alice, { title: '二', description: 'x', reward: 10 })
     expect(second.statusCode, second.body).toBe(201)
     movable.advance(8 * 86_400_000)
-    const list = await call(built, 'GET', '/api/mint/bounties', alice)
+    const list = await call(built, 'GET', '/api/bounties', alice)
     expect((list.json().bounties as unknown[]).length).toBe(0)
     expect(await balance(built, aliceId)).toBe(50)
   })
@@ -143,17 +167,17 @@ describe('bounties', () => {
   it('rejects a new account and the poster taking its own bounty', async () => {
     const { built, alice } = await setup()
     const guestCookie = await guest(built)
-    expect(errorCode(await call(built, 'POST', '/api/mint/bounties', guestCookie, { title: 'x', credits: 1 }))).toBe('insufficient_credits')
-    const created = await call(built, 'POST', '/api/mint/bounties', alice, { title: 'x', credits: 5 })
+    expect(errorCode(await call(built, 'POST', '/api/bounties', guestCookie, { title: 'x', description: 'x', reward: 1 }))).toBe('insufficient_credits')
+    const created = await call(built, 'POST', '/api/bounties', alice, { title: 'x', description: 'x', reward: 5 })
     const id = (created.json().bounty as Record<string, unknown>).id as string
-    expect(errorCode(await call(built, 'POST', `/api/mint/bounties/${id}/take`, alice))).toBe('conflict')
+    expect(errorCode(await call(built, 'POST', `/api/bounties/${id}/take`, alice))).toBe('conflict')
   })
 })
 
 describe('pets and potions', () => {
   it('has no transfer endpoint: a bought pet stays put', async () => {
     const { built, alice, bob } = await setup()
-    const { itemId } = await mintItem(built, alice, 'character', { price: 2 })
+    const { itemId } = await mintItem(built, alice, 'character', { authorPrice: 2 })
     await call(built, 'POST', `/api/mint/items/${itemId}/buy`, bob)
     const pets = (await call(built, 'GET', '/api/mint/pets', bob)).json().pets as Record<string, unknown>[]
     expect(pets.length).toBe(1)

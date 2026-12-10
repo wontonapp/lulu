@@ -13,7 +13,7 @@ export interface PullResult {
 
 /** One source of market items. `pull` and `search` are the only networked parts. */
 export interface SourceAdapter {
-  readonly id: 'mcp-official' | 'mcp-github' | 'skill-anthropic' | 'plugin-claude' | 'plugin-codex'
+  readonly id: 'mcp-official' | 'mcp-github' | 'skill-anthropic' | 'skill-community' | 'skill-superpowers' | 'plugin-claude' | 'plugin-codex'
   /** How long a successful pull stays fresh. */
   readonly staleMs: number
   pull(state: SyncState, signal: AbortSignal): Promise<PullResult>

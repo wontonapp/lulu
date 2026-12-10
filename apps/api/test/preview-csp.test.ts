@@ -14,6 +14,8 @@ const sources = JSON.parse(readFileSync(path.join(root, 'deploy/preview-sources.
 
 const local = sources.parents.filter((entry) => entry.public !== true)
 const remote = sources.parents.filter((entry) => entry.public === true)
+const publicEntry = remote[0]!
+if (!publicEntry) throw new Error('no public entry')
 const previewOf = (entries: typeof sources.parents): Sources =>
   ({ parents: entries.map((entry) => ({ parent: new URL(entry.parent), preview: entry.preview, public: entry.public })), patterns: [] })
 type Sources = Parameters<typeof previewOrigin>[2]
@@ -26,14 +28,22 @@ function generated(mode: string, publicEnabled: boolean): string {
 }
 
 const tokens = (value: string): string[] => value.split(/\s+/).filter(Boolean)
-const hostOf = (origin: string): string => new URL(origin).hostname
+const hostOf = (origin: string): string => new URL(origin).host
 
 describe('preview CSP in public mode', () => {
+  it('the shell lookup keeps the two ports apart', () => {
+    const output = (host: string) => execFileSync('bash', [script, 'preview', 'https', host], {
+      env: { ...process.env, PUBLIC_ENABLED: '1' }, encoding: 'utf8',
+    }).trim()
+    expect(output(new URL(publicEntry.parent).host)).toBe(new URL(publicEntry.preview).origin)
+    expect(output(new URL(publicEntry.parent).host)).not.toBe(new URL(publicEntry.parent).origin)
+  })
+
   it('frames every preview origin the links can use', () => {
     const frameSrc = tokens(generated('frame-src', true))
     expect(frameSrc).toContain("'self'")
     for (const { parent } of sources.parents) {
-      const preview = previewOrigin(new URL(parent).protocol.slice(0, -1), new URL(parent).hostname, previewOf(sources.parents))
+      const preview = previewOrigin(new URL(parent).protocol.slice(0, -1), new URL(parent).host, previewOf(sources.parents))
       expect(preview, parent).toBeDefined()
       expect(frameSrc, parent).toContain(new URL(preview!).origin)
     }
@@ -88,25 +98,25 @@ describe('previewOrigin', () => {
   it('switches public names to the page preview name', () => {
     for (const entry of remote) {
       const url = new URL(entry.parent)
-      expect(previewOrigin(url.protocol.slice(0, -1), url.hostname, previewOf(sources.parents)), entry.parent).toBe(new URL(entry.preview).origin)
+      expect(previewOrigin(url.protocol.slice(0, -1), url.host, previewOf(sources.parents)), entry.parent).toBe(new URL(entry.preview).origin)
     }
   })
 
   it('keeps plain entries on their own host and preview port', () => {
     for (const entry of local) {
       const url = new URL(entry.parent)
-      expect(previewOrigin(url.protocol.slice(0, -1), url.hostname, previewOf(sources.parents)), entry.parent).toBe(new URL(entry.preview).origin)
+      expect(previewOrigin(url.protocol.slice(0, -1), url.host, previewOf(sources.parents)), entry.parent).toBe(new URL(entry.preview).origin)
     }
   })
 
   it('drops public entries in local-only mode but keeps the LAN ones', () => {
     for (const entry of remote) {
       const url = new URL(entry.parent)
-      expect(previewOrigin(url.protocol.slice(0, -1), url.hostname, previewOf(sources.parents), false), entry.parent).toBeUndefined()
+      expect(previewOrigin(url.protocol.slice(0, -1), url.host, previewOf(sources.parents), false), entry.parent).toBeUndefined()
     }
     for (const entry of local) {
       const url = new URL(entry.parent)
-      expect(previewOrigin(url.protocol.slice(0, -1), url.hostname, previewOf(sources.parents), false), entry.parent).toBe(new URL(entry.preview).origin)
+      expect(previewOrigin(url.protocol.slice(0, -1), url.host, previewOf(sources.parents), false), entry.parent).toBe(new URL(entry.preview).origin)
     }
   })
 
