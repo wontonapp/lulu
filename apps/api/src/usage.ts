@@ -14,7 +14,7 @@ export class UsageLedger {
     this.#db = db
   }
 
-  record(input: { userId: string; scope?: UsageScope; purpose: UsagePurpose; source: 'platform' | 'own'; inputTokens: number; cachedInputTokens?: number; outputTokens: number; taskId?: string; estimated?: boolean }): void {
+  record(input: { userId: string; scope?: UsageScope; purpose: UsagePurpose; source: 'platform' | 'own'; inputTokens: number; cachedInputTokens?: number; cacheWriteTokens?: number; outputTokens: number; audioSeconds?: number; billed?: boolean; taskId?: string; estimated?: boolean; model?: string; usagePhase?: 'first' | 'follow' | 'turn' }): void {
     if (!this.#db.open) return
     this.#db.addUsage({
       id: randomUUID(),
@@ -24,16 +24,22 @@ export class UsageLedger {
       source: input.source,
       inputTokens: Math.max(0, Math.round(input.inputTokens)),
       cachedInputTokens: Math.max(0, Math.round(input.cachedInputTokens ?? 0)),
+      cacheWriteTokens: Math.max(0, Math.round(input.cacheWriteTokens ?? 0)),
       outputTokens: Math.max(0, Math.round(input.outputTokens)),
+      audioSeconds: Math.max(0, Math.round(input.audioSeconds ?? 0)),
+      billed: input.billed !== false,
       estimated: input.estimated === true,
       ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.usagePhase ? { usagePhase: input.usagePhase } : {}),
     })
     this.onRecord?.(input.userId)
   }
 
-  sum(userId: string, scope: UsageScope, since: number, until = Date.now(), purpose?: UsagePurpose): { input: number; cachedInput: number; output: number } {
-    return this.#db.usageSum(userId, scope, since, until, purpose)
+  sum(userId: string, scope: UsageScope, since: number, until = Date.now(), purpose?: UsagePurpose, billedOnly = true): { input: number; cachedInput: number; output: number } {
+    return this.#db.usageSum(userId, scope, since, until, purpose, billedOnly)
   }
+
 
   /** Every chat of one kind (all friends or all groups). */
   sumKind(userId: string, kind: 'friend' | 'group', since: number, until = Date.now()): { input: number; cachedInput: number; output: number } {

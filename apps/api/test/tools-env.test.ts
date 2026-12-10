@@ -29,8 +29,8 @@ describe('sandbox timezone', () => {
   it('passes the user timezone to shell and python', async () => {
     const run = vi.fn(async (_options: Record<string, unknown>) => ({ exitCode: 0, stdout: '', stderr: '', mode: 'sandboxd', timedOut: false }))
     const ctx = context(run)
-    await executeTool('shell.run', { command: 'date' }, ctx)
-    await executeTool('python.run', { code: 'print(1)' }, ctx)
+    await executeTool('shell_run', { command: 'date' }, ctx)
+    await executeTool('python_run', { code: 'print(1)' }, ctx)
     expect(run.mock.calls[0]?.[0]).toMatchObject({ env: { TZ: 'Asia/Shanghai' } })
     expect(run.mock.calls[1]?.[0]).toMatchObject({ env: { TZ: 'Asia/Shanghai' } })
   })
@@ -41,7 +41,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
-describe('file.read on a broken office file', () => {
+describe('file_read on a broken office file', () => {
   it('fails fast with the sentence to tell the user, without calling soffice', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'atelier-badfile-'))
     dirs.push(dir)
@@ -49,7 +49,7 @@ describe('file.read on a broken office file', () => {
     await writeFile(file, Buffer.from('random bytes, not a zip'))
     const ctx = context(vi.fn())
     ctx.paths = { resolveReal: async () => file } as unknown as ToolContext['paths']
-    await expect(executeTool('file.read', { path: 'uploads/供应商合同-扫描件.docx' }, ctx)).rejects.toThrow(
+    await expect(executeTool('file_read', { path: 'uploads/供应商合同-扫描件.docx' }, ctx)).rejects.toThrow(
       '这个文件打不开，可能是坏了或者加了密码，能重新导出一份吗？',
     )
   })

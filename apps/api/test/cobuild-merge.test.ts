@@ -10,6 +10,7 @@ import type { ExecClient } from '../src/exec.js'
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async () => ({ status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }),
 }))
@@ -31,8 +32,16 @@ const fake = {
   sandboxHeaders: () => ({ 'x-sandbox-key': 'k' }),
   async destroy() {},
   async pause() {},
-  async run() {
-    return { exitCode: 0, stdout: '', stderr: '', mode: 'sandboxd', timedOut: false }
+  async run(input: { taskId: string; userId: string; command: string; cwd?: string; timeoutMs?: number; env?: Record<string, string> }) {
+    const dir = built.tasks.deps.paths.task(input.userId, input.taskId)
+    const command = input.command.replaceAll('/task', dir)
+    try {
+      const result = await run('bash', ['-lc', command], { cwd: input.cwd ? path.join(dir, input.cwd) : dir, env: { ...process.env, ...input.env }, timeout: input.timeoutMs })
+      return { exitCode: 0, stdout: result.stdout, stderr: result.stderr, mode: 'sandboxd', timedOut: false }
+    } catch (error) {
+      const failure = error as { code?: number; stdout?: string; stderr?: string; killed?: boolean }
+      return { exitCode: failure.code ?? 1, stdout: failure.stdout ?? '', stderr: failure.stderr ?? '', mode: 'sandboxd', timedOut: failure.killed === true }
+    }
   },
   async browserAction(_t: string, _u: string, action: string) {
     if (action === 'open') return { status: 200, title: '棋', url: 'http://x' }
@@ -62,7 +71,7 @@ async function submit(claimUser: string, taskId: string, body: string): Promise<
 }
 
 async function reviewing(submissionId: string): Promise<void> {
-  built.db.raw.prepare("UPDATE cobuild_submissions SET status = 'reviewing', review_task_id = 'rtask' WHERE id = ?").run(submissionId)
+  built.db.raw.prepare("UPDATE cobuild_submissions SET status = 'reviewing', review_task_id = 'rv' WHERE id = ?").run(submissionId)
 }
 
 beforeAll(async () => {
@@ -109,6 +118,11 @@ beforeAll(async () => {
   await run('git', ['commit', '-qm', 'base'], { cwd: template })
   built.db.createTask({ id: pageTask, userId: official, title: '共建页', prompt: '', status: 'done' })
   await built.tasks.deps.storage!.createTask(official, pageTask)
+  built.db.createTask({ id: 'rtask', userId: official, title: '审核', prompt: '', status: 'done' })
+  built.db.raw.prepare("UPDATE tasks SET cobuild_role = 'lead' WHERE id = 'rtask'").run()
+  built.db.raw.prepare("UPDATE cobuilds SET lead_task_id = 'rtask' WHERE id = ?").run(buildId)
+  built.db.createTask({ id: 'rv', userId: official, title: '审核', prompt: '', status: 'done' })
+  built.db.raw.prepare("UPDATE tasks SET cobuild_role = 'review' WHERE id = 'rv'").run()
   await writeFile(path.join(built.tasks.deps.paths.task(official, pageTask), 'public/index.html'), '<html><body>开局</body></html>')
   await built.tasks.deps.storage!.snapshot(official, pageTask, 'x').catch(() => undefined)
   await built.tasks.deps.preview.publish(official, pageTask)
@@ -135,7 +149,15 @@ describe('merge/rollback/votes', () => {
     await waitStatus(firstTask)
     firstSubmission = await submit(user, firstTask, '加了提示')
     await reviewing(firstSubmission)
-    const merged = await built.cobuild.merge(firstSubmission, 'rtask', '加提示') as { mergeId: string; pageVersion: number }
+    const submitted = built.db.raw.prepare('SELECT head_commit FROM cobuild_submissions WHERE id = ?').get(firstSubmission) as { head_commit: string }
+    const taskDir = built.tasks.deps.paths.task(user, firstTask)
+    await writeFile(path.join(taskDir, 'public/extra.html'), '<html>extra</html>')
+    await run('git', ['-C', taskDir, 'add', 'public/extra.html'])
+    await run('git', ['-C', taskDir, 'commit', '-qm', 'extra'])
+    const merged = await built.cobuild.merge(firstSubmission, 'rv', '加提示') as { mergeId: string; pageVersion: number }
+    const mergeRow = built.db.raw.prepare('SELECT commit_sha FROM cobuild_merges WHERE id = ?').get(merged.mergeId) as { commit_sha: string }
+    const parents = (await run('git', ['-C', path.join(built.config.storageRoot, 'cobuild', buildId, 'template'), 'rev-list', '--parents', '-n', '1', mergeRow.commit_sha])).stdout.split(' ')
+    expect(parents).toContain(submitted.head_commit)
     expect(merged.pageVersion).toBe(2)
     firstMerge = merged.mergeId
     const page = built.db.raw.prepare('SELECT current_version FROM pages WHERE task_id = ?').get(pageTask) as { current_version: number }
@@ -143,11 +165,13 @@ describe('merge/rollback/votes', () => {
     expect((built.db.raw.prepare('SELECT status FROM cobuild_cards WHERE id = ?').get(card) as { status: string }).status).toBe('done')
     expect((built.db.raw.prepare('SELECT progress_points FROM cobuilds WHERE id = ?').get(buildId) as { progress_points: number }).progress_points).toBe(1)
     expect(built.db.raw.prepare('SELECT kind FROM cobuild_titles WHERE user_id = ?').all(user)).toContainEqual({ kind: 'first' })
+    await built.cobuild.nextStep(buildId, 'rtask', '下一步：加音效')
+    expect((built.db.raw.prepare('SELECT hall_next FROM cobuilds WHERE id = ?').get(buildId) as { hall_next: string }).hall_next).toBe('下一步：加音效')
   })
 
   it('returns a conflict when the submission is based on an old version', async () => {
     await reviewing(secondSubmission)
-    const result = await built.cobuild.merge(secondSubmission, 'rtask') as { conflict?: boolean }
+    const result = await built.cobuild.merge(secondSubmission, 'rv') as { conflict?: boolean }
     expect(result.conflict).toBe(true)
     void secondTask
   })
@@ -168,7 +192,7 @@ describe('merge/rollback/votes', () => {
     await waitStatus(claimed.sideTaskId)
     const submission = await submit(user, claimed.sideTaskId, '加音效')
     await reviewing(submission)
-    const merged = await built.cobuild.merge(submission, 'rtask') as { mergeId: string }
+    const merged = await built.cobuild.merge(submission, 'rv') as { mergeId: string }
     const reported = await built.cobuild.reportAbuse(bob, submission, '文件太大') as { rolledBack: boolean }
     expect(reported.rolledBack).toBe(true)
     const abuse = built.db.raw.prepare('SELECT * FROM cobuild_abuse WHERE submission_id = ?').get(submission) as { id: string; status: string }
@@ -200,7 +224,7 @@ describe('merge/rollback/votes', () => {
     await waitStatus(claimed.sideTaskId)
     const submission = await submit(user, claimed.sideTaskId, '合并后封号')
     await reviewing(submission)
-    const merged = await built.cobuild.merge(submission, 'rtask') as { mergeId: string }
+    const merged = await built.cobuild.merge(submission, 'rv') as { mergeId: string }
     await built.cobuild.onBan(user)
     expect((built.db.raw.prepare('SELECT reverted_at FROM cobuild_merges WHERE id = ?').get(merged.mergeId) as { reverted_at: number }).reverted_at).toBeGreaterThan(0)
     await built.cobuild.close(buildId, '测试收官')

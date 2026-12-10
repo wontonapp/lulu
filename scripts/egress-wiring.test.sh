@@ -34,7 +34,7 @@ export ATELIER_PROD_TLS_DIR=/tmp ATELIER_SSH_CONFIG=/tmp/none ATELIER_RUN_ROOT="
 # shellcheck disable=SC1091
 . "$ROOT/scripts/instance.sh"
 
-start_egress "$tmp" proof sandbox-out out-net 10.99.0.0/24 127.0.0.1 || fail=1
+start_egress "$tmp" proof sandbox-out connector-out out-net 10.99.0.0/24 127.0.0.1 127.0.0.1 || fail=1
 
 if [ -f "$tmp/acl/000-empty.conf" ]; then echo "ok   instance creates the mounted ACL dir"; else echo "FAIL no ACL dir"; fail=1; fi
 if grep -q -- "-v $tmp/acl:/etc/squid/connector-acl:ro" "$LOG"; then echo "ok   squid mounts the instance ACL dir"; else echo "FAIL squid does not mount the ACL dir"; fail=1; fi
@@ -52,6 +52,12 @@ for want in \
   "-v \"\$ROOT/data/egress/connector-acl:/etc/squid/connector-acl:ro\""; do
   if grep -qF -- "$want" scripts/up.sh; then echo "ok   production: $want"; else echo "FAIL production misses: $want"; fail=1; fi
 done
+api_block=$(awk '/echo "NODE_ENV=production"/{on=1} on{print} /data\/run\/api\.env\.new/{on=0}' scripts/up.sh)
+if grep -qF 'SANDBOX_CONNECTOR_PROXY=http://10.202.0.2:3129' <<<"$api_block"; then
+  echo 'ok   production api.env gets the connector proxy'
+else
+  echo 'FAIL production api.env misses SANDBOX_CONNECTOR_PROXY'; fail=1
+fi
 if grep -q 'EGRESS_CONTAINER=demo-atelier-$(cat "$dir/name")-egress' scripts/instance.sh; then
   echo "ok   sandboxd reloads this instance's squid"
 else
@@ -61,6 +67,27 @@ if grep -qF 'include /etc/squid/connector-acl/*.conf' deploy/egress/squid.conf; 
   echo "ok   production squid reads the ACL dir"
 else
   echo "FAIL production squid does not include the ACL dir"; fail=1
+fi
+
+if grep -qF "NO_PROXY=127.0.0.1,localhost,::1,10.203.0.2" scripts/up.sh; then
+  echo "ok   production NO_PROXY covers the office bridge"
+else
+  echo 'FAIL production NO_PROXY misses 10.203.0.2'; fail=1
+fi
+if grep -qF "NO_PROXY=127.0.0.1,localhost,::1,\$office_ip" scripts/instance.sh; then
+  echo "ok   instance NO_PROXY covers its office bridge"
+else
+  echo 'FAIL instance NO_PROXY misses the office IP'; fail=1
+fi
+if grep -qF "curl -sf --noproxy '*' -m 2 http://10.203.0.2:3000/health" scripts/up.sh; then
+  echo "ok   office health probe bypasses proxies"
+else
+  echo 'FAIL office health probe would go through a proxy'; fail=1
+fi
+if grep -qF 'DNS_ENV_FILE=$(expand_home "${TENCENTCLOUD_DNS_ENV:-$ATELIER_DNS_ENV}")' scripts/up.sh; then
+  echo "ok   DNS credential path is expanded and overridable"
+else
+  echo 'FAIL DNS credential path is not expanded like the setup script'; fail=1
 fi
 
 [ "$fail" = 0 ] && echo PASS

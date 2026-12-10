@@ -14,7 +14,11 @@ set -euo pipefail
 umask 077
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+PUBLIC_ENABLED_ENV=${PUBLIC_ENABLED-}
 . "$ROOT/scripts/local-env.sh"
+. "$ROOT/scripts/public-enabled.sh"
+PUBLIC_ENABLED=$(resolve_public_enabled 0 "$PUBLIC_ENABLED_ENV") || exit 1
+export PUBLIC_ENABLED
 need_env ATELIER_DOMAIN ATELIER_MODEL_BASE_URL ATELIER_MODEL ATELIER_GEN_BACKENDS \
   ATELIER_IMAGE_BACKENDS ATELIER_DEFAULTS_DIR ATELIER_POTIONS_DIR ATELIER_PROD_TLS_DIR
 RUN_ROOT=${INSTANCE_RUN_ROOT:-$(expand_home "$ATELIER_RUN_ROOT")}
@@ -25,6 +29,7 @@ TUNNEL_HOST=$ATELIER_TUNNEL_HOST
 API_TUNNEL=127.0.0.1:$API_TUNNEL_PORT:127.0.0.1:7860
 IMAGE_TUNNEL=127.0.0.1:$IMAGE_TUNNEL_PORT:127.0.0.1:8190
 EGRESS_IMAGE=ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+GOTENBERG_IMAGE=$(cat "$ROOT/deploy/gotenberg/image")
 export TMPDIR=${TMPDIR:-$RUN_ROOT/tmp}
 mkdir -p "$TMPDIR"
 
@@ -43,7 +48,7 @@ check_name() {
 # sandbox would reach the live site and the online DB through the same proxy.
 check_online_env() {
   local var value bad=()
-  for var in PREVIEW_PUBLIC_ORIGIN PREVIEW_AGENT_ORIGIN APP_AGENT_ORIGIN SANDBOX_HTTP_PROXY SANDBOX_CONNECTOR_PROXY SANDBOX_NETWORK SANDBOX_NETWORK_SUBNET SANDBOX_NETWORK_GATEWAY ATELIER_API; do
+  for var in PREVIEW_PUBLIC_ORIGIN PREVIEW_AGENT_ORIGIN APP_AGENT_ORIGIN APP_ORIGINS SANDBOX_HTTP_PROXY SANDBOX_CONNECTOR_PROXY SANDBOX_NETWORK SANDBOX_NETWORK_SUBNET SANDBOX_NETWORK_GATEWAY ATELIER_API; do
     value=${!var:-}
     [ -n "$value" ] || continue
     case "$value" in
@@ -58,21 +63,27 @@ check_online_env() {
 }
 
 ensure_networks() {
-  local sandbox_net=$1 out_net=$2 subnet=$3 gateway=$4
+  local sandbox_net=$1 connector_net=$2 out_net=$3 subnet=$4 gateway=$5 office_net=$6 office_gateway=$7
   docker network inspect "$sandbox_net" >/dev/null 2>&1 ||
     docker network create --internal --subnet "$subnet" --gateway "$gateway" "$sandbox_net" >/dev/null
+  local connector_subnet="10.231.${subnet#10.230.}"
+  local connector_gateway="10.231.${gateway#10.230.}"
+  docker network inspect "$connector_net" >/dev/null 2>&1 ||
+    docker network create --internal --subnet "$connector_subnet" --gateway "$connector_gateway" "$connector_net" >/dev/null
   docker network inspect "$out_net" >/dev/null 2>&1 || docker network create "$out_net" >/dev/null
+  docker network inspect "$office_net" >/dev/null 2>&1 ||
+    docker network create --internal --subnet "10.232.${subnet#10.230.}" --gateway "$office_gateway" "$office_net" >/dev/null
 }
 
 start_egress() {
-  local dir=$1 name=$2 sandbox_net=$3 out_net=$4 subnet=$5 egress_ip=$6
+  local dir=$1 name=$2 sandbox_net=$3 connector_net=$4 out_net=$5 subnet=$6 egress_ip=$7 connector_ip=$8
   local container=demo-atelier-$name-egress
   docker rm -f "$container" >/dev/null 2>&1 || true
   mkdir -p "$dir/acl"
   printf '# instance has no connector ACLs\n' >"$dir/acl/000-empty.conf"
   printf 'SANDBOX_HTTP_PROXY=http://%s:3128\nSANDBOX_CONNECTOR_PROXY=http://%s:3129\nCONNECTORS_ACL_DIR=%s\n' \
-    "$egress_ip" "$egress_ip" "$dir/acl" >"$dir/egress.env"
-  sed "s|^acl sandbox src .*|acl sandbox src $subnet|" "$ROOT/deploy/egress/squid.conf" >"$dir/squid.conf"
+    "$egress_ip" "$connector_ip" "$dir/acl" >"$dir/egress.env"
+  sed -e "s|172.30.0.2:3128|$egress_ip:3128|" -e "s|10.202.0.2:3129|$connector_ip:3129|" -e "s|^acl sandbox src .*|acl sandbox src $subnet|" -e "s|^acl connector src .*|acl connector src ${connector_ip%.*}.0/24|" -e "s|^acl api_connector src .*|acl api_connector src ${connector_ip%.*}.1|" "$ROOT/deploy/egress/squid.conf" >"$dir/squid.conf"
   docker run -d --name "$container" --restart no \
     --network "$out_net" --read-only --tmpfs /tmp \
     --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE \
@@ -80,6 +91,7 @@ start_egress() {
     -v "$dir/squid.conf:/etc/squid/squid.conf:ro" \
     -v "$dir/acl:/etc/squid/connector-acl:ro" "$EGRESS_IMAGE" >/dev/null
   docker network connect --ip "$egress_ip" "$sandbox_net" "$container" >/dev/null
+  docker network connect --ip "$connector_ip" "$connector_net" "$container" >/dev/null
   local tries=0
   until (exec 3<>"/dev/tcp/$egress_ip/3128") 2>/dev/null; do
     tries=$((tries + 1))
@@ -88,20 +100,59 @@ start_egress() {
   done
 }
 
+start_gotenberg() {
+  local name=$1 office_net=$2 office_ip=$3
+  local container=demo-atelier-$name-gotenberg
+  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker run -d --name "$container" --restart no --network "$office_net" --ip "$office_ip" \
+    --cap-drop ALL --security-opt no-new-privileges --memory 2g --pids-limit 256 --cpus 2 \
+    -e API_TIMEOUT=120s -e API_BODY_LIMIT=70MB -e API_DISABLE_DOWNLOAD_FROM=true -e CHROMIUM_DISABLE_ROUTES=true \
+    -e LIBREOFFICE_AUTO_START=true -e LIBREOFFICE_MAX_QUEUE_SIZE=8 \
+    "$GOTENBERG_IMAGE" >/dev/null
+  local tries=0
+  until healthy "http://$office_ip:3000/health"; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 100 ]; then echo "office 转换服务没起来" >&2; exit 1; fi
+    sleep 0.2
+  done
+}
+
 stop_egress() {
-  local name=$1 sandbox_net=$2 out_net=$3
-  docker rm -f "demo-atelier-$name-egress" >/dev/null 2>&1 || true
-  docker network rm "$sandbox_net" "$out_net" >/dev/null 2>&1 || true
+  local name=$1 sandbox_net=$2 connector_net=$3 out_net=$4 office_net=$5
+  local failed=0 container net
+  for container in "demo-atelier-$name-egress" "demo-atelier-$name-gotenberg"; do
+    if docker inspect "$container" >/dev/null 2>&1 && ! docker rm -f "$container" >/dev/null 2>&1; then
+      echo "删不掉容器 $container" >&2
+      failed=1
+    fi
+  done
+  for net in "$sandbox_net" "$connector_net" "$out_net" "$office_net"; do
+    if docker network inspect "$net" >/dev/null 2>&1 && ! docker network rm "$net" >/dev/null 2>&1; then
+      echo "删不掉网络 $net" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
 }
 
 healthy() {
   curl -sf -m 3 --noproxy '*' "$1" >/dev/null 2>&1
 }
 
+# A freed instance can leave its networks behind; the next one on that block
+# would fail to create its own.
+subnet_taken() {
+  docker network ls -q 2>/dev/null | xargs -r docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null | grep -qF "$1"
+}
+
 # Five free ports: api, web, preview, preview-gate public, sandboxd.
 pick_ports() {
-  local api=3311 offset
-  while [ "$api" -lt 3395 ]; do
+  local api=3316 offset
+  while [ "$api" -lt 3548 ]; do
+    if subnet_taken "10.230.$((api - 3300)).0/24" || subnet_taken "10.232.$((api - 3300)).0/24"; then
+      api=$((api + 2))
+      continue
+    fi
     for offset in 0 1 2 3 4; do
       if ss -ltn "sport = :$((api + offset))" | grep -q LISTEN; then
         api=$((api + 2))
@@ -111,7 +162,7 @@ pick_ports() {
     echo "$api"
     return
   done
-  echo "3311-3400 没有连续五个空闲端口" >&2
+  echo "3311-3550 没有连续五个空闲端口" >&2
   exit 1
 }
 
@@ -145,8 +196,8 @@ wait_tunnel() {
 
 start_preview() {
   local dir=$1 preview=$2 public=$3 gateway=$4
-  GATE_HOSTS=127.0.0.1 GATE_PORT=$preview GATE_PUBLIC_HOST=0.0.0.0 GATE_PUBLIC_PORT=$public \
-    GATE_PATH_HOSTS=127.0.0.1,$gateway \
+  GATE_HOSTS=127.0.0.1 GATE_PORT=$preview GATE_PUBLIC_HOST=0.0.0.0 GATE_PUBLIC_PORT=$public PUBLIC_ENABLED=$PUBLIC_ENABLED \
+    GATE_PATH_HOSTS=127.0.0.1,localhost,$gateway \
     ARTIFACT_ROOT=$dir/data/artifacts PREVIEW_MAP=$dir/data/previews.json \
     PREVIEW_ORIGINS_FILE=$dir/sources.json PREVIEW_SECRET_FILE=$dir/preview.key \
     node "$ROOT/deploy/preview-gate.mjs" >>"$dir/preview.log" 2>&1 &
@@ -160,7 +211,9 @@ start_sandboxd() {
     SANDBOXD_PORT=$port SANDBOXD_KEY_FILE=$dir/exec.key STORAGE_ROOT=$dir/data/storage \
       SANDBOX_NETWORK=$sandbox_net SANDBOX_NETWORK_SUBNET=$subnet SANDBOX_NETWORK_GATEWAY=$gateway SANDBOX_HTTP_PROXY=$proxy \
       EGRESS_CONTAINER=demo-atelier-$(cat "$dir/name")-egress \
+      CONNECTOR_NETWORK=demo-atelier-connector-$(cat "$dir/name") \
       EGRESS_CONTAINER=demo-atelier-$(cat "$dir/name")-egress \
+      CONNECTOR_NETWORK=demo-atelier-connector-$(cat "$dir/name") \
       MIRAGE_STATE_DIR=$dir/data/mirage SANDBOX_SWEEP=0 WARM_L1=0 WARM_L2=0 exec "$ROOT/node_modules/.bin/tsx" src/index.ts
   ) >>"$dir/sandboxd.log" 2>&1 &
   echo $! >"$dir/sandboxd.pid"
@@ -218,7 +271,7 @@ up() {
     echo "已经在跑：$dir（先 down）" >&2
     exit 1
   fi
-  local api web preview gate_public sandboxd sandbox_net out_net subnet gateway egress_ip proxy
+  local api web preview gate_public sandboxd office_ip office_net office_gateway sandbox_net connector_net out_net subnet gateway egress_ip connector_ip proxy
   if [ "$keep" = 1 ] && [ -f "$dir/api.port" ]; then
     api=$(cat "$dir/api.port")
     web=$(cat "$dir/web.port")
@@ -243,23 +296,29 @@ up() {
     openssl rand -hex 24 >"$dir/exec.key"
     openssl rand -hex 12 >"$dir/admin-password"
     openssl rand -base64 32 >"$dir/connectors.key"
-    printf '{"parents":[{"parent":"http://127.0.0.1:%s","preview":"http://127.0.0.1:%s"}],"patterns":[]}\n' "$web" "$preview" >"$dir/sources.json"
   fi
+  # `--keep` may reuse a directory from before localhost was an entry.
+  printf '{"parents":[{"parent":"http://127.0.0.1:%s","preview":"http://127.0.0.1:%s"},{"parent":"http://localhost:%s","preview":"http://localhost:%s"}],"patterns":[]}\n' "$web" "$preview" "$web" "$preview" >"$dir/sources.json"
   export PREVIEW_ORIGINS_FILE=$dir/sources.json
   local octet=$((api - 3300))
   subnet=10.230.$octet.0/24
   gateway=10.230.$octet.1
   egress_ip=10.230.$octet.2
+  connector_ip=10.231.$octet.3
   sandbox_net=demo-atelier-sandbox-$name
+  connector_net=demo-atelier-connector-$name
   out_net=demo-atelier-$name-net
+  office_net=demo-atelier-office-$name
+  office_ip=10.232.$octet.2
+  office_gateway=10.232.$octet.1
   proxy=http://$egress_ip:3128
 
-  trap 'stop_pid "$dir/api.pid"; stop_pid "$dir/sandboxd.pid"; stop_pid "$dir/preview.pid"; stop_pid "$dir/web.pid"; stop_pid "$dir/tunnel.pid"; stop_egress "$name" "$sandbox_net" "$out_net"' ERR
+  trap 'stop_pid "$dir/api.pid"; stop_pid "$dir/sandboxd.pid"; stop_pid "$dir/preview.pid"; stop_pid "$dir/web.pid"; stop_pid "$dir/tunnel.pid"; stop_egress "$name" "$sandbox_net" "$connector_net" "$out_net" "$office_net"' ERR
   [ "$build_first" = 1 ] && build "$dir"
 
   echo "== egress $subnet"
-  ensure_networks "$sandbox_net" "$out_net" "$subnet" "$gateway"
-  start_egress "$dir" "$name" "$sandbox_net" "$out_net" "$subnet" "$egress_ip"
+  ensure_networks "$sandbox_net" "$connector_net" "$out_net" "$subnet" "$gateway" "$office_net" "$office_gateway"
+  start_egress "$dir" "$name" "$sandbox_net" "$connector_net" "$out_net" "$subnet" "$egress_ip" "$connector_ip"
 
   echo "== preview"
   start_preview "$dir" "$preview" "$gate_public" "$gateway"
@@ -275,6 +334,9 @@ up() {
 
   echo "== sandboxd"
   start_sandboxd "$dir" "$sandboxd" "$sandbox_net" "$subnet" "$gateway" "$proxy"
+
+  echo "== office"
+  start_gotenberg "$name" "$office_net" "$office_ip"
 
   echo "== api"
   local dns_cred=0
@@ -295,29 +357,53 @@ up() {
     set +a
     export CONNECTORS_KEY_FILE=$dir/connectors.key
     export EXEC_LOCAL_FALLBACK=1 EXEC_PROBE_MS=1000 EXEC_URL=http://127.0.0.1:$sandboxd
+    export OFFICE_URL=http://$office_ip:3000
     export SANDBOXD_KEY_FILE=$dir/exec.key PREVIEW_AGENT_ORIGIN=http://$gateway:$gate_public PREVIEW_PUBLIC_ORIGIN=http://127.0.0.1:$web
+    # A phone reaches the dev web by the host IP; its POSTs carry that Origin.
+    # `ip` may be missing or offline; local.env already knows the address.
+    host_ip=${ATELIER_HOST_IP:-$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)}
+    export APP_ORIGINS=${APP_ORIGINS:-http://127.0.0.1:$web${host_ip:+ http://$host_ip:$web}}
     # A test can point the API at the repository list (funnel entry and the
     # like); the gate keeps its own instance list.
     export PREVIEW_ORIGINS_FILE=${PREVIEW_ORIGINS_FILE:-$dir/sources.json} PREVIEW_HTTP_PORT=$preview PREVIEW_MAP=$dir/data/previews.json
     export MODEL_KEY_FILE=${MODEL_KEY_FILE:-$(expand_home "$ATELIER_MODEL_KEY_FILE")}
+    magpie_ready=0
+    if [ -n "${ZING_GATEWAY:-}" ] && docker network inspect "${MAGPIE_CONTAINER:-zing-magpie}-egress" >/dev/null 2>&1; then
+      magpie_ready=1
+      export MODEL_ADMIN_KEY_FILE=${MODEL_ADMIN_KEY_FILE:-$(expand_home "${ATELIER_MODEL_ADMIN_KEY_FILE:-$ATELIER_CONFIG_DIR/zing-magpie-admin.key}")}
+      MAGPIE_EGRESS_BIND=$(docker network inspect "${MAGPIE_CONTAINER:-zing-magpie}-egress" -f '{{(index .IPAM.Config 0).Gateway}}')
+      export MAGPIE_EGRESS_BIND
+      MAGPIE_EGRESS_URL=$("$ROOT/deploy/magpie/egress-args.sh" user url)
+      export MAGPIE_EGRESS_URL
+    else
+      export MODEL_ADMIN_KEY_FILE=
+    fi
+    gateway=${ZING_GATEWAY:-http://127.0.0.1:3437}
     export MODEL_BASE_URL=${MODEL_BASE_URL:-$ATELIER_MODEL_BASE_URL} MODEL=${MODEL:-$ATELIER_MODEL} MODEL_TIMEOUT_MS=180000
+    export ZING_IMAGE_MODEL=${ZING_IMAGE_MODEL:-image/minimax-h3-image} ZING_IMAGE_HEALTH=${ZING_IMAGE_HEALTH:-http://127.0.0.1:18190/health}
     export ZING_DEFAULTS_DIR=${ZING_DEFAULTS_DIR:-$(expand_home "$ATELIER_DEFAULTS_DIR")}
     export ZING_DEFAULT_POTIONS_DIR=${ZING_DEFAULT_POTIONS_DIR:-$(expand_home "$ATELIER_POTIONS_DIR")}
     export ZING_GEN_BACKENDS=${ZING_GEN_BACKENDS:-$ATELIER_GEN_BACKENDS}
-    export ZING_IMAGE_BACKENDS=${ZING_IMAGE_BACKENDS:-$ATELIER_IMAGE_BACKENDS}
+    image_default=$ATELIER_IMAGE_BACKENDS
+    if [ -z "${ZING_IMAGE_BACKENDS:-}" ] && [ "$magpie_ready" = 1 ]; then
+      image_default=$(ATELIER_IMAGE_BACKENDS="$ATELIER_IMAGE_BACKENDS" IMAGE_BASE_URL="$gateway" IMAGE_KEY_FILE="$MODEL_KEY_FILE" IMAGE_MODEL="$ZING_IMAGE_MODEL" IMAGE_HEALTH="$ZING_IMAGE_HEALTH" node "$ROOT/deploy/magpie/image-backends.mjs")
+    fi
+    export ZING_IMAGE_BACKENDS=${ZING_IMAGE_BACKENDS:-$image_default}
     export SEARXNG_URL=http://127.0.0.1:3023 FETCH_ALLOWED_NETS=
-    export PUBLIC_ENABLED=${PUBLIC_ENABLED:-1} PUBLIC_DNS_CRED_PRESENT=$dns_cred
+    export PUBLIC_DNS_CRED_PRESENT=$dns_cred
     local cert=${PUBLIC_ECHO_CERT:-$ROOT/data/tls/fullchain.pem}
     [ -f "$cert" ] || cert=$(expand_home "$ATELIER_PROD_TLS_DIR")/fullchain.pem
     export PUBLIC_ECHO_CERT=$cert
-    export NO_PROXY=127.0.0.1,localhost,::1
-    [ -n "${WECHAT_ILINK_BASE_URL:-}" ] && export WECHAT_ILINK_BASE_URL
+    export NO_PROXY=127.0.0.1,localhost,::1,$office_ip
+    [ -n "${WECHAT_ILINK_BASE_URL:-}" ] && export WECHAT_ILINK_BASE_URL WECHAT_MEDIA_LOOPBACK=1
+    [ -n "${ATELIER_FEISHU_APP_ID:-}" ] && export FEISHU_APP_ID=$ATELIER_FEISHU_APP_ID FEISHU_APP_SECRET=${ATELIER_FEISHU_APP_SECRET:-}
+    [ -n "${ATELIER_WECOM_BOT_ID:-}" ] && export WECOM_BOT_ID=$ATELIER_WECOM_BOT_ID WECOM_BOT_SECRET=${ATELIER_WECOM_BOT_SECRET:-}
     exec node dist/index.js
   ) >"$dir/api.log" 2>&1 &
   echo $! >"$dir/api.pid"
 
   echo "== web"
-  (cd "$ROOT/apps/web" && ATELIER_API="http://127.0.0.1:$api" PUBLIC_ENABLED=1 exec "$ROOT/node_modules/.bin/vite" --port "$web" --strictPort --bypass-lock --host 127.0.0.1) >"$dir/web.log" 2>&1 &
+  (cd "$ROOT/apps/web" && ATELIER_API="http://127.0.0.1:$api" PUBLIC_ENABLED=$PUBLIC_ENABLED exec "$ROOT/node_modules/.bin/vite" --port "$web" --strictPort --bypass-lock --host 127.0.0.1) >"$dir/web.log" 2>&1 &
   echo $! >"$dir/web.pid"
   local tries=0
   until healthy "http://127.0.0.1:$api/healthz" && healthy "http://127.0.0.1:$web/" && healthy "http://127.0.0.1:$preview/__health"; do
@@ -336,6 +422,36 @@ up() {
   trap - ERR
 }
 
+# Sandboxd's own shutdown leaves paused sandboxes behind; a paused container
+# also keeps its networks from being removed. Root matches come from the exact
+# instance label or an exact network id, never a name prefix.
+remove_sandboxes() {
+  local name=$1 sandbox_net=$2 connector_net=$3
+  local failed=0 ids net net_id id cname paused
+  ids=$({
+    docker ps -aq --filter "label=demo-atelier.instance=$name" || true
+    for net in "$sandbox_net" "$connector_net"; do
+      net_id=$(docker network inspect -f '{{.Id}}' "$net" 2>/dev/null) || net_id=''
+      if [ -n "$net_id" ]; then docker ps -aq --filter "network=$net_id" || true; fi
+    done
+  } | sort -u)
+  while read -r id; do
+    [ -n "$id" ] || continue
+    cname=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null || true)
+    paused=$(docker inspect -f '{{.State.Paused}}' "$id" 2>/dev/null || true)
+    if [ "$paused" = "true" ]; then
+      if ! docker unpause "$id" >/dev/null 2>&1; then
+        echo "unpause 失败 ${cname:-$id}，继续强删" >&2
+      fi
+    fi
+    if ! docker rm -f "$id" >/dev/null 2>&1 && docker inspect "$id" >/dev/null 2>&1; then
+      echo "删不掉容器 ${cname:-$id}" >&2
+      failed=1
+    fi
+  done <<<"$ids"
+  return "$failed"
+}
+
 stop_pid() {
   local file=$1
   [ -f "$file" ] || return 0
@@ -352,13 +468,19 @@ down() {
   local name=$1
   local dir=$RUN_ROOT/$name-run
   [ -d "$dir" ] || { echo "没有实例 $name" >&2; exit 1; }
+  if ! docker info >/dev/null 2>&1; then
+    echo "连不上 Docker，保留 $dir，恢复后再 down" >&2
+    exit 1
+  fi
   local api octet
   api=$(cat "$dir/api.port")
   octet=$((api - 3300))
-  local sandbox_net=demo-atelier-sandbox-$name out_net=demo-atelier-$name-net
+  local sandbox_net=demo-atelier-sandbox-$name connector_net=demo-atelier-connector-$name out_net=demo-atelier-$name-net office_net=demo-atelier-office-$name
+  local failed=0
   # API first so it stops calling, then sandboxd so it removes its containers.
   stop_pid "$dir/api.pid"
   stop_pid "$dir/sandboxd.pid"
+  remove_sandboxes "$name" "$sandbox_net" "$connector_net" || failed=1
   stop_pid "$dir/preview.pid"
   stop_pid "$dir/web.pid"
   stop_pid "$dir/tunnel.pid"
@@ -366,7 +488,11 @@ down() {
     [ -z "$(docker ps -q --filter "network=$sandbox_net" 2>/dev/null)" ] && break
     sleep 0.5
   done
-  stop_egress "$name" "$sandbox_net" "$out_net"
+  stop_egress "$name" "$sandbox_net" "$connector_net" "$out_net" "$office_net" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "有容器或网络没删掉，保留 $dir，可以再跑一次 down" >&2
+    exit 1
+  fi
   rm -rf "$dir"
   echo "已停掉 $name 并删掉 $dir"
 }
@@ -393,6 +519,7 @@ status() {
   [ -d "$dir" ] || { echo "没有实例 $1" >&2; exit 1; }
   local api
   api=$(cat "$dir/api.port")
+  echo "Office http://10.232.$((api - 3300)).2:3000"
   echo "API http://127.0.0.1:$api pid $(cat "$dir/api.pid" 2>/dev/null || echo -)"
   echo "Web http://127.0.0.1:$(cat "$dir/web.port") pid $(cat "$dir/web.pid" 2>/dev/null || echo -)"
   healthy "http://127.0.0.1:$api/healthz" && echo "API 健康" || echo "API 不健康"
@@ -409,6 +536,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     down) down "$2" ;;
     status) status "$2" ;;
     snapshot) snapshot "$2" "${3:-}" ;;
+    public) printf '%s\n' "$PUBLIC_ENABLED" ;;
     *) usage ;;
   esac
 fi

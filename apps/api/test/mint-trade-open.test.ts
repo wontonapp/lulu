@@ -77,7 +77,7 @@ describe('an asset is in at most one open trade', () => {
   it('voids the open trade when the pet is gifted away', async () => {
     const w = await world()
     const trade = offerTrade(w.built.mint, w.bobId, { giveKind: 'pet', giveId: w.givePet, wantKind: 'potion', wantId: w.wantPotion, to: 'carol' })
-    expect(() => giftAsset(w.built.mint, w.bobId, 'pet', w.givePet, 'alice', false)).not.toThrow()
+    expect(() => giftAsset(w.built.mint, w.bobId, 'pet', w.givePet, 'alice')).not.toThrow()
     expect(statusOf(w.built, trade.id)).toBe('void')
   })
 

@@ -5,7 +5,7 @@ import { Textarea } from '@/components/ui/textarea'
 
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
@@ -69,8 +69,7 @@ function Dir({
           <EmptyMedia variant="icon">
             <FolderOpen />
           </EmptyMedia>
-          <EmptyTitle>工作区还是空的</EmptyTitle>
-          <EmptyDescription>还没有文件。</EmptyDescription>
+          <EmptyTitle>还没有文件</EmptyTitle>
         </EmptyHeader>
       </Empty>
     )
@@ -165,7 +164,7 @@ export function FilesView({
           <EmptyMedia variant="icon">
             <FolderOpen />
           </EmptyMedia>
-          <EmptyTitle>还没有任务</EmptyTitle>
+          <EmptyTitle>还没有</EmptyTitle>
         </EmptyHeader>
       </Empty>
     )
@@ -237,7 +236,7 @@ export function FilesView({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b px-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">{selected ?? '/task'}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">{selected ?? '全部文件'}</span>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon" className="size-7" onClick={() => void newFile()} aria-label="新建文件">
@@ -284,24 +283,24 @@ export function FilesView({
               </a>
             </Button>
           </TooltipTrigger>
-          <TooltipContent>打包下载整个工作区</TooltipContent>
+          <TooltipContent>打包下载全部文件</TooltipContent>
         </Tooltip>
       </div>
       {error && (
         <div className="flex shrink-0 items-start gap-2 border-b bg-destructive/10 px-3 py-2 text-xs">
           <span className="min-w-0 flex-1">{error}</span>
-          <button type="button" onClick={() => setError(null)} aria-label="关闭错误"><X className="size-3.5" /></button>
+          <button type="button" className="shrink-0" onClick={() => setError(null)} aria-label="关闭错误"><X className="size-3.5" /></button>
         </div>
       )}
       {historyOpen && (
         <div className="scrollbar-thin max-h-48 shrink-0 overflow-y-auto border-b px-2 py-1 text-xs">
           <div className="flex items-center gap-2 py-1 text-muted-foreground">
-            <span className="flex-1">历史版本{selected ? `：${selected}` : '（先在左边选一个文件）'}</span>
-            <button type="button" onClick={() => setHistoryOpen(false)} aria-label="收起历史版本"><X className="size-3.5" /></button>
+            <span className="min-w-0 flex-1 truncate">历史版本{selected ? `：${selected}` : '（先选一个文件）'}</span>
+            <button type="button" className="shrink-0" onClick={() => setHistoryOpen(false)} aria-label="收起历史版本"><X className="size-3.5" /></button>
           </div>
           {history.isPending && <p className="py-1 text-muted-foreground">读取中…</p>}
           {history.isError && <p className="py-1 text-destructive">读取失败</p>}
-          {history.data?.versions.length === 0 && <p className="py-1 text-muted-foreground">还没有历史版本；覆盖写入或交付时会自动留一份。</p>}
+          {history.data?.versions.length === 0 && <p className="py-1 text-muted-foreground">还没有历史版本；文件修改或对话完成时会自动保留历史版本。</p>}
           {history.data?.versions.map((entry) => (
             <div key={entry.n} className="flex items-center gap-2 border-t py-1">
               <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{new Date(entry.createdAt).toLocaleString('zh-CN')} · {entry.reason}</span>
@@ -316,7 +315,7 @@ export function FilesView({
           <History className="mt-0.5 size-3.5 shrink-0 text-warn" />
           {/* Only file.* tools are logged; files written from a shell or Python script are not, so no "none yet" claim. */}
           <div className="min-w-0">
-            <p>文件树是现在的样子，不是这一步当时的。{view.fileLog.length > 0 && '到这一步为止用文件工具改过：'}</p>
+            <p>这里显示的是最新文件，不是这一步当时的状态。{view.fileLog.length > 0 && '到这一步改过的文件：'}</p>
             {view.fileLog.length > 0 && (
               <p className="mt-0.5 truncate font-mono text-muted-foreground">{view.fileLog.slice(-6).map((f) => f.path).join('、')}</p>
             )}

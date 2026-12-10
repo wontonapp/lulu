@@ -3,10 +3,11 @@ import { useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router'
 import { toast } from 'sonner'
 import { isReservedName, RESERVED_NAME_HINT } from '@cellar/shared'
-
+import { LuluImage } from '@/components/cat-head'
 import { ErrorState } from '@/components/error-state'
 import { ApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { useMe } from '@/features/auth/session'
@@ -16,9 +17,11 @@ import { IMAGE_CREDIT } from './credit'
 import { Spinner } from '@/components/ui/spinner'
 import { cn } from '@/lib/utils'
 import { Cover } from './media'
+import { MintEntry } from './mint-entry'
 
 import { uploadStaging } from '@/features/tasks/queries'
 import { useCredits, useOpenOrder, useOrders, usePets } from './data'
+import { useUpdateHold } from '@/lib/use-update-hold'
 import { ORDER_STATE, petError } from './labels'
 import type { Kind } from './types'
 import { Mono, SectionTitle, Tag } from './ui'
@@ -36,14 +39,15 @@ export function MintPage() {
   const [kind, setKind] = useState<Kind>('transform')
   const [basePetId, setBasePetId] = useState(params.get('basePetId') ?? '')
   const [request, setRequest] = useState('')
+  const [signatureNote, setSignatureNote] = useState('')
   const [photo, setPhoto] = useState<string | undefined>()
   const [preview, setPreview] = useState('')
   const [uploading, setUploading] = useState(false)
+  useUpdateHold(uploading)
   const photoInput = useRef<HTMLInputElement>(null)
   const [error, setError] = useState('')
   const [errorDetail, setErrorDetail] = useState('')
-  const [similar, setSimilar] = useState<{ id: string; name: string; portrait: string | null; portraitSmall?: string }[]>([])
-  const [similarTips, setSimilarTips] = useState<string[]>([])
+  const [similar, setSimilar] = useState<{ id: string; name: string; portrait: string | null; portraitSmall?: string; portraitFallback?: string | null; transparentPortrait?: boolean }[]>([])
   const active = (pets.data ?? []).filter((pet) => pet.status === 'active')
   const petId = basePetId || active[0]?.id || ''
   const placedToday = (orders.data ?? []).filter((order) => new Date(order.createdAt).toDateString() === new Date().toDateString()).length
@@ -82,7 +86,6 @@ export function MintPage() {
     setError('')
     setErrorDetail('')
     setSimilar([])
-    setSimilarTips([])
     const text = request.trim()
     const name = text.slice(0, 24)
     if (isReservedName(name)) {
@@ -92,7 +95,7 @@ export function MintPage() {
     open.mutate(
       {
         kind,
-        request: { name, description: text },
+        request: { name, description: text, ...(kind === 'character' && signatureNote.trim() !== '' ? { signatureNote: signatureNote.trim() } : {}) },
         ...(kind === 'character' && photo !== undefined ? { photo } : {}),
         ...(kind === 'transform' ? { basePetId: petId } : {}),
       },
@@ -100,15 +103,15 @@ export function MintPage() {
         onSuccess: (body) => {
           toast.success('已交给设计师')
           setRequest('')
+          setSignatureNote('')
           void navigate(`/pets/mint/${body.order.id}`)
         },
         onError: (failure) => {
           const copy = petError(failure)
           const hit = failure instanceof ApiError && failure.code === 'similar_exists'
-          setError(`${copy.title}：${copy.hint}`)
-          setErrorDetail(copy.detail ?? '')
-          setSimilar(hit ? ((failure.extra.similar ?? []) as { id: string; name: string; portrait: string | null }[]) : [])
-          setSimilarTips(hit ? ((failure.extra.tips ?? []) as string[]) : [])
+          setError(hit ? copy.hint : `${copy.title}：${copy.hint}`)
+          setErrorDetail(copy.detail ?? 'similar_exists')
+          setSimilar(hit ? ((failure.extra.similar ?? []) as { id: string; name: string; portrait: string | null; portraitFallback?: string | null; transparentPortrait?: boolean }[]) : [])
         },
       },
     )
@@ -126,29 +129,8 @@ export function MintPage() {
       </div>
 
       <div className="mb-4 grid grid-cols-2 gap-3">
-        {([
-          ['character', '新角色', 'mint-entry-character'],
-          ['transform', '变身药水', 'mint-entry-transform'],
-        ] as const).map(([value, label, file]) => (
-          <button
-            key={value}
-            type="button"
-            onClick={() => { setKind(value); if (value === 'transform') clearPhoto() }}
-            className={cn('pet-frame relative overflow-hidden rounded-xl border text-left', kind === value ? 'border-primary ring-2 ring-primary/15' : 'hover:border-foreground/30')}
-          >
-            <video
-              key={file}
-              className="aspect-square w-full object-cover"
-              src={`/api/mint/ui/${file}.mp4`}
-              poster={`/api/mint/ui/${file}-poster.png`}
-              muted
-              playsInline
-              preload="none"
-              onMouseEnter={(event) => void event.currentTarget.play().catch(() => undefined)}
-              onClick={(event) => void event.currentTarget.play().catch(() => undefined)}
-            />
-            <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/60 to-transparent px-3 pt-8 pb-2 text-sm font-medium text-white">{label}</span>
-          </button>
+        {(['character', 'transform'] as const).map((value) => (
+          <MintEntry key={value} kind={value} picked={kind === value} onPick={() => { setKind(value); if (value === 'transform') clearPhoto() }} />
         ))}
       </div>
 
@@ -179,7 +161,7 @@ export function MintPage() {
               {pets.isPending && <Skeleton className="h-20" />}
               {active.length === 0 && pets.isSuccess ? (
                 <p className="text-sm text-muted-foreground">
-                  需要先有一只猫才能做动作。 <Link className="underline" to="/pets/starter">去挑一只</Link>
+                  需要先有一只噜噜才能做动作。 <Link className="underline" to="/pets/starter">去挑一只</Link>
                 </p>
               ) : (
                 <div className="flex gap-2 overflow-x-auto pb-1">
@@ -200,28 +182,29 @@ export function MintPage() {
           )}
 
           <div>
-            <label className="mb-1 block text-xs text-muted-foreground" htmlFor="mint-request">想要什么动作</label>
+            <label className="mb-1 block text-xs text-muted-foreground" htmlFor="mint-request">{kind === 'character' ? '想要什么样的噜噜' : '想要什么动作'}</label>
             <Textarea
               id="mint-request"
               value={request}
               onChange={(event) => setRequest(event.target.value)}
-              placeholder="例如：打个哈欠，再眨一下眼"
+              placeholder={kind === 'character' ? '例如：戴草帽的小狐狸，圆眼睛' : '例如：打个哈欠，再眨一下眼'}
               rows={3}
               maxLength={600}
               aria-describedby={similar.length > 0 ? 'mint-similar' : undefined}
             />
-            {similar.length > 0 && (
-              <div id="mint-similar" className="mt-1.5 rounded-md border bg-muted/40 px-2.5 py-2 text-xs">
-                <p>和已有的{similar.map((one) => `「${one.name}」`).join('')}太像了，换个说法再试：{similarTips.join('，') || '换个颜色或加个配饰'}。</p>
-                <div className="mt-1.5 flex gap-2">{similar.map((one) => (
-                  <Link key={one.id} to={`/pets/shop/${one.id}`} className="block w-16 overflow-hidden rounded border bg-card">
-                    {(one.portraitSmall ?? one.portrait) && <img src={one.portraitSmall ?? one.portrait ?? ''} alt={one.name} className="aspect-square w-full object-cover" loading="lazy" />}
-                    <span className="block truncate px-1 py-0.5 text-[10px]">{one.name}</span>
-                  </Link>
-                ))}</div>
-              </div>
-            )}
           </div>
+          {kind === 'character' && (
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground" htmlFor="mint-signature">专属动作</label>
+              <Input
+                id="mint-signature"
+                value={signatureNote}
+                onChange={(event) => setSignatureNote(event.target.value)}
+                placeholder="比如：歪头眨眼"
+                maxLength={80}
+              />
+            </div>
+          )}
 
 
           {error && (
@@ -236,11 +219,11 @@ export function MintPage() {
             </div>
           )}
           {similar.length > 0 && (
-            <div>
+            <div id="mint-similar">
               <div className="flex gap-2">
                 {similar.map((one) => (
                   <Link key={one.id} to={`/pets/shop/${one.id}`} className="block w-20 overflow-hidden rounded border">
-                    {one.portrait && <img src={one.portrait} alt={one.name} className="aspect-square w-full object-cover" loading="lazy" />}
+                    <LuluImage src={one.portraitSmall ?? one.portrait} fallback={one.portraitFallback} transparent={one.transparentPortrait} alt={one.name} className="aspect-square w-full" />
                     <p className="truncate px-1 py-0.5 text-[11px]">{one.name}</p>
                   </Link>
                 ))}
@@ -271,11 +254,11 @@ export function MintPage() {
                 <Link key={order.id} to={`/pets/mint/${order.id}`} className="block rounded-lg border bg-card p-3 text-sm hover:border-foreground/40">
                   <div className="flex items-center gap-1.5">
                     <Tag tone={state.tone}>{state.text}</Tag>
-                    <Tag>{order.kind === 'transform' ? '变身' : '角色'}</Tag>
+                    <Tag>{order.kind === 'transform' ? '药水' : '角色'}</Tag>
                     <Mono className="ml-auto text-[11px] text-muted-foreground">{formatTime(order.createdAt)}</Mono>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    {order.heldCredits} 点已预扣 · {order.attempts} 次草稿
+                    {order.heldCredits} 点数已先扣 · {order.attempts} 次草稿
                     {order.definitionId ? ` · ${order.definitionId}` : ''}
                   </p>
                 </Link>

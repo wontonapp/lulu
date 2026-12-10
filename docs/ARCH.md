@@ -25,12 +25,18 @@ The edge container terminates http and TLS and reverse-proxies `/api`. The API
 and the preview gate run inside `bwrap` and never see `docker.sock`; `sandboxd`
 owns Docker containers. Sandbox containers sit on an internal bridge whose only
 exit is a squid proxy with per-connector rules. SearXNG answers on loopback
-`:3023`; a `frpc` user unit relays the public entry when `deploy/public-mode.conf`
-turns it on.
+`:3023`; a `frpc` user unit relays the public entry when `PUBLIC_ENABLED=1` in `deploy/local.env` turns it on.
 
 The API is the only writer of events and the only minter of preview links.
-Each publish writes an immutable page version under
-`<ARTIFACTS_DIR>/pages/<pageId>/v<N>/` and points the gate's map file at it.
+A round publishes once: the first publish creates a draft under
+`<ARTIFACTS_DIR>/pages/<pageId>/v<N>/`, later publishes in that round replace the
+same directory, and round end freezes it. Identical file-tree hashes return the
+current version. Unrelated requests create a new page (`preview_new`); only an explicit user
+request updates an existing page (`preview_update` + page id + `confirmed`).
+A page is a folder whose entry is always `index.html`; extra files are assets or
+subpages of the same thing, not unrelated projects. The entry is never renamed
+or moved, only its contents change. Manual saves append final `manual` versions; rollback appends a
+`restore` version. The gate map always points at the current directory.
 
 ## Event contract
 
@@ -61,10 +67,10 @@ shell renders it as a preview card and mints fresh links via the API.
    and starts the agent loop against the model gateway. Pure chat never touches
    a sandbox.
 2. The first tool call claims a sandbox from the warm pool — gVisor for
-   `fs.*`/`shell.exec`/`net.fetch`, Kata for `browser.*` — and re-emits tokens
+   `file_*`/`shell_run`/`web_fetch`, Kata for `browser_*` — and re-emits tokens
    and tool calls/results into the task journal.
-3. `preview.publish` copies the task's `public/` tree into a new version,
-   rewrites the gate map and emits `preview.ready` with an HMAC link (host,
+3. `preview_new` / `preview_update` copy the task's `public/` tree into a new version,
+   rewrite the gate map and emit `preview.ready` with an HMAC link (host,
    path and expiry).
 4. Cancel aborts the stream and destroys sandboxes; idle and hard timeouts do
    the same. Artifacts outlive both so old links keep serving from disk.
@@ -81,18 +87,59 @@ shell renders it as a preview card and mints fresh links via the API.
   restored.
 - **HMAC grant in the path, not a cookie.** The gate verifies task, viewer,
   expiry and allowed origins; opaque-origin pages cannot send cookies anyway.
-- **Shared package over generated schemas.** No codegen step, no drift between
-  runtime and types; validation is hand-written and unit-tested.
+- **One tool pipeline.** Providers (core, history, connectors, cobuild,
+  onboarding, skills, catalog) only hand over tools and a policy; the single
+  middleware in `apps/api/src/tools/registry.ts` owns call/result events, the
+  guard, the timeout (configured, a tool may ask for up to 300 s), result
+  folding, the image hand-off, the three-failure breaker and the timing hooks.
+  Context accounting counts the characters of the live table instead of fixed
+  allowances.
+- **Schemas once.** Tool arguments are validated once, by the Zod schema built
+  from the shared definition; executors only add semantic checks (paths,
+  ranges) that a schema cannot express.
 - **In-process broker.** Sequence numbers are cheap and total; the database,
   files and events are the only durable state.
 - **PWA via `vite-plugin-pwa`.** Workbox `generateSW`, `navigateFallback` off
-  `/api/` and `/healthz`, `autoUpdate` registration.
+  `/api/` and `/healthz`, prompt registration that applies updates without a
+  prompt (see “Client updates”).
 - **assistant-ui primitives, not the styled kit.** The shell brings its own CSS
   and keeps the runtime adapter replaceable.
 - **Streamdown for markdown.** Token streams render incrementally with stable
   blocks; Tailwind supplies its utility layer.
 - **Dockerfile, not a devcontainer.** The image is the artifact under test; CI
   builds it on every push.
+
+## Client updates
+
+A deploy must reach open pages, including installed PWAs, without asking people
+to clear storage. The edge serves `index.html`, `sw.js` and the manifest with
+`Cache-Control: no-cache`; hashed `/assets/*` are immutable for 30 days. A
+service worker update therefore revalidates the shell, and the new build brings
+its own hashed files.
+
+The page checks `registration.update()` every 10 minutes while visible, once
+one minute after returning to the foreground, 15 seconds after a BFCache
+restore, and when the network comes back. Online checks are throttled to one every 15
+seconds and a failed fetch is ignored. When a waiting worker appears:
+
+- idle page: send `SKIP_WAITING`, reload on `controllerchange`, or at once if
+  another tab already activated the worker;
+- draft, picked file, send in flight or dictation: show “有新版本，发完这条就
+  换上新版” with an “立即更新” action, poll every 2 seconds and retry when all
+  of them clear; offline idle waits silently for the network.
+
+Activation has no unconditional reload timer. After 3 seconds the page only
+checks again whether it is safe and whether the worker is still waiting. A
+reload remembers its time in `sessionStorage` and does not repeat within 60
+seconds, so a slow or failed activation cannot reload in a loop. `clientsClaim`
+makes the activated worker control pages at once. A page running a pre-fix
+build still needs one cold open for the switch.
+
+Test a deploy with a persistent browser profile: load the old build, deploy the
+new one without clearing storage, and confirm the open page relaunches by
+itself when idle and waits while a draft is present. `npm run build -w
+@cellar/web && node e2e/sw-update.mjs` runs both paths against real service
+workers. A fresh profile each time hides them.
 
 ## Zing mint
 
@@ -148,7 +195,8 @@ editions and state all move inside one SQLite transaction per action.
   only by the pet owner. Files live under `<dataDir>/mint/media`.
 - **Platform catalog is material, not code.** Each directory under
   `ZING_DEFAULTS_DIR` (characters) or `ZING_DEFAULT_POTIONS_DIR` (potions)
-  carries a `manifest.json`; `index.json` adds order, Chinese labels,
+  carries a `manifest.json`; the sibling `ui/` carries the four mint-entry
+  videos/posters; `index.json` adds order, Chinese labels,
   `pending`, `price` and `edition`. Production registers at boot, dev/tests on
   first use. Files are copied into the media store so editing the source later
   does not break live pets. A roster entry that disappears is retired: the row
@@ -233,8 +281,8 @@ image: a character diff uses `cat/portrait.png` as the style reference, an
 appearance transform uses the pet's current portrait. `gen/image-prompt.ts`
 holds the two fixed templates; the agent only fills validated English slots
 (animal, colours, accessories), and the user's sentence never reaches the
-vendor. The portrait job is audited (stepped felt eyes, no mouth, head only,
-plain background, no text) before any dependent clip may dispatch; one failed
+vendor. The user portrait job is audited (stepped felt eyes, body and mouth kept when
+designed, plain background, no text) before any dependent clip may dispatch; one failed
 audit regenerates it, the second fails the attempt. Clean and watermarked images
 go through `storeImage`, exactly like clips.
 
@@ -264,20 +312,34 @@ activities live by fixed id, and a one-time newcomer campaign hands three mint
 vouchers. Claims are keyed by `(activity, user, period_key)` with Shanghai
 natural days (`Asia/Shanghai`, fixed +08:00); the unique key is the whole
 concurrency story for double taps. Conditions are a small name→checker table;
-`task_used_today` counts a task only after an assistant message or finished
-step, so a cancelled empty create does not qualify.
+`message_today` counts any line the reader sent today in any conversation
+(main, side, DM, group); the assistant and guests do not write as the reader.
 
 Credits now split per user into tradable and bound (`user:<id>:bound`). Bound
 money may only pay mint holds and extra drafts, spends bound first, and refunds
 back to the same account; shop, rights and bounties read the tradable balance.
 Vouchers are a separate append-only ledger and reserve one per order, refund on
 abandon/expiry. Item rewards take from a definition: a platform design
-(`operator_id = platform`, `edition_size = NULL`, never listed) is unlimited,
-while a user design still checks its ten copies.
+(`operator_id = platform`, never listed) is unlimited when `edition_size = NULL`
+and limited otherwise, while a user design still checks its ten copies.
 
 Invites are only reserved: add `kind = invite` and `invite_reward` to the
 reason CHECK, then let an invite link register a user and grant both sides
 through the same claim path once the code table exists.
+
+## Cards and site actions
+
+`cards` is one table and one JSON contract for every server-proposed card
+(`@cellar/shared` `CardView`). A card freezes what will happen; rendering and
+decision are separate. `site_action` payloads carry method, concrete path,
+params, body, cost and a SHA-256 fingerprint. Approval claims the row with
+`UPDATE … WHERE status = 'pending'`, so a double tap finds no second claim, then
+the server replays the frozen call through its own route stack (auth, Zod and
+balance checks run again). Nothing executes or costs credits before approval;
+pending cards expire after ten minutes. The action catalog is the subset of
+routes tagged `站内动作`, published as OpenAPI 3.1 at
+`/api/site-actions/openapi.json`. New abilities add a route declaration and a
+help page; `site_propose` lists the catalog, then freezes and needs no per-ability tool.
 
 ## Gaps
 

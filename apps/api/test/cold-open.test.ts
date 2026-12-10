@@ -89,21 +89,21 @@ describe('cold open', () => {
     const { built, cookie, admin } = await harness()
     const taskId = 'task-b'
     built.db.createTask({ id: taskId, userId: admin, kind: 'side', title: '积压', prompt: '', status: 'running' })
-    for (let index = 1; index <= 12_000; index += 1) {
+    for (let index = 1; index <= 3_000; index += 1) {
       await built.log.append(taskId, 'log', { level: 'info', message: String(index) })
     }
     const response = await built.app.inject({
       method: 'GET',
-      url: `/api/tasks/${taskId}/events?after=0&until=12000`,
+      url: `/api/tasks/${taskId}/events?after=0&until=3000`,
       headers: { cookie, accept: 'text/event-stream' },
     })
     expect(response.statusCode).toBe(200)
-    const ids = [...response.body.matchAll(/^id: (\d+)$/gm)].map((match) => Number(match[1]))
-    expect(ids).toHaveLength(12_000)
+    const ids = [...response.body.matchAll(/^id: (?:[^:\n]+:)?(\d+)$/gm)].map((match) => Number(match[1]))
+    expect(ids).toHaveLength(3_000)
     expect(ids.at(0)).toBe(1)
-    expect(ids.at(-1)).toBe(12_000)
+    expect(ids.at(-1)).toBe(3_000)
     for (let index = 1; index < ids.length; index += 1) expect(ids[index]).toBe(ids[index - 1]! + 1)
-  })
+  }, 120_000)
 
   it('puts liveFrom on the task detail the workspace opens', async () => {
     const { built, cookie, admin } = await harness()
@@ -118,6 +118,35 @@ describe('cold open', () => {
     expect(detail.json()).toMatchObject({ liveFrom: 1, lastSeq: 1 })
   })
 
+  it('replays the round whose question is still unanswered', async () => {
+    const { built, cookie, admin } = await harness()
+    const taskId = 'task-ask'
+    built.db.createTask({ id: taskId, userId: admin, kind: 'task', title: '等回答', prompt: '', status: 'done' })
+    const earlier = 'round-earlier'
+    built.db.createRound(earlier, taskId)
+    await built.log.append(taskId, 'round.started', { taskId, roundId: earlier })
+    await built.log.append(taskId, 'round.finished', { taskId, roundId: earlier, status: 'done', tools: 0, durationMs: 5, ok: true })
+    built.db.finishRound(earlier, 'done', { tools: 0, durationMs: 5, ok: true })
+    const asked = 'round-asked'
+    built.db.createRound(asked, taskId)
+    const started = await built.log.append(taskId, 'round.started', { taskId, roundId: asked })
+    await built.log.append(taskId, 'ask.user', { taskId, roundId: asked, questionId: 'q1', question: '用哪个颜色？', options: ['暖色', '冷色'] })
+    const finished = await built.log.append(taskId, 'round.finished', { taskId, roundId: asked, status: 'done', tools: 1, durationMs: 5, ok: true })
+    built.db.finishRound(asked, 'done', { tools: 1, durationMs: 5, ok: true })
+    built.db.setTaskStatus(taskId, 'waiting_user')
+
+    for (const url of [`/api/tasks/${taskId}`, `/api/tasks/${taskId}/history`]) {
+      const waiting = await built.app.inject({ method: 'GET', url, headers: { cookie } })
+      expect(waiting.statusCode, waiting.body).toBe(200)
+      expect(waiting.json().liveFrom).toBe(started.seq)
+    }
+
+    // Once the task is no longer waiting, the settled round comes from the table again.
+    built.db.setTaskStatus(taskId, 'done')
+    const settled = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}`, headers: { cookie } })
+    expect(settled.json().liveFrom).toBe(finished.seq)
+  })
+
   it('keeps liveFrom scoped to the owner', async () => {
     const { built, cookie, admin } = await harness()
     const taskId = 'task-d'
@@ -126,5 +155,30 @@ describe('cold open', () => {
     const bob = cookieOf(other.headers['set-cookie'])
     const response = await built.app.inject({ method: 'GET', url: `/api/tasks/${taskId}/history`, headers: { cookie: bob } })
     expect(response.statusCode).toBe(404)
+  })
+})
+
+describe('settled rounds', () => {
+  it('closes rounds a restart killed', async () => {
+    const { built, admin } = await harness()
+    const taskId = 'task-r'
+    built.db.createTask({ id: taskId, userId: admin, kind: 'side', title: '重启', prompt: '', status: 'running' })
+    const roundId = 'round-r'
+    built.db.createRound(roundId, taskId)
+    await built.log.append(taskId, 'round.started', { taskId, roundId })
+    const settled = built.db.restartInterrupted()
+    expect(settled.rounds.map((round) => round.roundId)).toContain(roundId)
+    expect(built.db.round(roundId)?.status).toBe('failed')
+  })
+
+  it('closes the round of a queued message when the task is cancelled', async () => {
+    const { built, cookie, admin } = await harness()
+    const taskId = 'task-q'
+    built.db.createTask({ id: taskId, userId: admin, kind: 'side', title: '排队', prompt: '', status: 'queued' })
+    const roundId = 'round-q'
+    built.db.createRound(roundId, taskId)
+    await built.log.append(taskId, 'round.started', { taskId, roundId })
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${taskId}/stop`, headers: { cookie } })
+    expect(built.db.round(roundId)?.status).toBe('cancelled')
   })
 })

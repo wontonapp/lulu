@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { HELP_EXEMPT, matchesRoute, ROUTES } from '@web/routes'
 import { buildApp, type BuiltApp } from '../src/app.js'
-import { readHelp } from '../src/connectors/builtin.js'
+import { HELP_SKILL, readHelp } from '../src/connectors/builtin.js'
 import { exposeConnectorTools } from '../src/connectors/expose.js'
 
 const HELP_DIR = path.resolve(import.meta.dirname, '../../../apps/web/public/help')
@@ -99,6 +99,11 @@ describe('help docs', () => {
 })
 
 describe('builtin help skill', () => {
+  it('says in its description which features it answers about', () => {
+    const description = /^description: (.*)$/m.exec(HELP_SKILL)?.[1] ?? ''
+    for (const word of ['主动来看看', '记忆', '模型', '定时', '连接']) expect(description).toContain(word)
+  })
+
   it('reads a page and refuses paths outside the help directory', async () => {
     expect((await readHelp('index.md')).content).toContain('# 噜噜帮助')
     await expect(readHelp('../routes.ts')).rejects.toThrow()
@@ -112,7 +117,7 @@ describe('builtin help skill', () => {
     const rows = (listed.json() as { connectors: { id: string; source: string; enabled: boolean }[] }).connectors
     const builtin = rows.find((row) => row.source === 'builtin')
     expect(builtin?.enabled).toBe(true)
-    expect(exposeConnectorTools(built.connectorStore, userId)).toHaveLength(2)
+    expect(exposeConnectorTools(built.connectorStore, userId)).toHaveLength(0)
 
     const removed = await built.app.inject({ method: 'DELETE', url: `/api/connectors/${builtin?.id}`, headers: { cookie } })
     expect((removed.json() as { removed: boolean }).removed).toBe(false)
@@ -121,7 +126,7 @@ describe('builtin help skill', () => {
 
     const off = await built.app.inject({ method: 'PATCH', url: `/api/connectors/${builtin?.id}`, headers: { cookie }, payload: { enabled: false } })
     expect((off.json() as { connector: { enabled: boolean } }).connector.enabled).toBe(false)
-    expect(exposeConnectorTools(built.connectorStore, userId)).toEqual([])
+    expect(built.connectorStore.forUser(userId)).toEqual([])
     const on = await built.app.inject({ method: 'PATCH', url: `/api/connectors/${builtin?.id}`, headers: { cookie }, payload: { enabled: true } })
     expect((on.json() as { connector: { enabled: boolean } }).connector.enabled).toBe(true)
   })

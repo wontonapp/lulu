@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { FriendPicker } from '../src/features/pets/friend-picker'
@@ -38,6 +39,18 @@ describe('friend picker', () => {
     expect(screen.getByText('李雷')).toBeTruthy()
     fireEvent.click(screen.getByText('李雷'))
     expect(change).toHaveBeenCalledWith('lilei')
+  })
+
+  it('shows the picked nickname instead of the account name', () => {
+    function Host() {
+      const [value, setValue] = useState('')
+      return <FriendPicker value={value} onChange={setValue} />
+    }
+    render(<Host />)
+    fireEvent.focus(screen.getByRole('textbox'))
+    fireEvent.click(screen.getByText('李雷'))
+    expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('李雷')
+    expect((screen.getByRole('textbox') as HTMLInputElement).value).not.toBe('lilei')
   })
 
   it('confirms a non-friend username with the display name', () => {

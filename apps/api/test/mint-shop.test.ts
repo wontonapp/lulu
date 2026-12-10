@@ -37,7 +37,7 @@ describe('shop', () => {
 
   it('sells to self and burns the fee, credits the operator', async () => {
     const { built, seller, sellerId, bob, bobId } = await setup()
-    const { itemId } = await mintItem(built, seller, 'character', { price: 5 })
+    const { itemId } = await mintItem(built, seller, 'character', { authorPrice: 5 })
     const operatorBefore = await balance(built, sellerId)
     const buyerBefore = await balance(built, bobId)
     const burnBefore = built.mint.credits.balance('burn')
@@ -54,7 +54,7 @@ describe('shop', () => {
   it('gifts to another registered user', async () => {
     const { built, seller, bob, carol } = await setup()
     const carolId = await userIdOf(built, 'carol')
-    const { itemId } = await mintItem(built, seller, 'character', { price: 3 })
+    const { itemId } = await mintItem(built, seller, 'character', { authorPrice: 3 })
     const gift = await call(built, 'POST', `/api/mint/items/${itemId}/buy`, bob, { recipient: 'carol' })
     expect(gift.statusCode, gift.body).toBe(201)
     expect(gift.json().pet).toMatchObject({ owner_id: carolId, via: 'gift', paid_by: bob ? (await userIdOf(built, 'bob')) : '' })
@@ -64,7 +64,7 @@ describe('shop', () => {
 
   it('runs out after ten copies and reports sold_out', async () => {
     const { built, seller, bob } = await setup()
-    const { itemId } = await mintItem(built, seller, 'character', { price: 1 })
+    const { itemId } = await mintItem(built, seller, 'character', { authorPrice: 1 })
     for (let index = 0; index < 9; index += 1) {
       const bought = await call(built, 'POST', `/api/mint/items/${itemId}/buy`, bob)
       expect(bought.statusCode, `${index}: ${bought.body}`).toBe(201)
@@ -83,7 +83,7 @@ describe('shop', () => {
     const dave = await login(built, 'dave')
     const daveId = await userIdOf(built, 'dave')
     await grant(built, adminCookie, daveId, 20)
-    const { itemId } = await mintItem(built, seller, 'character', { price: 2 })
+    const { itemId } = await mintItem(built, seller, 'character', { authorPrice: 2 })
     built.db.raw.prepare('UPDATE item_definitions SET issued = 9 WHERE id = ?').run(itemId)
 
     const results = await Promise.all([
@@ -99,7 +99,7 @@ describe('shop', () => {
 
   it('lets a new account buy', async () => {
     const { built, seller, adminCookie } = await setup()
-    const { itemId } = await mintItem(built, seller, 'character', { price: 2 })
+    const { itemId } = await mintItem(built, seller, 'character', { authorPrice: 2 })
     const buyer = await user(built, adminCookie, 'buyer')
     await grant(built, adminCookie, await userIdOf(built, 'buyer'), 10)
     const response = await call(built, 'POST', `/api/mint/items/${itemId}/buy`, buyer)
@@ -109,10 +109,10 @@ describe('shop', () => {
   it('blocks non-operators', async () => {
     const { built, seller, bob } = await setup()
     const { itemId } = await mintItem(built, seller, 'character')
-    const notOperator = await call(built, 'POST', `/api/mint/items/${itemId}/list`, bob, { price: 4 })
+    const notOperator = await call(built, 'POST', `/api/mint/items/${itemId}/list`, bob, { authorPrice: 4 })
     expect(notOperator.statusCode).toBe(403)
     expect(errorCode(notOperator)).toBe('not_operator')
-    const newcomer = await call(built, 'POST', `/api/mint/items/${itemId}/list`, await guest(built), { price: 4 })
+    const newcomer = await call(built, 'POST', `/api/mint/items/${itemId}/list`, await guest(built), { authorPrice: 4 })
     expect(newcomer.statusCode).toBe(403)
     expect(errorCode(newcomer)).toBe('not_operator')
   })

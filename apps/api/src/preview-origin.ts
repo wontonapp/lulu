@@ -63,9 +63,15 @@ export function previewOrigin(
   publicEnabled = process.env.PUBLIC_ENABLED !== '0',
 ): string | undefined {
   const scheme = proto === 'https' ? 'https:' : 'http:'
-  const name = host.replace(/:\d+$/, '').toLowerCase().replace(/\.$/, '')
+  let here: URL
+  try {
+    here = new URL(`${scheme}//${host.toLowerCase().replace(/\.(?=:\d+$|$)/, '')}`)
+  } catch {
+    return undefined
+  }
+  const name = here.hostname
   const usable = publicEnabled ? sources.parents : sources.parents.filter((source) => source.public !== true)
-  const hit = usable.find((source) => source.parent.protocol === scheme && source.parent.hostname === name)
+  const hit = usable.find((source) => source.parent.origin === here.origin)
   if (hit) return hit.preview
   if (!publicEnabled) return undefined
   const pattern = sources.patterns.find((source) => name.endsWith(source.suffix) && name !== source.suffix.slice(1))

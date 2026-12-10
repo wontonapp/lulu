@@ -6,6 +6,8 @@ export interface PushState {
   publicKey: string
   subscribed: number
   reachable: boolean
+  /** Another channel (webhook, WeChat) or a push subscription already reaches the reader. */
+  any: boolean
 }
 
 export const pushKey = ['push'] as const
@@ -40,7 +42,8 @@ async function ensureServiceWorker(): Promise<ServiceWorkerRegistration> {
 
 /** Permission → service worker → subscription → server. Must run from a click. */
 export async function enablePush(publicKey: string): Promise<void> {
-  if (!pushSupported()) throw new Error('这个地址需要 https 才能开通知')
+  if (typeof window !== 'undefined' && !window.isSecureContext) throw new Error('这个地址需要 https 才能开通知')
+  if (!pushSupported()) throw new Error('这个浏览器不支持推送')
   const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission()
   if (permission !== 'granted') throw new Error('浏览器没有允许通知')
   const registration = await ensureServiceWorker()

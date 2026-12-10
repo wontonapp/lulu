@@ -1,3 +1,10 @@
+import { publicUrl } from '../public-origin.js'
+export { PublicOriginError } from '../public-origin.js'
+
+function absolute(url: string, origin: string): string {
+  return /^https?:\/\//i.test(url) || url.startsWith('/') ? publicUrl(url, origin) : url
+}
+
 /**
  * WeChat bubbles are plain text. Keep code and tables, strip decorative
  * Markdown, and make in-site links absolute.
@@ -35,12 +42,6 @@ export function toText(markdown: string, origin: string): string {
     out.push(text)
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim()
-}
-
-function absolute(url: string, origin: string): string {
-  if (/^https?:\/\//i.test(url)) return url
-  if (url.startsWith('/')) return `${origin.replace(/\/$/, '')}${url}`
-  return url
 }
 
 /** Split on paragraphs, then lines, then spaces; never above `limit`. */

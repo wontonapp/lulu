@@ -1,6 +1,7 @@
 import { jsonSchema, tool, type ToolSet } from 'ai'
 
 import type { HistoryService } from './service.js'
+import { ToolError } from '../tools.js'
 
 const OBJECT = { type: 'object', additionalProperties: false } as const
 
@@ -8,28 +9,22 @@ interface Hook {
   userId: string
   taskId: string
   kind: 'main' | 'side' | 'task' | 'friend' | 'group' | 'cobuild'
-  emit: (kind: 'tool.call' | 'tool.result', payload: Record<string, unknown>) => Promise<unknown>
-  onCall?(): void
-  onError?(): void
 }
 
-/** Five read-only tools for the main chat; a side chat only searches the main. */
+/** Five read-only tools for the owner's chats; a side chat only searches the main, a card keeps all five for older work. */
+export const HISTORY_TOOL_NAMES = ['search_history', 'read_history', 'list_work', 'list_work_files', 'read_work_file']
+
 export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet {
-  if (hook.kind === 'task') return {}
-  const main = hook.kind === 'main'
+  if (hook.kind !== 'main' && hook.kind !== 'side' && hook.kind !== 'task') return {}
+  const main = hook.kind === 'main' || hook.kind === 'task'
   const tools: ToolSet = {}
-  const run = async <T>(name: string, args: Record<string, unknown>, callId: string, work: () => T | Promise<T>): Promise<T> => {
-    hook.onCall?.()
-    await hook.emit('tool.call', { taskId: hook.taskId, callId, name, args })
+  const run = async <T>(work: () => T | Promise<T>): Promise<T> => {
     try {
-      const result = await work()
-      await hook.emit('tool.result', { taskId: hook.taskId, callId, ok: true, result })
-      return result
+      return await work()
     } catch (error) {
-      hook.onError?.()
       const code = (error as { code?: string }).code
-      await hook.emit('tool.result', { taskId: hook.taskId, callId, ok: false, error: (error as Error).message, category: code ?? 'tool_failed' })
-      throw new Error((error as Error).message || '查不到')
+      const message = (error as Error).message || '查不到'
+      throw new ToolError(code === 'invalid_input' ? 'invalid_input' : 'tool_failed', message)
     }
   }
 
@@ -45,7 +40,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
       required: ['query'],
     }),
     execute: (args: Record<string, unknown>, options: { toolCallId: string }) =>
-      run('search_history', args, options.toolCallId, () => service.search(hook.userId, hook.kind, hook.taskId, { query: String(args.query ?? ''), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}), ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}) })),
+      run(() => service.search(hook.userId, hook.kind, hook.taskId, { query: String(args.query ?? ''), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}), ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}) })),
   })
 
   tools.read_history = tool({
@@ -53,7 +48,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
     inputSchema: jsonSchema({
       ...OBJECT,
       properties: {
-        work_id: { type: 'string', description: '要读的对话或任务 id；不填读当前主对话' },
+        work_id: { type: 'string', description: '要读的对话 id；不填读当前对话（临时会话读主对话）' },
         anchor: { type: 'string', description: '从哪条消息开始，用搜索结果里的 messageId' },
         direction: { type: 'string', enum: ['before', 'after'], description: '往前还是往后，默认 before' },
         cursor: { type: 'string', description: '长消息续读或翻页游标' },
@@ -61,7 +56,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
       required: ['anchor'],
     }),
     execute: (args: Record<string, unknown>, options: { toolCallId: string }) =>
-      run('read_history', args, options.toolCallId, () =>
+      run(() =>
         service.read(hook.userId, hook.kind, hook.taskId, {
           ...(typeof args.work_id === 'string' ? { workId: args.work_id } : {}),
           anchor: String(args.anchor ?? ''),
@@ -74,7 +69,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
   if (!main) return tools
 
   tools.list_work = tool({
-    description: '用户问“刚才那个网页做好了吗”“另外那个任务怎样了”时，先用它列旁聊和任务卡：带状态、一句话进展和交付物（名字、版本、能不能预览、发没发布）。默认 5 条最多 10 条，当前主对话在最前（current: true），每条都带交付物。',
+    description: '用户问“刚才那个网页做好了吗”“另外那件事怎样了”时，先用它列临时会话和后台卡片：带状态、一句话进展和文件（名字、版本、能不能预览、发没发布）。默认 5 条最多 10 条，当前主对话在最前（current: true），每条都带文件。',
     inputSchema: jsonSchema({
       ...OBJECT,
       properties: {
@@ -85,13 +80,13 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
       },
     }),
     execute: (args: Record<string, unknown>, options: { toolCallId: string }) =>
-      run('list_work', args, options.toolCallId, () => service.listWork(hook.userId, { ...(typeof args.query === 'string' ? { query: args.query } : {}), ...(typeof args.status === 'string' ? { status: args.status } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}), ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}) })),
+      run(() => service.listWork(hook.userId, { ...(typeof args.query === 'string' ? { query: args.query } : {}), ...(typeof args.status === 'string' ? { status: args.status } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}), ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}) })),
   })
 
   tools.list_work_files = tool({
-    description: '列一个旁聊或任务卡交付过的文件，最多 16 项，带版本、能不能预览、发没发布。',
+    description: '列一个临时会话或后台卡片交付过的文件，最多 16 项，带版本、能不能预览、发没发布。',
     inputSchema: jsonSchema({ ...OBJECT, properties: { work_id: { type: 'string', description: '对话或任务 id' } }, required: ['work_id'] }),
-    execute: (args: Record<string, unknown>, options: { toolCallId: string }) => run('list_work_files', args, options.toolCallId, () => service.listFiles(hook.userId, hook.kind, hook.taskId, String(args.work_id ?? ''))),
+    execute: (args: Record<string, unknown>, options: { toolCallId: string }) => run(() => service.listFiles(hook.userId, hook.kind, hook.taskId, String(args.work_id ?? ''))),
   })
 
   tools.read_work_file = tool({
@@ -99,7 +94,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
     inputSchema: jsonSchema({
       ...OBJECT,
       properties: {
-        work_id: { type: 'string', description: '对话或任务 id' },
+        work_id: { type: 'string', description: '对话 id' },
         file_id: { type: 'string', description: 'list_work_files 返回的 id' },
         version: { type: 'number', description: 'list_work_files 返回的 version' },
         cursor: { type: 'string', description: '续读游标' },
@@ -107,7 +102,7 @@ export function buildHistoryTools(service: HistoryService, hook: Hook): ToolSet 
       required: ['work_id', 'file_id', 'version'],
     }),
     execute: (args: Record<string, unknown>, options: { toolCallId: string }) =>
-      run('read_work_file', args, options.toolCallId, () =>
+      run(() =>
         service.readFile(hook.userId, hook.kind, hook.taskId, {
           workId: String(args.work_id ?? ''),
           fileId: String(args.file_id ?? ''),

@@ -15,10 +15,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FILE=${PREVIEW_ORIGINS_FILE:-$ROOT/deploy/preview-sources.json}
 mode=${1:?用法：preview-sources.sh csp|frame-src|frame-ancestors|preview <proto> <host>}
-PUBLIC=${PUBLIC_ENABLED:-}
-if [ -z "$PUBLIC" ] && [ -f "$ROOT/deploy/public-mode.conf" ]; then
-  PUBLIC=$(sed -n 's/^PUBLIC_ENABLED=//p' "$ROOT/deploy/public-mode.conf")
-fi
+. "$ROOT/scripts/public-enabled.sh"
+PUBLIC=$(resolve_public_enabled "$(read_public_enabled "${ATELIER_LOCAL_ENV:-$ROOT/deploy/local.env}")" "${PUBLIC_ENABLED-}") || exit 1
 
 node - "$FILE" "$mode" "${2:-}" "${3:-}" "${DIRECT_ENABLED:-1}" "${DIRECT_PREVIEW_HOST:-}" "${PUBLIC:-1}" <<'NODE'
 const { readFileSync } = require('node:fs')
@@ -81,11 +79,12 @@ switch (mode) {
   }
   case 'preview': {
     const scheme = argProto === 'https' ? 'https:' : 'http:'
-    const host = argHost.replace(/:\d+$/, '').toLowerCase()
-    const hit = parents.find(({ parent }) => parent.protocol === scheme && parent.hostname === host)
+    const here = new URL(`${scheme}//${argHost.toLowerCase().replace(/\.(?=:|$)/, '')}`)
+    const host = here.hostname
+    const hit = parents.find(({ parent }) => parent.origin === here.origin)
     const pattern = patterns.find(({ suffix }) => host.endsWith(suffix) && host !== suffix.slice(1))
     const preview = hit?.preview.origin ?? pattern?.preview.origin
-    if (!preview) fail(`没有这个入口：${scheme}//${host}`)
+    if (!preview) fail(`没有这个入口：${here.origin}`)
     process.stdout.write(`${preview}\n`)
     break
   }

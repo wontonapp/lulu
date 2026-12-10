@@ -65,7 +65,7 @@ async function dirs2(): Promise<{ dataDir: string; home: string }> {
 it('verifies, unpacks and maps user_config', async () => {
   const { dataDir, home } = await dirs2()
   const { file, sha } = await bundle(manifest)
-  const staged = await stageMcpb({ url: await serve(file), sha256: sha, dataDir, home, previewId: 'p1', proxy: '' })
+  const staged = await stageMcpb({ url: await serve(file), sha256: sha, dataDir, home, previewId: 'p1', proxy: '', allowPrivate: true })
   expect(staged.command).toContain('node /home/.connectors/p1/server/index.js')
   expect(staged.env.KEY).toBe('${key}')
   expect(staged.fields).toMatchObject([{ key: 'key', required: true, secret: true }])
@@ -75,8 +75,8 @@ it('rejects a wrong hash and an escaping entry point', async () => {
   const { dataDir, home } = await dirs2()
   const { file } = await bundle(manifest)
   const url = await serve(file)
-  await expect(stageMcpb({ url, sha256: '0'.repeat(64), dataDir, home, previewId: 'p1', proxy: '' })).rejects.toThrow('SHA-256')
+  await expect(stageMcpb({ url, sha256: '0'.repeat(64), dataDir, home, previewId: 'p1', proxy: '', allowPrivate: true })).rejects.toThrow('SHA-256')
 
   const bad = await bundle({ ...manifest, server: { type: 'node', entry_point: '../x.js' } })
-  await expect(stageMcpb({ url: await serve(bad.file), sha256: bad.sha, dataDir, home, previewId: 'p2', proxy: '' })).rejects.toThrow('入口')
+  await expect(stageMcpb({ url: await serve(bad.file), sha256: bad.sha, dataDir, home, previewId: 'p2', proxy: '', allowPrivate: true })).rejects.toThrow('入口')
 })

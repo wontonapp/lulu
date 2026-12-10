@@ -12,6 +12,7 @@ const capped = {
   tokensPerPoint: 1_000,
   defaultGroupPoints: 200,
   presets: [] as Preset[],
+  usedPoints: 0,
   checks: [],
   rules: [{ scope: 'all', name: '全部', points: 800, period: 'day', action: 'pause' }],
   changes: [],
@@ -69,7 +70,7 @@ function mount(): void {
 }
 
 describe('total cap input', () => {
-  it('saves a typed number above the slider range', async () => {
+  it('saves a typed number above any preset', async () => {
     current = capped
     mount()
     const input = (await screen.findByLabelText('总上限点数')) as HTMLInputElement
@@ -80,11 +81,20 @@ describe('total cap input', () => {
     expect(saved[0]?.text).toBe('全部: 25000点/天 暂停')
   })
 
+  it('shows the points used today even with no cap', async () => {
+    Object.assign(current, { checks: [], usedPoints: 42 })
+    mount()
+    expect(await screen.findByText('42 点数')).toBeTruthy()
+  })
+
   it('sets a preset while no cap exists', async () => {
     mount()
-    const preset = await screen.findByRole('button', { name: '日常' })
+    const preset = await screen.findByRole('button', { name: /^日常/ })
     expect(preset.getAttribute('aria-pressed')).toBe('false')
     fireEvent.click(preset)
+    expect(preset.getAttribute('aria-pressed')).toBe('true')
+    expect(saved.length).toBe(0)
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
     await waitFor(() => expect(saved.length).toBe(1))
     expect(saved[0]?.text).toContain('全部: 2500点/天')
   })

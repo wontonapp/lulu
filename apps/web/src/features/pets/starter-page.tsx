@@ -3,12 +3,12 @@ import { Spinner } from '@/components/ui/spinner'
 import { useState } from 'react'
 import { useNavigate } from 'react-router'
 
-import { Mark } from '@/components/brand'
-import { PetPlaceholder } from '@/components/step-eyes'
+import { CatHead } from '@/components/cat-head'
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 
+import { ChangeLookPage } from './change-look-page'
 import { usePickStarter, useStarter } from './data'
 import { petError } from './labels'
 import { Cover } from './media'
@@ -17,7 +17,7 @@ import type { Pet, StarterRole } from './types'
 function Card({ role, onPicked }: { role: StarterRole; onPicked: (pet: Pet) => void }) {
   const pick = usePickStarter()
   const [error, setError] = useState('')
-  const [preview, setPreview] = useState(true)
+  const [preview, setPreview] = useState(false)
   const [picked, setPicked] = useState(false)
   const choose = (): void => {
     setError('')
@@ -32,14 +32,17 @@ function Card({ role, onPicked }: { role: StarterRole; onPicked: (pet: Pet) => v
   return (
     <article className={picked ? 'relative overflow-hidden rounded-xl border-2 border-ok bg-card' : 'overflow-hidden rounded-xl border bg-card'}>
       {picked && (
-        <div className="absolute inset-x-0 top-0 z-10 flex items-center justify-center gap-1 bg-ok py-1.5 text-sm text-white"><Check className="size-4" /> 选好了</div>
+        <div className="absolute inset-x-0 top-0 z-10 flex items-center justify-center gap-1 bg-ok py-1.5 text-sm text-primary-foreground"><Check className="size-4" /> 选好了</div>
       )}
       <Cover
         clip={role.clips.find((clip) => clip.name.startsWith('idle')) ?? role.clips[0]}
         portrait={role.portrait}
+        portraitFallback={role.portraitFallback}
+        transparent={role.transparentPortrait}
         alt={role.name}
         className="rounded-none border-0"
         active={preview || picked}
+        noToggle
         onClick={() => setPreview(true)}
       />
       <div className="space-y-2 p-3">
@@ -57,8 +60,8 @@ export function StarterPicker({ onPicked }: { onPicked: (pet: Pet) => void }) {
   const starter = useStarter()
   if (starter.isPending) {
     return (
-      <div className="flex gap-3 overflow-x-hidden">
-        {[0, 1, 2].map((i) => <Skeleton key={i} className="aspect-[4/5] min-w-[75%] flex-1 sm:min-w-0" />)}
+      <div className="grid gap-3 sm:grid-cols-3">
+        {[0, 1, 2].map((i) => <Skeleton key={i} className="aspect-[4/5]" />)}
       </div>
     )
   }
@@ -66,30 +69,27 @@ export function StarterPicker({ onPicked }: { onPicked: (pet: Pet) => void }) {
   if (!starter.data.available) {
     return (
       <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed py-10 text-center">
-        <PetPlaceholder className="size-14" />
+        <CatHead className="size-14 rounded-full" />
         <p className="text-sm text-muted-foreground">已经选好了</p>
         <Button variant="outline" asChild>
-          <a href="/pets">去看我的猫</a>
+          <a href="/pets">去看我的噜噜</a>
         </Button>
       </div>
     )
   }
   return (
-    <div className="scrollbar-thin flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1 max-sm:-mx-4 max-sm:scroll-px-4 max-sm:px-4 sm:overflow-visible">
-      {starter.data.roles.map((role) => (
-        <div key={role.id} className="min-w-[72%] snap-center sm:min-w-0 sm:flex-1">
-          <Card role={role} onPicked={onPicked} />
-        </div>
-      ))}
+    <div className="grid gap-3 sm:grid-cols-3">
+      {starter.data.roles.map((role) => <Card key={role.id} role={role} onPicked={onPicked} />)}
     </div>
   )
 }
 
 export function StarterPage() {
   const navigate = useNavigate()
+  const starter = useStarter()
+  if (starter.data?.available === false) return <ChangeLookPage />
   return (
     <div className="mx-auto max-w-4xl px-4 py-4">
-      <p className="mb-3 text-sm text-muted-foreground">挑一只，以后它陪你一起玩。</p>
       <StarterPicker onPicked={() => navigate('/', { replace: true })} />
     </div>
   )
@@ -100,10 +100,7 @@ export function WelcomePage() {
   const navigate = useNavigate()
   return (
     <div className="mx-auto flex min-h-dvh max-w-3xl flex-col justify-start px-4 pt-10 pb-8 sm:justify-center sm:pt-8">
-      <div className="space-y-1 pb-5">
-        <Mark className="mb-3 size-10 rounded-xl" />
-        <h1 className="text-lg font-semibold">先挑一只噜噜，它就是你的样子</h1>
-      </div>
+      <h1 className="pb-5 text-lg font-semibold">先挑一只噜噜</h1>
       <StarterPicker onPicked={() => navigate('/', { replace: true })} />
     </div>
   )

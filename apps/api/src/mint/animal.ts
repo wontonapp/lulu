@@ -1,6 +1,6 @@
 /**
  * Cat and dog designs may repeat already minted ones; every other animal
- * still goes through the text and portrait similarity gates.
+ * still goes through the structured similarity gate.
  */
 export function catOrDog(request: Record<string, unknown>): boolean {
   const appearance = request.appearance as { animal?: unknown } | undefined

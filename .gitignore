@@ -1,4 +1,5 @@
 node_modules/
+.cache/
 dist/
 coverage/
 *.tsbuildinfo
@@ -24,3 +25,5 @@ e2e/shots/
 deploy/local.env
 deploy/magpie/magpie.env
 leak-words.txt
+deploy/magpie/bin/smokescreen
+deploy/magpie/bin/.x.*

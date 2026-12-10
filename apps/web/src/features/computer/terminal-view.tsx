@@ -45,7 +45,7 @@ function RunningBadge({ tool, live }: { tool: ToolView; live: boolean }) {
   return (
     <div className="pointer-events-none absolute right-3 bottom-2 flex items-center gap-1.5 rounded-full bg-[#2a2622]/90 px-2.5 py-1 text-[11px] text-[#e9e4da]">
       <span className="size-1.5 animate-breathe rounded-full bg-seal" />
-      命令运行中{live && Number.isFinite(started) && now > started ? ` · ${formatDuration(now - started)}` : ''}
+      正在运行{live && Number.isFinite(started) && now > started ? ` · ${formatDuration(now - started)}` : ''}
     </div>
   )
 }
@@ -117,7 +117,7 @@ export function TerminalView({ lines, running, live }: { lines: TermLine[]; runn
         <div className="pointer-events-none absolute inset-0 grid place-items-center">
           <div className="flex flex-col items-center gap-2 text-center text-[13px] text-[#a39a8e]">
             <SquareTerminal className="size-5" />
-            终端还没有输出
+            还没有运行记录
           </div>
         </div>
       )}

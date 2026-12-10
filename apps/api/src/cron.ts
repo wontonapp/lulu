@@ -13,32 +13,59 @@ export interface CronSpec {
   invalid?: true
 }
 
+const FIELDS = /^[\d*,/-]+(?: [\d*,/-]+){4}$/
+
+const parseFields = (expression: string) => CronExpressionParser.parse(expression, { strict: false }).fields
+const setOf = (values: (number | string)[]): Set<number> => new Set(values.map(Number))
+
 /** Parses a 5-field cron expression; invalid input throws. */
 export function parseCron(expression: string): CronSpec {
-  if (expression.trim().split(/\s+/).length !== 5) throw new Error('cron needs 5 fields')
+  if (!FIELDS.test(expression.trim())) throw new Error('cron needs 5 fields of digits, , * / -')
+  const parts = expression.trim().split(/\s+/)
+  const domRaw = parts[2]!
+  const dowRaw = parts[4]!
+  const domStar = domRaw.startsWith('*')
+  const dowStar = dowRaw.startsWith('*')
+  const schedule = domStar && !dowStar ? [...parts.slice(0, 2), '*', ...parts.slice(3)] : parts
   let fields
   try {
-    fields = CronExpressionParser.parse(expression, { strict: false }).fields
+    fields = parseFields(parts.join(' '))
   } catch (error) {
-    if (error instanceof Error && error.message === 'Invalid explicit day of month definition') {
-      return { expression, minute: new Set(), hour: new Set(), dom: new Set(), month: new Set(), dow: new Set(), domStar: false, dowStar: false, invalid: true }
+    if (!(error instanceof Error) || error.message !== 'Invalid explicit day of month definition') throw error
+    if (dowStar) return { expression, minute: new Set(), hour: new Set(), dom: new Set(), month: new Set(), dow: new Set(), domStar, dowStar, invalid: true }
+    // The weekday rescues an unreachable day; keep the real day set for tests.
+    fields = parseFields([...parts.slice(0, 2), '*', ...parts.slice(3)].join(' '))
+    const withDay = parseFields([...parts.slice(0, 3), '1,3,5,7,8,10,12', ...parts.slice(4)].join(' ')).dayOfMonth
+    const dow = setOf(fields.dayOfWeek.values)
+    if (dow.has(7)) {
+      dow.delete(7)
+      dow.add(0)
     }
-    throw error
+    return {
+      expression: [...parts.slice(0, 2), '*', ...parts.slice(3)].join(' '),
+      minute: setOf(fields.minute.values),
+      hour: setOf(fields.hour.values),
+      dom: setOf(withDay.values),
+      month: setOf(fields.month.values),
+      dow,
+      domStar,
+      dowStar,
+    }
   }
-  const dow = new Set(fields.dayOfWeek.values.map((value) => Number(value)))
+  const dow = setOf(fields.dayOfWeek.values)
   if (dow.has(7)) {
     dow.delete(7)
     dow.add(0)
   }
   return {
-    expression,
-    minute: new Set(fields.minute.values.map(Number)),
-    hour: new Set(fields.hour.values.map(Number)),
-    dom: new Set(fields.dayOfMonth.values.map(Number)),
-    month: new Set(fields.month.values.map(Number)),
+    expression: schedule.join(' '),
+    minute: setOf(fields.minute.values),
+    hour: setOf(fields.hour.values),
+    dom: setOf(fields.dayOfMonth.values),
+    month: setOf(fields.month.values),
     dow,
-    domStar: fields.dayOfMonth.isWildcard,
-    dowStar: fields.dayOfWeek.isWildcard,
+    domStar,
+    dowStar,
   }
 }
 
@@ -54,11 +81,10 @@ export function assertTimezone(timezone: string): void {
 export function nextCronRun(spec: CronSpec, timezone: string, afterMs: number): number | null {
   if (spec.invalid) return null
   try {
-    let cursor = afterMs
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const at = CronExpressionParser.parse(spec.expression, { currentDate: new Date(cursor), tz: timezone, strict: false }).next().getTime()
+    const next = CronExpressionParser.parse(spec.expression, { currentDate: new Date(afterMs), tz: timezone, strict: false })
+    for (let step = 0; step < 64; step += 1) {
+      const at = next.next().getTime()
       if (at > afterMs) return at
-      cursor = at
     }
     return null
   } catch {

@@ -5,12 +5,13 @@ import type { SessionUser } from '../auth.js'
 import { HttpError } from '../tasks.js'
 import type { Defaults } from '../gen/defaults.js'
 import { itemById, parseManifest, viewItem } from './items.js'
-import { clipFileNames, draftMediaPath, itemMediaPath, petMediaPath, PORTRAIT, safeMediaName, sendMedia } from './media.js'
+import { alphaNames, alphaPortrait, clipFileNames, draftMediaPath, itemMediaPath, petMediaPath, PORTRAIT, safeMediaName, sendMedia } from './media.js'
 import { STARTER_CHARACTERS } from './constants.js'
 import type { MintMedia } from '../gen/media.js'
 import type { Analytics } from '../analytics/service.js'
 import type { Mint } from './service.js'
 import type { DraftRow, ItemRow, MintKind, PetRow } from './types.js'
+import { seedGreeting } from '../onboarding/checklist.js'
 
 export interface MintReadOptions {
   mint: Mint
@@ -28,7 +29,19 @@ const STARTERS = STARTER_CHARACTERS as readonly string[]
 /** File names a row actually declares; the route never serves stray files. */
 function itemFiles(row: ItemRow): Set<string> {
   const clips = JSON.parse(row.clips) as { portrait?: { fileId?: string } }[]
-  return new Set([...(row.kind === 'character' || clips[0]?.portrait?.fileId ? [PORTRAIT] : []), ...clipFileNames(clips)])
+  const names = new Set([...(row.kind === 'character' || clips[0]?.portrait?.fileId ? [PORTRAIT] : []), ...clipFileNames(clips)])
+  const manifest = parseManifest(row) as unknown as Record<string, unknown>
+  const portrait = alphaPortrait(manifest)
+  if (portrait) {
+    names.add(portrait.png)
+    names.add(portrait.webp)
+    names.add('portrait-alpha-384.webp')
+  }
+  for (const entry of Object.values(alphaNames(manifest) ?? {})) {
+    if (entry.webm) names.add(entry.webm)
+    if (entry.hevc) names.add(entry.hevc)
+  }
+  return names
 }
 
 export const mintReadRoutes: FastifyPluginAsync<MintReadOptions> = async (app, options) => {
@@ -63,7 +76,7 @@ export const mintReadRoutes: FastifyPluginAsync<MintReadOptions> = async (app, o
 
   app.get<{ Params: { name: string } }>('/mint/ui/:name', async (request, reply) => {
     const file = options.defaults.uiFile(request.params.name)
-    if (!file) throw new HttpError(404, 'not_found', '没有这个界面素材')
+    if (!file) throw new HttpError(404, 'not_found', '缺少界面素材，或文件名不对')
     return reply.type(file.mime).header('cache-control', 'public, max-age=86400').send(file.bytes)
   })
 
@@ -79,7 +92,7 @@ export const mintReadRoutes: FastifyPluginAsync<MintReadOptions> = async (app, o
     const me = user(request)
     options.activities.onAccess(me.id)
     await options.defaults.ensure()
-    const pet = options.defaults.pick(mint, me.id, request.params.id)
+    const pet = options.defaults.pick(mint, me.id, request.params.id, (picked) => seedGreeting(mint.db, me.id, picked.name))
     options.analytics.track(me, 'onboarding.step', { step: 'pet_picked' })
     return reply.code(201).send({ pet })
   })
@@ -139,17 +152,24 @@ export const mintReadRoutes: FastifyPluginAsync<MintReadOptions> = async (app, o
   // Media ----------------------------------------------------------------
 
   app.get<{ Params: { id: string; name: string } }>('/mint/media/items/:id/:name', async (request, reply) => {
-    const me = user(request)
+    // Decide the session before touching the table: a non-starter id is 401 to
+    // strangers, not a 404/401 oracle over minted ids.
+    const starter = STARTERS.includes(request.params.id)
+    const me = options.resolveUser(request)
+    if (!me && !starter) {
+      if (request.headers.cookie) reply.header('clear-site-data', '"cache"')
+      throw new HttpError(401, 'unauthorized', 'login required')
+    }
     const item = itemById(mint.db, request.params.id)
     if (!item) throw new HttpError(404, 'not_found', '作品不存在')
-    if (me.role !== 'admin' && item.status === 'active' && parseManifest(item).pending === true && !STARTERS.includes(item.id)) {
+    if (me && me.role !== 'admin' && item.status === 'active' && parseManifest(item).pending === true && !starter) {
       throw new HttpError(404, 'not_found', '作品不存在')
     }
     const name = mediaName(request.params.name)
     const file = options.media.byItem(item.id, name)
-    if (file) return options.media.send(request, reply, file)
+    if (file) return options.media.send(request, reply, file, starter ? 'public' : 'private')
     if (!itemFiles(item).has(name)) throw new HttpError(404, 'not_found', '文件不存在')
-    return sendMedia(request, reply, itemMediaPath(mint.dataDir, item.id, name))
+    return sendMedia(request, reply, itemMediaPath(mint.dataDir, item.id, name), starter ? 'public' : 'private')
   })
 
   app.get<{ Params: { id: string; name: string } }>('/mint/media/drafts/:id/:name', async (request, reply) => {
@@ -168,9 +188,9 @@ export const mintReadRoutes: FastifyPluginAsync<MintReadOptions> = async (app, o
       if (clean) throw new HttpError(404, 'not_found', '文件不存在')
     }
     const file = options.media.byDraft(draft.id, name)
-    if (file) return options.media.send(request, reply, file)
+    if (file) return options.media.send(request, reply, file, 'draft')
     if (!clipFileNames(JSON.parse(draft.files)).includes(name)) throw new HttpError(404, 'not_found', '文件不存在')
-    return sendMedia(request, reply, draftMediaPath(mint.dataDir, draft.id, name))
+    return sendMedia(request, reply, draftMediaPath(mint.dataDir, draft.id, name), 'draft')
   })
 
   app.get<{ Params: { id: string; name: string } }>('/mint/media/pets/:id/:name', async (request, reply) => {

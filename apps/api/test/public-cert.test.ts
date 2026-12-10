@@ -6,10 +6,11 @@ import { PUBLIC_CERT_WARN_DAYS, publicStatus } from '../src/public-cert.js'
 const cert = path.join(import.meta.dirname, 'fixtures', 'echo-cert.pem')
 const notAfter = Date.parse('2036-11-30T13:52:26Z')
 
-const config = (overrides: { enabled?: boolean; creds?: boolean; certPath?: string } = {}) => ({
+const config = (overrides: { enabled?: boolean; creds?: boolean; certPath?: string; static?: boolean } = {}) => ({
   publicEnabled: overrides.enabled !== false,
   dnsCredPresent: overrides.creds !== false,
   echoCertPath: overrides.certPath ?? cert,
+  publicCertStatic: overrides.static === true,
 })
 
 describe('public certificate status', () => {
@@ -37,6 +38,18 @@ describe('public certificate status', () => {
     const boundary = publicStatus(config(), notAfter - PUBLIC_CERT_WARN_DAYS * 86_400_000)
     expect(boundary.cert).toBe('expiring')
     expect(boundary.days).toBe(PUBLIC_CERT_WARN_DAYS)
+  })
+
+  it('does not ask for DNS credentials when the certificate is static', () => {
+    const status = publicStatus(config({ creds: false, static: true }), notAfter - 10 * 86_400_000)
+    expect(status.cert).toBe('expiring')
+    expect(status.static).toBe(true)
+  })
+
+  it('names a missing static certificate', () => {
+    const status = publicStatus(config({ creds: false, static: true, certPath: path.join(import.meta.dirname, 'fixtures', 'nope.pem') }))
+    expect(status.cert).toBe('missing-cert')
+    expect(status.static).toBe(true)
   })
 
   it('marks a certificate past notAfter as expired', () => {

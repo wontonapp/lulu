@@ -12,9 +12,10 @@ const payloads: { [K in EventKind]?: EventPayloads[K] } = {
   'cobuild.review': { buildId: 'b', submissionId: 's', decision: 'merge' },
   'cobuild.merge': { buildId: 'b', submissionId: 's', mergeId: 'm', userId: 'u', agentName: '小白', summary: '加了兵升变', pageId: 'p', pageVersion: 3, url: 'http://x/p' },
   'cobuild.rollback': { buildId: 'b', mergeId: 'm', pageVersion: 4 },
-  'cobuild.vote': { buildId: 'b', voteId: 'v', status: 'closed', winnerOptionId: 'o1' },
+  'cobuild.vote': { buildId: 'b', voteId: 'v', status: 'ballot', counts: [{ optionId: 'o1', count: 2 }] },
   'cobuild.health': { buildId: 'b', progress: 1, goal: 8 },
   'cobuild.card': { buildId: 'b', cardId: 'c', status: 'open', likes: 2 },
+  'cobuild.card_note': { buildId: 'b', cardId: 'c', noteId: 'n' },
   'cobuild.card_update': { buildId: 'b', version: 2, chars: 1500 },
   'cobuild.hall': { buildId: 'b', summary: '在做国际象棋' },
   'cobuild.title': { buildId: 'b', userId: 'u', title: 'first', submissionId: 's' },
@@ -41,5 +42,10 @@ describe('cobuild events', () => {
     expect(validatePayload('cobuild.release', { ...payloads['cobuild.release'], reason: 'gone' })).toMatch(/reason/)
     expect(validatePayload('cobuild.health', { buildId: 'b', progress: '1', goal: 2 })).toMatch(/progress/)
     expect(parseEvent({ ...base, kind: 'cobuild.nope', payload: {} }).ok).toBe(false)
+  })
+
+  it('rejects malformed vote counts', () => {
+    const bad = { buildId: 'b', voteId: 'v', status: 'ballot', counts: [{ optionId: 'o1', count: 'two' }] }
+    expect(validatePayload('cobuild.vote', bad as unknown as EventPayloads['cobuild.vote'])).not.toBeNull()
   })
 })

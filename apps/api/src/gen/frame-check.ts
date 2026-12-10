@@ -5,7 +5,6 @@ const run = promisify(execFile)
 const FFMPEG = 'ffmpeg'
 /** Both sides are compared this small; structure survives, fur noise does not. */
 const SIDE = 64
-/** Pixels this close to the portrait's corner colour count as background. */
 const BACKGROUND_RADIUS = 40
 const FRAME_TIMEOUT_MS = 20_000
 
@@ -34,7 +33,6 @@ export interface FrameVerdict {
   /** The worst frame; the first one that breaks all three is not special. */
   worst: FrameScores
   frames: number
-  /** Seconds of the first frame that broke a threshold. */
   frameAt?: number
 }
 
@@ -99,8 +97,8 @@ async function picture(file: string, at?: number): Promise<Picture> {
     const { stdout } = await run(FFMPEG, base, { timeout: FRAME_TIMEOUT_MS, encoding: 'buffer', maxBuffer: SIDE * SIDE * 4 })
     raw = stdout
   } catch {
-    // Seeking past the last frame exits non-zero on some builds.
     if (at === undefined) throw new Error(`${file}: 取不到画面`)
+    // Seeking past the last frame exits non-zero on some builds.
     const { stdout } = await run(FFMPEG, [...args.slice(2), '-frames:v', '1', '-vf', `scale=${SIDE}:${SIDE}`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], {
       timeout: FRAME_TIMEOUT_MS,
       encoding: 'buffer',
@@ -162,7 +160,6 @@ function backdrop(reference: Picture): [number, number, number] {
   return [red / count, green / count, blue / count]
 }
 
-/** Seconds of the clip; a broken probe counts as one frame. */
 async function seconds(file: string): Promise<number> {
   try {
     const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file], { timeout: FRAME_TIMEOUT_MS })

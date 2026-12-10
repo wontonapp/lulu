@@ -12,10 +12,12 @@ export interface GenRouteOptions {
   scheduler: GenScheduler
   media: MintMedia
   resolveUser: (request: FastifyRequest) => SessionUser | null
+  sessionOf: (request: FastifyRequest) => Promise<string | null>
+  track: (userId: string, sessionId: string | null, close: () => void, evict: () => void) => () => void
 }
 
 export const genRoutes: FastifyPluginAsync<GenRouteOptions> = async (app, options) => {
-  const { user, member, admin } = authGuards(options.resolveUser)
+  const { member, admin } = authGuards(options.resolveUser)
 
   app.get('/mint/queue', async (request) => options.scheduler.snapshot(admin(request).id))
 
@@ -28,6 +30,9 @@ export const genRoutes: FastifyPluginAsync<GenRouteOptions> = async (app, option
 
   app.get('/mint/queue/events', async (request, reply) => {
     const me = admin(request)
+    // Capture the session before the headers go out: the client can delete it
+    // as soon as it sees them.
+    const sessionId = await options.sessionOf(request)
     reply.hijack()
     reply.raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -42,6 +47,20 @@ export const genRoutes: FastifyPluginAsync<GenRouteOptions> = async (app, option
     send()
     let timer: NodeJS.Timeout | undefined
     let cleaned = false
+    const close = (): void => {
+      if (cleaned) return
+      cleaned = true
+      clearInterval(beat)
+      clearTimeout(timer)
+      unsubscribe()
+      unregister()
+      reply.raw.destroy()
+    }
+    const evict = (): void => {
+      if (!cleaned) reply.raw.write('event: evicted\ndata: {}\n\n')
+      close()
+    }
+    const unregister = options.track(me.id, sessionId, close, evict)
     const unsubscribe = options.scheduler.subscribe(() => {
       if (timer) return
       timer = setTimeout(() => {
@@ -50,18 +69,15 @@ export const genRoutes: FastifyPluginAsync<GenRouteOptions> = async (app, option
       }, 400)
     })
     const beat = setInterval(() => {
-      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.write(': keep-alive\n\n')
+      void (async () => {
+        if (cleaned || reply.raw.writableEnded || reply.raw.destroyed) return
+        if (sessionId !== null && !options.db.authSession(sessionId)) return close()
+        if (options.resolveUser(request)?.role !== 'admin') return close()
+        reply.raw.write(': keep-alive\n\n')
+      })()
     }, 10_000)
     beat.unref()
-    const cleanup = (): void => {
-      if (cleaned) return
-      cleaned = true
-      unsubscribe()
-      clearInterval(beat)
-      clearTimeout(timer)
-    }
-    request.raw.on('close', cleanup)
-    reply.raw.on('close', cleanup)
+    request.raw.on('close', close)
   })
 
 

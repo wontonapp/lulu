@@ -102,8 +102,8 @@ export function AnalyticsOverview() {
               {data.churn.map((row) => (
                 <li key={row.id} className="space-y-1 p-3">
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="text-sm">{row.displayName || row.username}</span>
-                    <span className="text-xs text-muted-foreground">{formatRelative(new Date(row.lastAt).toISOString())}</span>
+                    <span className="min-w-0 text-sm">{row.displayName || row.username}</span>
+                    <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">{formatRelative(new Date(row.lastAt).toISOString())}</span>
                   </div>
                   <ol className="space-y-0.5 text-xs text-muted-foreground">
                     {row.last.map((event, index) => <li key={index}>{analyticsEventLabel(event.name)}</li>)}

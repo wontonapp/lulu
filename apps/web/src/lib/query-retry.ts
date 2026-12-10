@@ -1,7 +1,8 @@
-import { isApiError } from './api'
+import { classifyError } from './api'
 
-/** Only transport hiccups are worth retrying; bugs and 4xx fail at once. */
+/** Transport hiccups and server 5xx are worth retrying; bugs and 4xx are not. */
 export function shouldRetry(failureCount: number, error: unknown): boolean {
-  if (failureCount >= 2) return false
-  return isApiError(error) && (error.code === 'network' || error.code === 'api_down')
+  if (failureCount >= 3) return false
+  const kind = classifyError(error)
+  return kind === 'transport' || kind === 'server'
 }

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>能力自检</title></head>
+<body>
+<h1>claude.use 自检</h1>
+<p>打开时先声明能力，再逐个试。没有 <code>?__claude=</code> 时全部返回 null。</p>
+<pre id="log"></pre>
+<script>
+  const log = (line) => { document.getElementById('log').textContent += `${line}\n` }
+  for (const name of ['db', 'user', 'artifact', 'assets', 'downloads', 'permissions', 'sample', 'network', 'comments']) {
+    claude.use(name).then((value) => log(`${name}: ${value === null ? 'null' : 'ok'}`))
+  }
+</script>
+</body>
+</html>

@@ -13,7 +13,7 @@ const TONES: Record<string, string> = {
 
 export function Tag({ children, tone = 'muted', className }: { children: ReactNode; tone?: string; className?: string }) {
   return (
-    <span className={cn('inline-flex items-center gap-1 rounded px-1.5 py-[3px] text-[11px] leading-none', TONES[tone], className)}>
+    <span className={cn('inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-[3px] text-[11px] leading-none whitespace-nowrap', TONES[tone], className)}>
       {children}
     </span>
   )

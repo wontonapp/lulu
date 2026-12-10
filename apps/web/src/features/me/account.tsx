@@ -2,11 +2,10 @@ import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 import { Monitor, Moon, Sun } from '@/components/icons'
 
 import { Progress } from '@/components/ui/progress'
-import { displayName, useLogout, useMe } from '@/features/auth/session'
+import { useMe } from '@/features/auth/session'
 import { api } from '@/lib/api'
 import { describeError } from '@/lib/errors'
 import { formatBytes } from '@/lib/format'
-import { useTheme } from '@/lib/theme'
 
 export interface StorageUsage {
   bytes: number
@@ -32,28 +31,19 @@ export function storageAlert(bytes: number, quotaBytes: number): boolean {
   return quotaBytes > 0 && bytes / quotaBytes >= STORAGE_ALERT_RATIO
 }
 
-/** The signed-in account, its usage and actions; shared by the sidebar menu and the me page. */
-export function useAccount(tasks: readonly { status: string }[]) {
-  const me = useMe()
-  const { theme, setTheme } = useTheme()
+/** Storage used against the account's quota; shared by the me page and the usage settings. */
+export function useAccount() {
+  const user = useMe().data
   const usage = useQuery({
     queryKey: ['storage-usage'],
     queryFn: () => api<StorageUsage>('/api/storage/usage'),
     retry: false,
     staleTime: 30_000,
   })
-  const logout = useLogout()
-  const user = me.data
   return {
-    user,
-    name: displayName(user),
-    running: countRunning(tasks),
     maxConcurrent: user?.quota?.maxConcurrentTasks ?? 10,
     quotaBytes: usage.data?.quotaBytes ?? user?.quota?.maxStorageBytes ?? 0,
     usage,
-    theme,
-    setTheme,
-    logout,
   }
 }
 
@@ -61,9 +51,9 @@ function Meter({ label, value, max, text }: { label: string; value: number; max:
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0
   return (
     <div className="space-y-1.5">
-      <div className="flex items-baseline justify-between text-xs">
-        <span className="text-muted-foreground">{label}</span>
-        <span className="font-mono">{text}</span>
+      <div className="flex items-baseline justify-between gap-2 text-xs">
+        <span className="min-w-0 text-muted-foreground">{label}</span>
+        <span className="shrink-0 font-mono whitespace-nowrap">{text}</span>
       </div>
       <Progress value={pct} className="h-1" />
     </div>
@@ -83,9 +73,9 @@ export function UsageMeters({ running, maxConcurrent, quotaBytes, usage }: { run
           text={`${formatBytes(usage.data.bytes)} / ${quotaBytes ? formatBytes(quotaBytes) : '不限'}`}
         />
       ) : (
-        <div className="flex items-baseline justify-between text-xs">
-          <span className="text-muted-foreground">存储</span>
-          <span className="text-muted-foreground">{usage.isPending ? '读取中…' : describeError(usage.error).title}</span>
+        <div className="flex items-baseline justify-between gap-2 text-xs">
+          <span className="shrink-0 whitespace-nowrap text-muted-foreground">存储</span>
+          <span className="min-w-0 text-muted-foreground">{usage.isPending ? '读取中…' : describeError(usage.error).title}</span>
         </div>
       )}
     </div>

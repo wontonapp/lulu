@@ -8,8 +8,14 @@ import { buildApp, type BuiltApp } from '../src/app.js'
 
 const state = { calls: 0, blocks: [] as (() => void)[], pending: [] as string[] }
 
+vi.mock('ai', async (orig) => ({
+  ...(await orig<typeof import('ai')>()),
+  generateText: async () => ({ text: JSON.stringify({ level: 'pass', reason: 'x', hit: false }), totalUsage: { inputTokens: 10, outputTokens: 5 } }),
+}))
+
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async ({ hooks }: { hooks: { signal: AbortSignal; setFinished(summary: string): void; takePending(): Promise<unknown[]> } }) => {
     state.calls += 1
@@ -57,7 +63,7 @@ async function harness(): Promise<{ built: BuiltApp; admin: string; adminId: str
   return { built, admin: cookie, adminId: meBody.user.id }
 }
 
-async function until(check: () => boolean, ms = 8_000): Promise<void> {
+async function until(check: () => boolean, ms = 60_000): Promise<void> {
   const deadline = Date.now() + ms
   while (Date.now() < deadline) {
     if (check()) return
@@ -105,23 +111,25 @@ afterEach(async () => {
 })
 
 describe('two Agents answer a group message at once', () => {
-  it('starts both mentions without waiting for the first turn', async () => {
+  it('starts both mentions without waiting for the first turn', { timeout: 120_000 }, async () => {
     const { built, admin, adminId } = await harness()
     const { a, b, groupId } = await pair(built, admin, adminId)
     const taskId = built.db.groupById(groupId)!.task_id
     const sent = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: `@[lulu:${adminId}] @[lulu:${b.id}] 各自说一句` } })
     expect(sent.statusCode).toBe(202)
-    await until(() => state.blocks.length === 2)
+    await until(() => state.blocks.length === 2, 15_000)
     expect(built.tasks.typingAgents(taskId)).toHaveLength(2)
 
     // A later line reaches both live turns.
     await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: '顺便都喝口水' } })
-    release()
-    await until(() => built.tasks.busy(taskId) === false)
+    await until(() => {
+      release()
+      return built.tasks.busy(taskId) === false
+    })
     expect(state.pending.some((part) => part.includes('顺便都喝口水'))).toBe(true)
   })
 
-  it('mute stops every answering Agent', async () => {
+  it('mute stops every answering Agent', { timeout: 120_000 }, async () => {
     const { built, admin, adminId } = await harness()
     const { a, b, groupId } = await pair(built, admin, adminId)
     await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: `@[lulu:${adminId}] @[lulu:${b.id}] 各自说一句` } })

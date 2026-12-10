@@ -86,7 +86,7 @@ describe('audit allowances reach the video', () => {
     await drive(w, async () => (await draftOf(w, id)) !== undefined)
     const draft = (await draftOf(w, id))!
     expect(draft.check.ok).toBe(true)
-    expect(draft.check.warnings?.some((warn) => warn.includes('尾巴和定妆图不一致'))).toBe(true)
+    expect(draft.check.warnings?.some((warn) => warn.includes('尾巴和定妆图有差异'))).toBe(true)
   })
 })
 
@@ -100,7 +100,7 @@ describe('portrait audit agrees with its classifier', () => {
     expect(agent.images[0]).toBeTruthy()
     const draft = (await draftOf(w, id))!
     expect(draft.check.ok).toBe(true)
-    expect(draft.check.warnings?.some((warn) => warn.includes('尾巴和定妆图不一致'))).toBe(true)
+    expect(draft.check.warnings?.some((warn) => warn.includes('尾巴和定妆图有差异'))).toBe(true)
   })
 })
 

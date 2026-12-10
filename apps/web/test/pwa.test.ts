@@ -1,62 +1,89 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { toast, registerSW, updateSW } = vi.hoisted(() => ({ toast: vi.fn(), registerSW: vi.fn(), updateSW: vi.fn(async () => undefined) }))
-vi.mock('sonner', () => ({ toast }))
+const { registerSW, updateSW } = vi.hoisted(() => ({ registerSW: vi.fn(), updateSW: vi.fn(async () => undefined) }))
 vi.mock('virtual:pwa-register', () => ({ registerSW }))
 
 import { registerServiceWorker } from '../src/pwa'
 
+let cleanup = (): void => undefined
+
 type Options = {
   onNeedRefresh: () => void
-  onRegisteredSW: (url: string, registration: { update: () => Promise<void> }) => void
+  onRegisteredSW: (url: string, registration: { update: () => Promise<void>; waiting: unknown }) => void
 }
 
 beforeEach(() => {
   vi.useFakeTimers()
-  toast.mockClear()
   updateSW.mockClear()
   registerSW.mockReset()
   registerSW.mockReturnValue(updateSW)
   vi.stubEnv('DEV', false)
 })
 
-afterEach(() => {
+afterEach(async () => {
+  const { forgetRecoveryClaim } = await import('../src/lib/chunk-recovery')
+  forgetRecoveryClaim()
+  vi.unstubAllGlobals()
   vi.useRealTimers()
   vi.unstubAllEnvs()
+  cleanup()
+  delete (navigator as { serviceWorker?: unknown }).serviceWorker
 })
 
 function boot(): Options {
-  registerServiceWorker()
+  cleanup = registerServiceWorker()
   vi.advanceTimersByTime(3000)
   expect(registerSW).toHaveBeenCalledTimes(1)
   return registerSW.mock.calls[0]![0] as Options
 }
 
 describe('service worker updates', () => {
-  it('checks again while the tab stays open and offers a reload when one waits', () => {
+  it('checks again while the tab stays open and applies the new worker', () => {
     const update = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {}, addEventListener: vi.fn(), removeEventListener: vi.fn() } })
     const options = boot()
-    options.onRegisteredSW('/sw.js', { update })
-    vi.advanceTimersByTime(30 * 60_000)
+    options.onRegisteredSW('/sw.js', { update, waiting: {} })
+    vi.advanceTimersByTime(10 * 60_000)
     expect(update).toHaveBeenCalledTimes(1)
 
+    // An idle page activates the waiting worker instead of leaving it for a cold open.
     options.onNeedRefresh()
-    expect(toast).toHaveBeenCalledTimes(1)
-    const [title, body] = toast.mock.calls[0]!
-    expect(title).toContain('新版本')
-    expect(body.action.label).toBe('刷新')
-    body.action.onClick()
-    expect(updateSW).toHaveBeenCalledWith(true)
+    expect(updateSW).toHaveBeenCalledWith(false)
   })
 
   it('does not check while the tab is hidden', () => {
     const update = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {}, addEventListener: vi.fn(), removeEventListener: vi.fn() } })
     const options = boot()
-    options.onRegisteredSW('/sw.js', { update })
+    options.onRegisteredSW('/sw.js', { update, waiting: {} })
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
-    vi.advanceTimersByTime(30 * 60_000)
+    vi.advanceTimersByTime(10 * 60_000)
     expect(update).not.toHaveBeenCalled()
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+  })
+})
+
+describe('a missing panel chunk', () => {
+  const failed = () => new TypeError('Failed to fetch dynamically imported module: https://x.test/assets/panel-a.js')
+
+  it('lets a boundary claim the failure before reloading', async () => {
+    const fetchMock = vi.fn(async () => new Response('', { status: 200, headers: { 'content-type': 'text/javascript' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    boot()
+    window.dispatchEvent(Object.assign(new Event('vite:preloadError'), { payload: failed() }))
+    const { claimRecovery } = await import('../src/lib/chunk-recovery')
+    claimRecovery()
+    await vi.advanceTimersByTimeAsync(600)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('checks the file itself when no boundary claimed it', async () => {
+    const fetchMock = vi.fn(async () => new Response('', { status: 200, headers: { 'content-type': 'text/javascript' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    boot()
+    window.dispatchEvent(Object.assign(new Event('vite:preloadError'), { payload: failed() }))
+    await vi.advanceTimersByTimeAsync(600)
+    expect(fetchMock).toHaveBeenCalled()
   })
 })

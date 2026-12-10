@@ -59,26 +59,6 @@ const remember = (value: 'on' | 'off'): void => {
   }
 }
 
-/** Status line copy for the account menu. */
-export function directLabel(current: DirectState): string {
-  switch (current.status) {
-    case 'ready':
-      return '连接：公司内直连'
-    case 'unavailable':
-      return `连接：经中转（直连不可用：${current.reason ?? '探测失败'}）`
-    case 'denied':
-      return '连接：经中转（浏览器禁用了局域网访问）'
-    case 'off':
-      return '连接：经中转（已关掉直连）'
-    case 'ask':
-      return '连接：经中转（公司内可开启直连）'
-    case 'unconfigured':
-      return '连接：经中转'
-    default:
-      return '连接：经中转'
-  }
-}
-
 export async function probe(): Promise<boolean> {
   const config = state.config
   if (!config) return false
@@ -91,11 +71,11 @@ export async function probe(): Promise<boolean> {
       mode: 'cors',
     })
     const body = (await response.json()) as { box?: string }
-    if (!response.ok || body.box !== config.box) throw new Error('盒子标识不一致')
+    if (!response.ok || body.box !== config.box) throw new Error('对不上')
     set({ status: 'ready', reason: null })
     return true
   } catch (error) {
-    const copy = error instanceof Error && error.name === 'TimeoutError' ? '超时' : '连不上'
+    const copy = error instanceof Error && error.name === 'TimeoutError' ? '等太久' : '连不上'
     markUnavailable(copy)
     return false
   }
@@ -114,7 +94,6 @@ function markUnavailable(reason: string): void {
   }, RETRY_MS)
 }
 
-/** Retry early when the network changes. */
 function watchNetwork(): void {
   const again = (): void => {
     if (state.status === 'unavailable') void probe()
@@ -155,7 +134,7 @@ export async function startDirect(): Promise<void> {
     // Safari, Firefox and older Chrome have no LNA: just try.
     permission = null
   }
-  if (permission?.state === 'granted' || (!permission && saved === null)) {
+  if (permission?.state === 'granted' || !permission) {
     await probe()
   } else if (permission?.state === 'denied') {
     set({ status: 'denied' })
@@ -196,7 +175,6 @@ async function ticket(taskId: string): Promise<string | null> {
   }
 }
 
-/** Direct URL for a heavy endpoint, or the relay-relative one. */
 export async function directUrl(path: string, taskId: string): Promise<string> {
   const config = state.config
   if (state.status !== 'ready' || !config) return path
@@ -231,7 +209,6 @@ export async function directFetch(path: string, taskId: string, init: RequestIni
   return fetch(path, init)
 }
 
-/** Opens a deliverable through the fast lane when it is up. */
 export async function directDownload(path: string, taskId: string): Promise<string> {
   // An empty task id only yields a `user:` ticket, which the deliverable route
   // refuses; the same-origin path is the honest answer.

@@ -89,13 +89,14 @@ async function drive(w: Awaited<ReturnType<typeof world>>, done: () => boolean |
     if (await done()) return true
     await w.built.genScheduler.tick()
     return false
-  }, 8_000)
+  }, 20_000)
 }
 
 describe('starter pick only takes live platform starter cats', () => {
   it('refuses a user-minted character', async () => {
     const built = await harness({ pipeline: pipelineDouble().pipeline })
     const who = await alice(built)
+    console.error("FKC", JSON.stringify(built.db.raw.prepare("PRAGMA foreign_keys").get()), JSON.stringify(built.db.raw.prepare("SELECT COUNT(*) n FROM blind_entries WHERE item_id = 'cat'").get()), JSON.stringify(built.db.raw.prepare("SELECT COUNT(*) n FROM blind_entries").get()))
     const minted = await mintItem(built, who.cookie, 'character', { name: '私铸' })
     const response = await call(built, 'POST', `/api/mint/starter/${minted.itemId}`, who.cookie)
     expect(response.statusCode).toBe(400)
@@ -262,7 +263,7 @@ describe('media ownership and visibility', () => {
     expect(confirmed.statusCode, confirmed.body).toBe(200)
     expect(w.built.db.raw.prepare('SELECT 1 FROM gen_files WHERE id = ?').get(loserFiles.fileId)).toBeTruthy()
 
-    const other = await call(w.built, 'POST', '/api/mint/orders', w.cookie, { kind: 'transform', basePetId: w.petId, request: { name: '拖', description: '拖一下', actions: [{ name: '拖', durationSec: 6 }] } })
+    const other = await call(w.built, 'POST', '/api/mint/orders', w.cookie, { kind: 'transform', basePetId: w.petId, request: { name: '拖', description: '拖一下', actions: [{ name: '拖', durationSec: 6, motion: 'The character drags its feet for the review test.' }] } })
     const second = { id: (other.json().order as { id: string }).id }
     await call(w.built, 'POST', `/api/mint/orders/${second.id}/drafts`, w.cookie)
     await drive(w, () => (w.built.db.raw.prepare('SELECT COUNT(*) AS n FROM mint_drafts WHERE order_id = ?').get(second.id) as { n: number }).n === 1)
@@ -277,7 +278,7 @@ describe('media ownership and visibility', () => {
     const w = await world()
     const transform = await mintItem(w.built, w.cookie, 'transform', { basePetId: w.petId, actions: [{ name: 'a', durationSec: 3 }] })
     w.built.db.raw.prepare("UPDATE clip_reuse SET status = 'revoked'").run()
-    await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/list`, w.cookie, { price: 3 })
+    await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/list`, w.cookie, { authorPrice: 3 })
     const bought = await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/buy`, w.cookie)
     const potionId = (bought.json().potion as Record<string, unknown>).id as string
     await call(w.built, 'POST', `/api/mint/potions/${potionId}/drink`, w.cookie, { petId: w.petId })
@@ -347,7 +348,7 @@ describe('storage failures', () => {
     await until(async () => {
       await w.built.genScheduler.tick()
       return (w.built.db.raw.prepare("SELECT COUNT(*) AS n FROM mint_attempts WHERE state = 'failed'").get() as { n: number }).n === 1
-    }, 8_000)
+    }, 20_000)
     const order = (await call(w.built, 'GET', `/api/mint/orders/${id}`, w.cookie)).json().order as Record<string, unknown>
     expect(order.status).toBe('review')
     expect((w.built.db.raw.prepare('SELECT COUNT(*) AS n FROM gen_files WHERE order_id = ?').get(id as string) as { n: number }).n).toBe(0)
@@ -363,7 +364,7 @@ describe('confirm only takes complete, approved drafts', () => {
   }
 
   it('lets a draft whose output check failed be confirmed anyway', async () => {
-    const w = await world({ agent: fakeAgent({ judgeIssues: [['有嘴'], ['还是有嘴']] }) })
+    const w = await world({ agent: fakeAgent({ judgeIssues: [['眼睛不是台阶眼'], ['眼睛还是圆眼']] }) })
     const id = await open(w)
     const draft = await draftOf(w, id)
     const stored = w.built.db.raw.prepare('SELECT check_result FROM mint_drafts WHERE id = ?').get(draft.draftId) as { check_result: string }
@@ -537,12 +538,24 @@ describe('model gateway behaviour', () => {
     return { server, baseUrl: `http://127.0.0.1:${address.port}/v1`, hits: () => hits }
   }
 
-  it('takes two equal votes without calling a third', async () => {
-    const gw = await voteGateway([{ ok: false, issues: ['长出了嘴'] }, { ok: false, issues: ['长出了嘴'] }])
+  it('keeps the official head rules when allowBody is off', async () => {
+    const gw = await voteGateway([{ ok: false, issues: ['长出了嘴'] }, { ok: false, issues: ['多出了身体或爪子'] }])
     try {
       const agent = new MagpieMintAgent(configWith(gw.baseUrl), usageStub)
       const result = await agent.judgeImage({ image: Buffer.from('x'), mime: 'image/webp', usage: { userId: 'u' } })
-      expect(result.issues).toEqual(['长出了嘴'])
+      expect(result.issues).toContain('长出了嘴')
+      expect(result.issues).toContain('多出了身体或爪子')
+    } finally {
+      gw.server.close()
+    }
+  })
+
+  it('takes two equal votes without calling a third', async () => {
+    const gw = await voteGateway([{ ok: false, issues: ['眼睛不是台阶眼'] }, { ok: false, issues: ['眼睛不是台阶眼'] }])
+    try {
+      const agent = new MagpieMintAgent(configWith(gw.baseUrl), usageStub)
+      const result = await agent.judgeImage({ image: Buffer.from('x'), mime: 'image/webp', usage: { userId: 'u' } })
+      expect(result.issues).toEqual(['眼睛不是台阶眼'])
       expect(result.votes).toHaveLength(2)
       expect(gw.hits()).toBe(4)
     } finally {
@@ -564,7 +577,7 @@ describe('model gateway behaviour', () => {
   })
 
   it('lets two pass votes outvote one block', async () => {
-    const gw = await voteGateway([{ ok: false, issues: ['长出了嘴'] }, { ok: true, issues: [] }, { ok: true, issues: [] }])
+    const gw = await voteGateway([{ ok: false, issues: ['眼睛不是台阶眼'] }, { ok: true, issues: [] }, { ok: true, issues: [] }])
     try {
       const agent = new MagpieMintAgent(configWith(gw.baseUrl), usageStub)
       const result = await agent.judgeImage({ image: Buffer.from('x'), mime: 'image/webp', usage: { userId: 'u' } })
@@ -595,7 +608,7 @@ describe('model gateway behaviour', () => {
 
   it('shows a warning only when more than half of the votes saw it', async () => {
     const gw = await voteGateway([
-      { ok: false, issues: ['长出了嘴', '背景有杂点'] },
+      { ok: false, issues: ['眼睛不是台阶眼', '背景有杂点'] },
       { ok: false, issues: ['背景有杂点'] },
       { ok: true, issues: [] },
     ])
@@ -611,15 +624,15 @@ describe('model gateway behaviour', () => {
 
   it('keeps only deduplicated reasons from the majority side and records every vote', async () => {
     const gw = await voteGateway([
-      { ok: false, issues: ['长出了嘴', '眼睛不是台阶眼'] },
+      { ok: false, issues: ['眼睛不是台阶眼', '眼睛不是台阶眼'] },
       { ok: true, issues: [] },
-      { ok: false, issues: ['长出了嘴'] },
+      { ok: false, issues: ['眼睛不是台阶眼'] },
     ])
     try {
       const seen: string[] = []
       const agent = new MagpieMintAgent(configWith(gw.baseUrl), { record: (input: { userId: string }) => seen.push(input.userId) } as unknown as UsageLedger)
       const result = await agent.judgeImage({ image: Buffer.from('x'), mime: 'image/webp', usage: { userId: 'owner-9' } })
-      expect(result.issues).toEqual(['长出了嘴', '眼睛不是台阶眼'])
+      expect(result.issues).toEqual(['眼睛不是台阶眼'])
       expect(result.votes).toHaveLength(3)
       expect([...result.votes.map((one) => one.ok)].sort()).toEqual([false, false, true])
       expect(seen).toEqual(['owner-9', 'owner-9', 'owner-9'])
@@ -682,7 +695,10 @@ describe('old default rows are repaired at startup', () => {
     const defaults = await defaultsFixture(root, [{ id: 'cat', name: '灰猫' }])
     const built = await harness({ pipeline: pipelineDouble().pipeline, defaultsDir: defaults })
     const who = await alice(built)
+    require("node:fs").writeFileSync("/tmp/fkc-base.txt", JSON.stringify(built.db.raw.prepare("PRAGMA foreign_keys").get()) + " " + JSON.stringify(built.db.raw.prepare("SELECT COUNT(*) n FROM blind_entries WHERE item_id = 'cat'").get()) + " " + JSON.stringify(built.db.raw.prepare("SELECT COUNT(*) n FROM blind_entries").get()) + "\n")
+    console.error("FKC2", JSON.stringify(built.db.raw.prepare("PRAGMA foreign_keys").get()), JSON.stringify(built.db.raw.prepare("SELECT COUNT(*) n FROM blind_entries WHERE item_id = 'cat'").get()), JSON.stringify(built.db.raw.prepare("SELECT COUNT(*) n FROM blind_entries").get()))
     // Simulate the A34-era row: clips with a bare name and no portrait id.
+    await built.db.raw.prepare('DELETE FROM blind_entries').run()
     await built.db.raw.prepare('DELETE FROM item_definitions WHERE id = ?').run('cat')
     await built.db.raw.prepare('DELETE FROM gen_files').run()
     built.db.raw

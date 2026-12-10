@@ -1,4 +1,4 @@
-import { appendFile, mkdir, open, readFile, rm } from 'node:fs/promises'
+import { appendFile, mkdir, open, readFile, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 
 import {
@@ -12,6 +12,8 @@ import {
 } from '@cellar/shared'
 
 export type EventListener = (event: AnyCellarEvent) => void
+/** Sees every task's events; callers attach once at start-up. */
+export type GlobalEventListener = (taskId: string, event: AnyCellarEvent) => void
 
 /** Recent events kept in heap per task; older ones are replayed from the journal. */
 const TAIL_EVENTS = 400
@@ -55,12 +57,17 @@ export class EventLog {
   readonly #tail = new Map<string, AnyCellarEvent[]>()
   readonly #bytes = new Map<string, number>()
   readonly #listeners = new Map<string, Set<EventListener>>()
+  readonly #all = new Set<GlobalEventListener>()
   readonly #loading = new Map<string, Promise<void>>()
   readonly #seq = new Map<string, number>()
   readonly #writing = new Map<string, Promise<void>>()
   readonly #index = new Map<string, JournalIndex>()
   readonly #recent: string[] = []
   readonly #starts = new Map<string, Map<string, number>>()
+  /** Tasks with an SSE reader attached right now. */
+  readonly #streams = new Map<string, number>()
+  #stopped = false
+  readonly #appending = new Set<Promise<unknown>>()
   readonly #ready: Promise<string | undefined>
 
   constructor(dataDir: string) {
@@ -78,7 +85,9 @@ export class EventLog {
     this.#recent.push(taskId)
     while (this.#recent.length > INDEXED_TASKS) {
       const oldest = this.#recent.shift()
-      if (oldest !== undefined) this.#index.delete(oldest)
+      if (oldest === undefined) break
+      this.#index.delete(oldest)
+      this.#starts.delete(oldest)
     }
   }
 
@@ -87,50 +96,115 @@ export class EventLog {
     const pending = this.#loading.get(taskId)
     if (pending) return pending
     const load = (async () => {
-      await this.#ready
-      let seq = 0
-      const index: JournalIndex = { offset: [], seq: [], size: 0 }
       try {
-        const raw = await readFile(this.#file(taskId))
-        let start = 0
-        while (start < raw.length) {
-          let end = raw.indexOf(10, start)
-          if (end === -1) end = raw.length
-          const line = raw.subarray(start, end).toString('utf8')
-          if (line !== '') {
-            const parsed = parseEvent(line)
-            if (parsed.ok) {
-              seq = parsed.event.seq
-              index.offset.push(start)
-              index.seq.push(seq)
-              this.#keep(taskId, parsed.event, line.length)
-            }
+        await this.#ready
+        let seq = 0
+        let raw: Buffer
+        try {
+          raw = await readFile(this.#file(taskId))
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            // A new task still gets an empty index; appends extend it.
+            this.#index.set(taskId, { offset: [], seq: [], size: 0 })
+            this.#touch(taskId)
+          } else {
+            // Unreadable: leave it unindexed so later reads do full passes.
           }
-          start = end + 1
+          this.#seq.set(taskId, 0)
+          return
         }
-        index.size = raw.length
+        const index = await this.#indexFile(taskId, raw, (event, length) => {
+          seq = event.seq
+          this.#keep(taskId, event, length)
+        })
         this.#index.set(taskId, index)
         this.#touch(taskId)
-      } catch {
-        // New task: no journal yet.
+        this.#seq.set(taskId, seq)
+      } finally {
+        this.#loading.delete(taskId)
       }
-      this.#seq.set(taskId, seq)
-      this.#loading.delete(taskId)
     })()
     this.#loading.set(taskId, load)
     return load
   }
 
-  #keep(taskId: string, event: AnyCellarEvent, length: number): void {
-    if (event.kind === 'round.started') {
-      const roundId = (event.payload as EventPayloads['round.started']).roundId
-      let starts = this.#starts.get(taskId)
-      if (!starts) {
-        starts = new Map()
-        this.#starts.set(taskId, starts)
-      }
-      starts.set(roundId, event.seq)
+  /** Remember a round's first seq; the oldest rounds are dropped past 4,000. */
+  #noteStart(taskId: string, roundId: string, seq: number): void {
+    let starts = this.#starts.get(taskId)
+    if (!starts) {
+      starts = new Map()
+      this.#starts.set(taskId, starts)
     }
+    starts.set(roundId, seq)
+
+    while (starts.size > 4_000) {
+      const oldest = starts.keys().next().value
+      if (oldest === undefined) break
+      starts.delete(oldest)
+    }
+  }
+
+  /**
+   * Parse a journal buffer into byte offsets. A trailing line without its
+   * newline is terminated here so the next append starts on a clean line.
+   */
+  async #indexFile(taskId: string, raw: Buffer, onEvent?: (event: AnyCellarEvent, length: number) => void): Promise<JournalIndex> {
+    const index: JournalIndex = { offset: [], seq: [], size: raw.length }
+    let start = 0
+    while (start < raw.length) {
+      let end = raw.indexOf(10, start)
+      if (end === -1) end = raw.length
+      const line = raw.subarray(start, end).toString('utf8')
+      if (line !== '') {
+        const parsed = parseEvent(line)
+        if (parsed.ok) {
+          index.offset.push(start)
+          index.seq.push(parsed.event.seq)
+          if (parsed.event.kind === 'round.started') {
+            this.#noteStart(taskId, (parsed.event.payload as EventPayloads['round.started']).roundId, parsed.event.seq)
+          }
+          onEvent?.(parsed.event, line.length)
+        }
+      }
+      start = end + 1
+    }
+    if (!this.#stopped && raw.length > 0 && raw[raw.length - 1] !== 10) {
+      await appendFile(this.#file(taskId), '\n', 'utf8')
+      index.size = raw.length + 1
+    }
+    return index
+  }
+
+  /**
+   * Re-read a journal into a fresh index, queued behind any pending append so
+   * the offsets cannot race a write. `#indexFile` also refreshes round starts.
+   */
+  #rebuildIndex(taskId: string): Promise<JournalIndex | null> {
+    // The read must itself wait for an in-flight append, or it indexes a file
+    // the writer is still replacing.
+    const queued = (this.#writing.get(taskId) ?? Promise.resolve()).then(async () => {
+      try {
+        const raw = await readFile(this.#file(taskId))
+        const index = await this.#indexFile(taskId, raw)
+        this.#index.set(taskId, index)
+        // Frames and failed writes advance `#seq` without reaching disk; a
+        // rebuild must never pull the allocator back.
+        this.#seq.set(taskId, Math.max(this.#seq.get(taskId) ?? 0, index.seq.at(-1) ?? 0))
+        this.#touch(taskId)
+        return index
+      } catch {
+        return null
+      }
+    })
+    const tail = queued.then(() => undefined)
+    this.#writing.set(taskId, tail)
+    void tail.finally(() => {
+      if (this.#writing.get(taskId) === tail) this.#writing.delete(taskId)
+    })
+    return queued
+  }
+  #keep(taskId: string, event: AnyCellarEvent, length: number): void {
+    if (event.kind === 'round.started') this.#noteStart(taskId, (event.payload as EventPayloads['round.started']).roundId, event.seq)
     if (event.kind === 'browser.frame') return
     const tail = this.#tail.get(taskId) ?? []
     tail.push(event)
@@ -148,48 +222,101 @@ export class EventLog {
     return this.#seq.get(taskId) ?? 0
   }
 
+
   /** Seq of the round's `round.started`, or 0 when the journal lacks it. */
   async startSeq(taskId: string, roundId: string): Promise<number> {
     await this.#load(taskId)
+    const hit = this.#starts.get(taskId)?.get(roundId)
+    if (hit !== undefined) return hit
+    // Evicted or written before this process: rescan once.
+    await this.#rebuildIndex(taskId)
     return this.#starts.get(taskId)?.get(roundId) ?? 0
   }
 
-  async append<K extends EventKind>(taskId: string, kind: K, payload: EventPayloads[K]): Promise<CellarEvent<K>> {
-    await this.#load(taskId)
-    const next = (this.#seq.get(taskId) ?? 0) + 1
-    this.#seq.set(taskId, next)
-    const event = createEvent(kind, payload, { seq: next })
-    const line = `${serializeEvent(event)}\n`
-    this.#keep(taskId, event as AnyCellarEvent, line.length)
-    const write = (this.#writing.get(taskId) ?? Promise.resolve()).then(async () => {
-      await this.#ready
-      const index = this.#index.get(taskId)
-      const start = index?.size ?? 0
-      const bytes = Buffer.byteLength(line)
-      await appendFile(this.#file(taskId), line, 'utf8')
-      if (index) {
-        index.offset.push(start)
-        index.seq.push(next)
-        index.size = start + bytes
-        this.#touch(taskId)
+  append<K extends EventKind>(taskId: string, kind: K, payload: EventPayloads[K]): Promise<CellarEvent<K>> {
+    // Restart frames describe this process, not the task history; replaying one
+    // would disconnect a freshly opened page again.
+    const journal = kind !== 'browser.frame' && kind !== 'server.restarting' && !this.#stopped
+    const work = (async () => {
+      await this.#load(taskId)
+      const next = (this.#seq.get(taskId) ?? 0) + 1
+      this.#seq.set(taskId, next)
+      const event = createEvent(kind, payload, { seq: next })
+      // Frames are large and only useful live; everything else is journaled.
+      if (journal) {
+        const line = `${serializeEvent(event)}\n`
+        this.#keep(taskId, event as AnyCellarEvent, line.length)
+        const write = (this.#writing.get(taskId) ?? Promise.resolve()).then(async () => {
+          await this.#ready
+          const index = this.#index.get(taskId)
+          const start = index?.size ?? 0
+          const bytes = Buffer.byteLength(line)
+          await appendFile(this.#file(taskId), line, 'utf8')
+          if (index) {
+            index.offset.push(start)
+            index.seq.push(next)
+            index.size = start + bytes
+            this.#touch(taskId)
+          }
+        })
+        // One broken write must not stall the chain, but it must be visible.
+        const settled = write.catch((error: unknown) => {
+          // A half-written line leaves every later offset uncertain.
+          this.#index.delete(taskId)
+          console.error(`event log write failed: task ${taskId}, ${kind} #${next}`, error)
+        })
+        this.#writing.set(taskId, settled)
+        void settled.finally(() => {
+          if (this.#writing.get(taskId) === settled) this.#writing.delete(taskId)
+        })
+        await settled
       }
-    })
-    // One broken write must not stall the chain, but it must be visible.
-    const settled = write.catch((error: unknown) => {
-      // A half-written line leaves every later offset uncertain.
-      this.#index.delete(taskId)
-      console.error(`event log write failed: task ${taskId}, ${kind} #${next}`, error)
-    })
-    this.#writing.set(taskId, settled)
-    await settled
-    for (const listener of this.#listeners.get(taskId) ?? []) {
-      try {
-        listener(event as AnyCellarEvent)
-      } catch {
-        // One dead SSE socket must not stop the others.
+
+      for (const listener of this.#listeners.get(taskId) ?? []) {
+        try {
+          listener(event as AnyCellarEvent)
+        } catch {
+          // One dead SSE socket must not stop the others.
+        }
       }
+      if (this.#all.size > 0) {
+        const globals = [...this.#all]
+        const seen = event as AnyCellarEvent
+        // Outside append's path: a slow observer must not delay a reply.
+        queueMicrotask(() => {
+          for (const listener of globals) {
+            // Unsubscribed while the microtask was queued.
+            if (!this.#all.has(listener)) continue
+            try {
+              listener(taskId, seen)
+            } catch {
+              // One broken observer must not stop the others.
+            }
+          }
+        })
+      }
+      return event
+    })()
+    if (journal) {
+      this.#appending.add(work)
+      void work.finally(() => this.#appending.delete(work)).catch(() => undefined)
     }
-    return event
+    return work
+  }
+
+  streamOpened(taskId: string): void {
+    this.#streams.set(taskId, (this.#streams.get(taskId) ?? 0) + 1)
+  }
+
+  streamClosed(taskId: string): void {
+    const left = (this.#streams.get(taskId) ?? 0) - 1
+    if (left > 0) this.#streams.set(taskId, left)
+    else this.#streams.delete(taskId)
+  }
+
+  /** Whether somebody is attached from this process (restarts clear it). */
+  streamOpen(taskId: string): boolean {
+    return this.#streams.has(taskId)
   }
 
   subscribe(taskId: string, listener: EventListener): () => void {
@@ -202,6 +329,14 @@ export class EventLog {
     return () => {
       set.delete(listener)
       if (set.size === 0) this.#listeners.delete(taskId)
+    }
+  }
+
+  /** One listener for every task; appends never wait for it. */
+  subscribeAll(listener: GlobalEventListener): () => void {
+    this.#all.add(listener)
+    return () => {
+      this.#all.delete(listener)
     }
   }
 
@@ -224,16 +359,30 @@ export class EventLog {
   /** Events with seq > after, ascending, optionally stopping at `until`. */
   async history(taskId: string, after = 0, until?: number, limit = 5_000): Promise<AnyCellarEvent[]> {
     await this.#load(taskId)
+    // A pending append has not updated the index yet; let it land first.
+    await this.#writing.get(taskId)
+    let index = this.#index.get(taskId)
+    if (index) {
+      const size = await stat(this.#file(taskId)).then((info) => info.size).catch(() => -1)
+      if (size >= 0 && size !== index.size) {
+        await this.#rebuildIndex(taskId)
+        index = this.#index.get(taskId)
+      }
+    } else {
+      await this.#rebuildIndex(taskId)
+      index = this.#index.get(taskId)
+    }
     const tail = this.#tail.get(taskId) ?? []
     const end = tail.at(-1)?.seq ?? this.#seq.get(taskId) ?? 0
     const picked = new Map<number, AnyCellarEvent>()
     // The head only lacks the ones that were evicted, but it never holds frames.
     if (after < end || tail.length === 0) {
-      const index = this.#index.get(taskId)
+
+
       if (index && index.seq.length > 0) {
         const first = firstAbove(index.seq, after)
         let last = first
-        while (last < index.seq.length && picked.size < limit) {
+        while (last - first < limit && last < index.seq.length) {
           if (until !== undefined && index.seq[last]! > until) break
           last += 1
         }
@@ -294,12 +443,37 @@ export class EventLog {
 
   forget(taskId: string): void {
     this.release(taskId)
+    this.#streams.delete(taskId)
     this.#seq.delete(taskId)
     this.#listeners.delete(taskId)
     this.#index.delete(taskId)
     this.#starts.delete(taskId)
     const at = this.#recent.indexOf(taskId)
     if (at >= 0) this.#recent.splice(at, 1)
+  }
+
+  /** Refuses new journal writes; replay/loading still completes. */
+  stop(): void {
+    this.#stopped = true
+  }
+
+  /** Waits for the directory, loads and queued writes until one shared deadline. */
+  async settle(deadline = Date.now() + 3_000): Promise<void> {
+    this.stop()
+    const readyWait = Promise.withResolvers<void>()
+    const readyTimer = setTimeout(readyWait.resolve, Math.max(0, deadline - Date.now()))
+    await Promise.race([Promise.allSettled([this.#ready]), readyWait.promise])
+    clearTimeout(readyTimer)
+    for (;;) {
+      const pending = [...this.#loading.values(), ...this.#writing.values(), ...this.#appending]
+      if (pending.length === 0) return
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return
+      const wait = Promise.withResolvers<void>()
+      const timer = setTimeout(wait.resolve, remaining)
+      await Promise.race([Promise.allSettled(pending), wait.promise])
+      clearTimeout(timer)
+    }
   }
 
   /** Drops memory and the on-disk journal after the task is gone. */

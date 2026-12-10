@@ -18,7 +18,7 @@ function registeredUser(db: Db, key: string): UserRow {
 function ownedItem(db: Db, userId: string, id: string): ItemRow {
   const item = itemById(db, id)
   if (!item) throw new HttpError(404, 'not_found', '作品不存在')
-  if (item.operator_id !== userId) throw new HttpError(403, 'not_operator', '只有经营者能改')
+  if (item.operator_id !== userId) throw new HttpError(403, 'not_operator', '只有作品主人能改')
   return item
 }
 
@@ -148,13 +148,13 @@ export function transferOperator(ctx: MintContext, operatorId: string, id: strin
   if (item.status === 'frozen') throw new HttpError(409, 'frozen', '冻结的作品不能转')
   if (typeof input.to !== 'string') throw new HttpError(400, 'invalid_input', '写清转给谁')
   const target = registeredUser(ctx.db, input.to)
-  if (target.id === operatorId) throw new HttpError(409, 'conflict', '已经是经营者')
+  if (target.id === operatorId) throw new HttpError(409, 'conflict', '已经是作品主人')
   const mode = input.mode === 'gift' ? 'gift' : input.mode === 'sale' ? 'sale' : null
   if (!mode) throw new HttpError(400, 'invalid_input', 'mode 只能是 sale 或 gift')
   let price = 0
   let fee: number
   if (mode === 'sale') {
-    if (!Number.isInteger(input.price) || (input.price as number) < 1) throw new HttpError(400, 'invalid_input', '卖经营权要有整数价格')
+    if (!Number.isInteger(input.price) || (input.price as number) < 1) throw new HttpError(400, 'invalid_input', '卖作品要有整数价格')
     price = input.price as number
     fee = transferFee(price)
   } else {
@@ -164,15 +164,15 @@ export function transferOperator(ctx: MintContext, operatorId: string, id: strin
   const at = ctx.now()
   return ctx.tx(() => {
     if (ctx.credits.userBalance(target.id) < price + fee) {
-      throw new HttpError(409, 'insufficient_credits', `对方额度不够，要 ${price + fee} 点`)
+      throw new HttpError(409, 'insufficient_credits', `对方点数不够，要 ${price + fee} 点`)
     }
     if (mode === 'gift' && ctx.credits.userBalance(operatorId) < fee) {
-      throw new HttpError(409, 'insufficient_credits', `送经营权要付 ${fee} 点手续费`)
+      throw new HttpError(409, 'insufficient_credits', `白送作品要付 ${fee} 点手续费`)
     }
     const changed = ctx.db.raw
       .prepare("UPDATE item_definitions SET operator_id = ?, operator_since = ?, version = version + 1 WHERE id = ? AND version = ? AND status = 'active'")
       .run(target.id, at, id, item.version)
-    if (changed.changes === 0) throw new HttpError(409, 'conflict', '经营权刚被别人改过，重试一次')
+    if (changed.changes === 0) throw new HttpError(409, 'conflict', '作品刚被别人改过，重试一次')
 
     ctx.credits.ensure(userAccount(target.id), target.id, 'user')
     ctx.credits.ensure(userAccount(operatorId), operatorId, 'user')
@@ -224,7 +224,7 @@ export function freezeItem(ctx: MintContext, actorId: string, id: string): Freez
       .all(id) as unknown as { id: string; holder_id: string }[]
     for (const potion of running) {
       ctx.db.raw.prepare("UPDATE potions SET status = 'unused', used_on_pet = NULL, used_at = NULL WHERE id = ? AND status = 'generating'").run(potion.id)
-      ctx.db.addNotification({ id: randomUUID(), userId: potion.holder_id, kind: 'potion_failed', title: '变身没喝成', body: '变身被冻住了，药水还在背包里。' })
+      ctx.db.addNotification({ id: randomUUID(), userId: potion.holder_id, kind: 'potion_failed', target: { type: 'potions' }, title: '变身没喝成', body: '变身被冻住了，药水还在背包里。' })
     }
     // Drunk clips of this transform come off, the pets themselves stay.
     ctx.db.raw.prepare('DELETE FROM pet_transforms WHERE transform_id = ?').run(id)

@@ -1,7 +1,6 @@
-import { randomUUID } from 'node:crypto'
 import { constants, createReadStream, createWriteStream } from 'node:fs'
 import type { Dirent } from 'node:fs'
-import { appendFile, chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, mkdtemp, open, opendir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -55,7 +54,6 @@ export function mimeOf(name: string): string {
   return MIME[extOf(name)] ?? 'application/octet-stream'
 }
 
-/** Keeps letters, numbers, common punctuation and emoji; replaces the rest. */
 export function safeFilename(name: string, fallback = 'upload'): string {
   const cleaned = path.basename(name).replace(/[^\p{L}\p{N}._@+()\- \p{Extended_Pictographic}\u200D\uFE0F]+/gu, '_').slice(0, 180)
   if (cleaned === '' || cleaned === '.' || cleaned === '..') return fallback
@@ -85,16 +83,14 @@ export interface ListOptions {
   limit?: number
 }
 
-/** One page of a directory; cursors are the last name of the previous page. */
-/** Opens the parent of `target` beneath `base`; loose symlinks are rejected. */
-async function openParent(base: string, target: string): Promise<{ at: (name: string) => string; close: () => Promise<void> }> {
+async function openParent(base: string, target: string, create = true): Promise<{ at: (name: string) => string; close: () => Promise<void> }> {
   const rel = relativeInside(base, target)
   if (!rel) {
     const parent = await openRoot(path.dirname(base))
     return { at: (child) => `/proc/self/fd/${parent.dir.fd}/${child}`, close: async () => { await parent.dir.close().catch(() => undefined) } }
   }
   const parts = rel.split('/')
-  const name = parts.pop()!
+  parts.pop()
   const root = await openRoot(base)
   try {
     let parent = root.dir
@@ -106,6 +102,7 @@ async function openParent(base: string, target: string): Promise<{ at: (name: st
         parent = next
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        if (!create) throw new StorageError('not_found', 'file not found', 404)
         await mkdir(at, { mode: 0o777 })
         const next = await open(at, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
         if (parent !== root.dir) await parent.close().catch(() => undefined)
@@ -220,7 +217,6 @@ export async function readText(base: string, target: string, maxBytes = TEXT_PRE
   }
 }
 
-/** Streams one upload chunk-chain to a temp name, then atomically replaces. */
 export async function writeFileAtomic(
   base: string,
   target: string,
@@ -231,19 +227,24 @@ export async function writeFileAtomic(
   let bytes = 0
   return withParent(base, target, async (at) => {
     const temp = at(`${path.basename(target)}.${process.pid}.${Date.now()}.part`)
-    await pipeline(
-      source,
-      async function* (chunks: AsyncIterable<Buffer>) {
-        for await (const chunk of chunks) {
-          bytes += chunk.length
-          onBytes?.(chunk.length)
-          yield chunk
-        }
-      },
-      createWriteStream(temp),
-    )
-    await chmodFile(temp, settings.fileMode)
-    await rename(temp, at(path.basename(target)))
+    try {
+      await pipeline(
+        source,
+        async function* (chunks: AsyncIterable<Buffer>) {
+          for await (const chunk of chunks) {
+            bytes += chunk.length
+            onBytes?.(chunk.length)
+            yield chunk
+          }
+        },
+        createWriteStream(temp),
+      )
+      await chmodFile(temp, settings.fileMode)
+      await rename(temp, at(path.basename(target)))
+    } catch (error) {
+      await rm(temp, { force: true })
+      throw error
+    }
     return { bytes }
   })
 }
@@ -266,7 +267,7 @@ export async function makeDir(base: string, target: string, settings: Pick<Stora
 }
 
 export async function renameEntry(base: string, from: string, to: string, overwrite: boolean): Promise<void> {
-  const source = await openParent(base, from)
+  const source = await openParent(base, from, false)
   const target = await openParent(base, to)
   try {
     const at = target.at(path.basename(to))
@@ -291,7 +292,6 @@ function trashIndex(trashDir: string): string {
   return path.join(trashDir, '.index.jsonl')
 }
 
-/** Moves the entry under `.trash/` and remembers where it came from. */
 export async function trashEntry(taskDir: string, trashDir: string, target: string): Promise<TrashEntry> {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const name = path.basename(target)
@@ -333,7 +333,6 @@ function readTrash(raw: string): TrashRow[] {
       }
       out.push(value as TrashEntry)
     } catch {
-      // A broken line is skipped, the rest of the index still works.
     }
   }
   return out.reverse()
@@ -405,7 +404,6 @@ export async function purgeTrash(trashDir: string, olderThanDays: number): Promi
   return purged
 }
 
-/** Streams a zip of `target` (a file or a directory tree) for download. */
 /**
  * Adds one regular file without following a symlink: open O_NOFOLLOW, fstat the
  * handle, then read from that same handle. A link swapped in after traversal
@@ -441,7 +439,7 @@ export async function addFileSafe(zip: yazl.ZipFile, absolute: string, name: str
  * pinned handles into a staging dir, so the zip does not have to keep one fd
  * per file open and cannot read through a swapped link later.
  */
-export async function zipStream(base: string, target: string): Promise<Readable> {
+export async function zipStream(base: string, target: string, omit: string[] = []): Promise<Readable> {
   const root = await openRoot(base)
   let rel: string | null
   let top: FileHandle | undefined
@@ -465,9 +463,13 @@ export async function zipStream(base: string, target: string): Promise<Readable>
     zip.on('error', (error) => output.destroy(error))
     if (info.isDirectory()) {
       const skipped: string[] = []
+      // Only the task root owns a top-level `.work`; a directory inside it has
+      // its own same-named children, which stay.
+      const exclude = rel === null ? omit : []
       await copyTreeSafe(`/proc/self/fd/${opened.fd}`, path.join(staging, 'tree'), {
         dirMode: 0o700,
         fileMode: 0o600,
+        exclude,
         onSkip: (absolute) => skipped.push(absolute.replace(`/proc/self/fd/${opened.fd}/`, '')),
       })
       if (skipped.length > 0) await writeFile(path.join(staging, 'tree', '链接未打包.txt'), `${skipped.join('\n')}\n`)

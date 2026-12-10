@@ -12,7 +12,7 @@ const config = {
   limits: { hostReserveMemoryMb: 0, hostMaxLoadRatio: 8 },
 } as never
 
-const pool = { counts: () => ({ sandboxes: 0, queue: 0 }) } as never
+const pool = { counts: () => ({ sandboxes: 0, queue: 0 }), stats: () => ({}) } as never
 
 let app: FastifyInstance | undefined
 
@@ -44,5 +44,23 @@ describe('sandboxd health', () => {
     runtimes.resolve({ runsc: true, 'kata-runtime': false })
     await vi.waitFor(async () => expect((await health()).status).toBe('degraded'))
     expect((await health()).runtimes).toEqual({ runsc: true, 'kata-runtime': false })
+  })
+})
+
+describe('sandboxd auth', () => {
+  it('keeps only exact /healthz open', async () => {
+    const docker = { ping: async () => true, runtimes: async () => ({ runsc: true, 'kata-runtime': true }) }
+    app = buildServer({ config, docker: docker as never, pool, mirage: true })
+    expect((await app.inject({ method: 'GET', url: '/healthz?probe=1' })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: '/healthzzz' })).statusCode).toBe(401)
+  })
+
+  it('rejects empty credentials and accepts the real key either way', async () => {
+    const docker = { ping: async () => true, runtimes: async () => ({ runsc: true, 'kata-runtime': true }) }
+    app = buildServer({ config, docker: docker as never, pool, mirage: true })
+    expect((await app.inject({ method: 'GET', url: '/stats', headers: { 'x-sandbox-key': '' } })).statusCode).toBe(401)
+    expect((await app.inject({ method: 'GET', url: '/stats', headers: { authorization: 'Bearer ' } })).statusCode).toBe(401)
+    expect((await app.inject({ method: 'GET', url: '/stats', headers: { 'x-sandbox-key': 'k' } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: '/stats', headers: { authorization: 'Bearer k' } })).statusCode).toBe(200)
   })
 })

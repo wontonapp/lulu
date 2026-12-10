@@ -9,9 +9,10 @@ import { buildApp, type BuiltApp } from '../src/app.js'
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
-  runTurn: async ({ hooks, systemExtra }: { hooks: { setFinished(summary: string): void }; systemExtra?: string }) => {
-    seen.push(systemExtra)
+  runTurn: async ({ hooks, prelude, prompt }: { hooks: { setFinished(summary: string): void }; prelude?: { content: string | { type: string; text?: string }[] }[]; prompt?: unknown }) => {
+    seen.push((prelude?.map((m) => (typeof m.content === 'string' ? m.content : m.content.map((p) => p.text ?? '').join(''))).join('\n') ?? '') + '\n' + (typeof prompt === 'string' ? prompt : ''))
     hooks.setFinished('done')
     return { status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }
   },
@@ -333,6 +334,27 @@ describe('scheduled tasks', () => {
       payload: { status: 'active' },
     })
     expect(resume.statusCode).toBe(429)
+  })
+
+  it('toggles once through the patch route', async () => {
+    const { built, cookie } = await harness()
+    const created = await built.app.inject({
+      method: 'POST',
+      url: '/api/schedules',
+      headers: { cookie },
+      payload: { prompt: '体检测试', cron: '0 9 * * *' },
+    })
+    expect(created.statusCode).toBe(201)
+    const id = created.json().schedule.id as string
+    expect(built.db.schedule(id)?.once).toBe(0)
+
+    const on = await built.app.inject({ method: 'PATCH', url: `/api/schedules/${id}`, headers: { cookie }, payload: { once: true } })
+    expect(on.statusCode).toBe(200)
+    expect(built.db.schedule(id)?.once).toBe(1)
+
+    const off = await built.app.inject({ method: 'PATCH', url: `/api/schedules/${id}`, headers: { cookie }, payload: { once: false } })
+    expect(off.statusCode).toBe(200)
+    expect(built.db.schedule(id)?.once).toBe(0)
   })
 
   it('skips a slot after the daily run budget and notifies in-site', async () => {

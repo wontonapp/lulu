@@ -17,19 +17,18 @@ declare const __PUBLIC_ENABLED__: boolean
 const HTTP_PREVIEW_PORT = 3027
 const TLS_PREVIEW_PORT = 3025
 
-function httpsPreviewHost(name: string, port: string, publicEnabled: boolean): string | undefined {
-  const withPort = (url: string): string => {
-    const preview = new URL(url)
-    return preview.port || port === '' ? preview.host : `${preview.hostname}:${port}`
-  }
-  for (const entry of sources.parents) {
+function httpsPreviewHost(name: string, port: string, publicEnabled: boolean, sourceList = sources): string | undefined {
+  // Match the full host, port included: the preview may be another port, or
+  // even the default 443, on the same hostname.
+  const here = new URL(`https://${name}${port === '' ? '' : `:${port}`}`).host
+  for (const entry of sourceList.parents) {
     if (!publicEnabled && entry.public === true) continue
     const parent = new URL(entry.parent)
-    if (parent.protocol === 'https:' && parent.hostname === name) return withPort(entry.preview)
+    if (parent.protocol === 'https:' && parent.host === here) return new URL(entry.preview).host
   }
   if (!publicEnabled) return undefined
-  const pattern = sources.patterns.find((entry) => name.endsWith(entry.host.slice(1)) && name !== entry.host.slice(2))
-  return pattern ? withPort(pattern.preview) : undefined
+  const pattern = sourceList.patterns.find((entry) => name.endsWith(entry.host.slice(1)) && name !== entry.host.slice(2))
+  return pattern ? new URL(pattern.preview).host : undefined
 }
 
 export function previewSrc(
@@ -37,6 +36,7 @@ export function previewSrc(
   origin?: string | null,
   here: URL | Location = window.location,
   publicEnabled = __PUBLIC_ENABLED__,
+  sourceList = sources,
 ): string {
   try {
     const target = new URL(url, here.origin)
@@ -47,7 +47,7 @@ export function previewSrc(
     const targetPort = target.port || (target.protocol === 'https:' ? '443' : '80')
     const legacy = target.origin === here.origin || target.protocol !== here.protocol || [herePort, '3020', '80', '443'].includes(targetPort)
     if (here.protocol === 'https:') {
-      const host = httpsPreviewHost(here.hostname, here.port, publicEnabled)
+      const host = httpsPreviewHost(here.hostname, here.port, publicEnabled, sourceList)
       if (host) return `https://${host}${pathQuery}`
       if (target.origin === `https://${here.hostname}:${TLS_PREVIEW_PORT}`) return url
       return `https://${here.hostname}:${TLS_PREVIEW_PORT}${pathQuery}`

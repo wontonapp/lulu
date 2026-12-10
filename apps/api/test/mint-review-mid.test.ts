@@ -226,7 +226,7 @@ describe('drink conflicts', () => {
     const w = await world()
     const transform = await mintItem(w.built, w.cookie, 'transform', { basePetId: w.petId, actions: [{ name: 'a', durationSec: 3 }] })
     w.built.db.raw.prepare("UPDATE clip_reuse SET status = 'revoked'").run()
-    await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/list`, w.cookie, { price: 3 })
+    await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/list`, w.cookie, { authorPrice: 3 })
     const bought = await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/buy`, w.cookie)
     const potionId = (bought.json().potion as Record<string, unknown>).id as string
     // Hold the job so the freeze lands while rendering, not after.
@@ -248,7 +248,7 @@ describe('queue privacy and potion jobs', () => {
     const w = await world({ holdPolls: 5 })
     const transform = await mintItem(w.built, w.cookie, 'transform', { basePetId: w.petId, actions: [{ name: 'a', durationSec: 3 }] })
     w.built.db.raw.prepare("UPDATE clip_reuse SET status = 'revoked'").run()
-    await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/list`, w.cookie, { price: 3 })
+    await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/list`, w.cookie, { authorPrice: 3 })
     const bought = await call(w.built, 'POST', `/api/mint/items/${transform.itemId}/buy`, w.cookie)
     const potionId = (bought.json().potion as Record<string, unknown>).id as string
     await call(w.built, 'POST', `/api/mint/potions/${potionId}/drink`, w.cookie, { petId: w.petId })
@@ -283,6 +283,31 @@ describe('streams', () => {
     controller.abort()
     expect(text).toContain('abandoned')
   })
+
+  it('closes an order stream when its session ends', async () => {
+    const w = await world()
+    const opened = await open(w)
+    const orderId = (opened.json().order as Record<string, unknown>).id as string
+    const address = await w.built.app.listen({ host: '127.0.0.1', port: 0 })
+    const response = await fetch(`${address}/api/mint/orders/${orderId}/events`, { headers: { cookie: w.cookie } })
+    const reader = response.body!.getReader()
+    await reader.read()
+    w.built.db.deleteUserSessions(w.built.db.userByUsername('alice')!.id)
+    const closed = await Promise.race([
+      (async () => {
+        for (;;) {
+          try {
+            const next = await reader.read()
+            if (next.done) return true
+          } catch {
+            return true
+          }
+        }
+      })(),
+      new Promise((resolve) => setTimeout(() => resolve(false), 40_000)),
+    ])
+    expect(closed).toBe(true)
+  }, 60_000)
 
   it('pushes a public queue snapshot when a job appears', async () => {
     const w = await world()
