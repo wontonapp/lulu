@@ -11,6 +11,7 @@ import { openBeneath, openRoot, relativeInside } from '@atelier/storage'
 
 import type { Db, DeliverableRow, MessageRow, TaskRow } from './db.js'
 import type { Paths } from './paths.js'
+import { normalizeUpload } from './tasks.js'
 
 function safeSegment(raw: string): string {
   const cleaned = raw
@@ -32,7 +33,9 @@ function uniqueName(used: Map<string, number>, name: string): string {
 function attachmentsOf(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw) as unknown
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string').map((entry) => normalizeUpload(entry) ?? '').filter((entry) => entry !== '')
+      : []
   } catch {
     return []
   }
@@ -102,7 +105,7 @@ export async function streamUserExport(db: Db, paths: Paths, user: { id: string;
   }
   const tasks = db.exportTasks(user.id)
   zip.addBuffer(
-    Buffer.from(`噜噜数据导出\n账号：${user.username}\n生成时间：${new Date().toISOString()}\n\n每个任务一个文件夹：task.md 是原话和对话，attachments/ 是上传的附件，deliverables/ 是交付物。\n`),
+    Buffer.from(`噜噜数据导出\n账号：${user.username}\n生成时间：${new Date().toISOString()}\n\n每个对话一个文件夹：task.md 是原话和对话，attachments/ 是上传的附件，deliverables/ 是交付物。\n`),
     '导出说明.txt',
   )
 
@@ -136,8 +139,8 @@ export async function streamUserExport(db: Db, paths: Paths, user: { id: string;
     for (const deliverable of task.deliverables) {
       const base = await realpath(paths.deliverable(task.id)).catch(() => '')
       const absolute = await realpath(deliverable.path).catch(() => '')
-      const rel = base ? path.relative(base, absolute) : '..'
-      if (!absolute || rel.startsWith('..') || path.isAbsolute(rel)) continue
+      const rel = base && relativeInside(base, absolute)
+      if (!absolute || !rel) continue
       const root = await openRoot(base)
       try {
         const name = uniqueName(usedDeliverables, path.basename(deliverable.name))

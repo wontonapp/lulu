@@ -54,11 +54,12 @@ export class HistoryService {
   /** The works a chat may look at; null means "not allowed from here". */
   #scope(userId: string, kind: 'main' | 'side' | 'task' | 'friend' | 'group' | 'cobuild', taskId: string): { owner: string; works: string[] } {
     const own = this.#task(userId, taskId)
-    if (kind === 'task' || kind === 'cobuild') return { owner: userId, works: [] }
     if (kind === 'side') {
       const main = this.#db.mainTask(userId)
       return { owner: userId, works: main ? [main.id] : [] }
     }
+    // Guests (friend/group) and cobuild sessions only see what the caller adds.
+    if (kind !== 'main' && kind !== 'task') return { owner: userId, works: [] }
     const rows = this.#db.raw
       .prepare("SELECT id FROM tasks WHERE user_id = ? AND deleted_at IS NULL AND kind IN ('main','side','task','cobuild')")
       .all(userId) as unknown as { id: string }[]
@@ -67,7 +68,7 @@ export class HistoryService {
 
   #task(userId: string, taskId: string): TaskRow {
     const row = this.#db.task(taskId)
-    if (!row || row.deleted_at !== null || row.user_id !== userId) throw new HistoryError('not_found', '没有这个对话或任务')
+    if (!row || row.deleted_at !== null || row.user_id !== userId) throw new HistoryError('not_found', '没有这个对话')
     return row
   }
 
@@ -113,7 +114,7 @@ export class HistoryService {
     return files
   }
 
-  #view(userId: string, task: TaskRow): WorkRow & { kind: string; files: FileItem[] } {
+  #view(task: TaskRow): WorkRow & { kind: string; files: FileItem[] } {
     const preview = this.#preview(task.id)
     return {
       id: task.id,
@@ -157,7 +158,7 @@ export class HistoryService {
     const page = rows.slice(0, limit)
     const last = page.at(-1)
     const next = more && last ? this.#cursors.encode({ v: 1, ...expected, at: last.updated_at, id: last.id }) : null
-    return { works: page.map((row) => this.#view(userId, row)), next }
+    return { works: page.map((row) => this.#view(row)), next }
   }
 
   search(userId: string, kind: 'main' | 'side' | 'task' | 'friend' | 'group' | 'cobuild', taskId: string, input: { query: string; limit?: number; cursor?: string }): { hits: unknown[]; next: string | null } {
@@ -373,7 +374,7 @@ export function settleProgress(db: Db, task: TaskRow): void {
       : task.status === 'waiting_user'
         ? '在等你拍板'
         : task.status === 'failed'
-          ? `没做成：${(task.error_message ?? '看看任务卡').slice(0, 50)}`
+          ? `没做成：${(task.error_message ?? '看看详情').slice(0, 50)}`
           : task.status === 'interrupted'
             ? '中途停下了，可以接着做'
             : ''

@@ -69,7 +69,7 @@ const cases = [
   ['task-events', `/api/tasks/${heavy}/events`, { until: true, runs: 5 }],
   ['notifications', '/api/notifications?limit=50'],
   ['agent-activity', '/api/agent/activity'],
-  ['agent-check', '/api/agent/check'],
+  ['heartbeat', '/api/agent/heartbeat'],
   ['usage', '/api/usage?from=0'],
   ['mint-pets', '/api/mint/pets'],
   ['mint-credits', '/api/mint/credits'],
@@ -80,7 +80,7 @@ const cases = [
   ['projects', '/api/projects'],
   ['pages', '/api/pages'],
   ['schedules', '/api/schedules'],
-  ['memories', '/api/memories'],
+  ['memories', '/api/memories?scope=about_me'],
 ]
 
 const report = {}

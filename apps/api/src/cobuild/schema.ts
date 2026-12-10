@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS cobuilds (
   closes_at INTEGER,
   status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'live', 'closed', 'archived')),
   hall_summary TEXT NOT NULL DEFAULT '',
+  hall_next TEXT NOT NULL DEFAULT '',
   card_md TEXT NOT NULL DEFAULT '',
   card_version INTEGER NOT NULL DEFAULT 0,
   project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
@@ -100,6 +101,7 @@ CREATE TABLE IF NOT EXISTS cobuild_submissions (
   changed_lines INTEGER NOT NULL DEFAULT 0,
   diff_bytes INTEGER NOT NULL DEFAULT 0,
   diff_path TEXT,
+  check_detail TEXT,
   review_task_id TEXT,
   preview_key TEXT,
   page_version INTEGER,
@@ -220,7 +222,7 @@ CREATE TABLE IF NOT EXISTS cobuild_daily (
 
 CREATE TABLE IF NOT EXISTS cobuild_models (
   role TEXT PRIMARY KEY CHECK (role IN ('open', 'lead', 'review', 'report')),
-  provider_id TEXT REFERENCES model_providers(id) ON DELETE SET NULL,
+  provider_id TEXT,
   model TEXT,
   context_window INTEGER NOT NULL DEFAULT 32768,
   max_output INTEGER NOT NULL DEFAULT 4096,
@@ -279,6 +281,42 @@ END;
  * migration is idempotent on databases written by either branch.
  */
 export function ensureCobuildSchema(raw: DatabaseSync): void {
+  // A half-run migration leaves this; keep it when the new table is absent.
+  const leftover = raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cobuild_models_old'").get()
+  const target = raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cobuild_models'").get()
+  if (leftover) {
+    if (target) raw.exec('DROP TABLE cobuild_models_old')
+    else raw.exec('ALTER TABLE cobuild_models_old RENAME TO cobuild_models')
+  }
+  // model_providers is gone; a provider is a Magpie id now.
+  const providerFks = raw.prepare("PRAGMA foreign_key_list('cobuild_models')").all() as unknown as unknown[]
+  if (providerFks.length > 0) {
+    raw.exec('PRAGMA foreign_keys = OFF')
+    raw.exec('BEGIN IMMEDIATE')
+    try {
+      raw.exec(`
+        ALTER TABLE cobuild_models RENAME TO cobuild_models_old;
+        CREATE TABLE cobuild_models (
+          role TEXT PRIMARY KEY CHECK (role IN ('open', 'lead', 'review', 'report')),
+          provider_id TEXT,
+          model TEXT,
+          context_window INTEGER NOT NULL DEFAULT 32768,
+          max_output INTEGER NOT NULL DEFAULT 4096,
+          supports_vision INTEGER NOT NULL DEFAULT 0,
+          updated_by TEXT,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO cobuild_models SELECT * FROM cobuild_models_old;
+        DROP TABLE cobuild_models_old;
+      `)
+      raw.exec('COMMIT')
+    } catch (error) {
+      raw.exec('ROLLBACK')
+      throw error
+    } finally {
+      raw.exec('PRAGMA foreign_keys = ON')
+    }
+  }
   raw.exec(DDL)
   raw.exec(TRIGGERS)
   raw.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('cobuild_max_live', '3')").run()
@@ -299,4 +337,7 @@ export function ensureCobuildSchema(raw: DatabaseSync): void {
   raw.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_system_kind ON users(system_kind) WHERE system_kind IS NOT NULL')
   const buildCols = raw.prepare('PRAGMA table_info(cobuilds)').all() as unknown as { name: string }[]
   if (!buildCols.some((col) => col.name === 'open_task_id')) raw.exec('ALTER TABLE cobuilds ADD COLUMN open_task_id TEXT')
+  if (!buildCols.some((col) => col.name === 'hall_next')) raw.exec("ALTER TABLE cobuilds ADD COLUMN hall_next TEXT NOT NULL DEFAULT ''")
+  const submissionCols = raw.prepare('PRAGMA table_info(cobuild_submissions)').all() as unknown as { name: string }[]
+  if (!submissionCols.some((col) => col.name === 'check_detail')) raw.exec('ALTER TABLE cobuild_submissions ADD COLUMN check_detail TEXT')
 }

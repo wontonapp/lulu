@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { execFile } from 'node:child_process'
@@ -38,12 +38,12 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
   })
 
   app.get<{ Params: { id: string } }>('/cobuild/:id', async (request) => {
-    user(request)
-    return options.cobuild.detail(request.params.id)
+    const me = user(request)
+    return options.cobuild.detail(request.params.id, me.id, me.role === 'admin')
   })
 
   app.post('/admin/cobuild', async (request, reply) => {
-    const me = admin(request)
+    admin(request)
     const temp = path.join(process.env.TMPDIR ?? '/tmp', `cobuild-open-${randomUUID()}`)
     await mkdir(temp, { recursive: true })
     const fields: Record<string, string> = {}
@@ -67,16 +67,19 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
       if (!tarPath) throw new HttpError(400, 'invalid_input', '要传模板 tar.gz')
       if (cardsRaw === '') throw new HttpError(400, 'invalid_input', '要传 cards.json')
       if ((await stat(tarPath)).size > 40 * 1024 * 1024) throw new HttpError(400, 'too_large', '模板超过 40 MB')
-      const list = await run('tar', ['-tzf', tarPath], { maxBuffer: 8 * 1024 * 1024 })
+      const list = await run('tar', ['-tvzf', tarPath], { maxBuffer: 8 * 1024 * 1024 })
       for (const entry of list.stdout.split('\n').filter(Boolean)) {
-        if (entry.startsWith('/') || entry.split('/').includes('..')) throw new HttpError(400, 'invalid_input', `模板路径不合法：${entry}`)
+        const mode = entry.trim()[0] ?? ''
+        const name = entry.split(/\s+/).slice(5).join(' ')
+        if (!['-', 'd'].includes(mode)) throw new HttpError(400, 'invalid_input', `模板里有链接或特殊文件：${name}`)
+        if (name.startsWith('/') || name.split('/').includes('..')) throw new HttpError(400, 'invalid_input', `模板路径不合法：${name}`)
       }
       const buildId = randomUUID()
       const template = options.cobuild.deps.storage.template(buildId)
       await mkdir(template, { recursive: true })
       await run('tar', ['-xzf', tarPath, '-C', template, '--no-same-owner'])
       const cards = JSON.parse(cardsRaw) as unknown
-      const made = await options.cobuild.open(me.id, {
+      const made = await options.cobuild.open({
         title: fields.title,
         brief: fields.brief,
         mode: fields.mode,
@@ -134,13 +137,13 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
   })
 
   app.get<{ Params: { id: string } }>('/cobuild/:id/votes', async (request) => {
-    user(request)
-    return { votes: options.cobuild.votes(request.params.id) }
+    const me = user(request)
+    return { votes: options.cobuild.votes(request.params.id, me.id) }
   })
 
   app.get<{ Params: { vid: string } }>('/cobuild/votes/:vid', async (request) => {
-    user(request)
-    return { vote: options.cobuild.vote(request.params.vid) }
+    const me = user(request)
+    return { vote: options.cobuild.vote(request.params.vid, me.id) }
   })
 
   app.post<{ Params: { vid: string }; Body: { optionId?: unknown } }>('/cobuild/votes/:vid/ballot', async (request) => {
@@ -152,6 +155,12 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
   app.post<{ Params: { id: string } }>('/admin/cobuild/:id/open-check', async (request) => {
     admin(request)
     return options.cobuild.openCheckForBuild(request.params.id)
+  })
+
+  app.post<{ Params: { id: string }; Body: { taskId?: unknown; next?: unknown } }>('/cobuild/:id/next', async (request) => {
+    const me = user(request)
+    if (typeof request.body?.taskId !== 'string' || typeof request.body?.next !== 'string') throw new HttpError(400, 'invalid_input', '少 taskId 或 next')
+    return options.cobuild.nextStep(request.params.id, request.body.taskId, request.body.next, me)
   })
 
   app.post<{ Params: { id: string }; Body: { reason?: unknown } }>('/admin/cobuild/:id/close', async (request) => {
@@ -176,10 +185,10 @@ export const cobuildRoutes: FastifyPluginAsync<CobuildRouteOptions> = async (app
     return { ok: true }
   })
 
-  app.post<{ Body: { sideTaskId?: unknown; description?: unknown } }>('/cobuild/submissions', async (request) => {
+  app.post<{ Body: { sideTaskId?: unknown; description?: unknown } }>('/cobuild/submissions', async (request, reply) => {
     const me = user(request)
     const taskId = typeof request.body?.sideTaskId === 'string' ? request.body.sideTaskId : ''
     if (taskId === '') throw new HttpError(400, 'invalid_input', '缺 sideTaskId')
-    return options.cobuild.submit(me, taskId, { description: request.body?.description })
+    return reply.code(202).send(await options.cobuild.submit(me, taskId, { description: request.body?.description }))
   })
 }

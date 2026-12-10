@@ -38,7 +38,7 @@ function JobCard({ job }: { job: QueueJob }) {
     <article className={cn('rounded-lg border bg-card p-3 text-sm', job.mine && 'border-l-2 border-l-foreground/40 bg-muted/30')}>
       <div className="flex flex-wrap items-center gap-2">
         <Mono className="text-xs text-muted-foreground">#{job.position}</Mono>
-        <Tag>{job.kind === 'image' ? '生图' : job.orderKind === 'character' ? '角色' : '变身'}</Tag>
+        <Tag>{job.kind === 'image' ? '生图' : job.orderKind === 'character' ? '角色' : '药水'}</Tag>
         <Tag tone={state.tone}>{state.text}</Tag>
         <span className="min-w-0 flex-1 truncate">
           {job.mine ? `我 · ${job.action ?? ''}` : `${job.user}${job.action ? ` · ${job.action}` : ''}`}
@@ -105,7 +105,7 @@ export function QueueSection() {
       {offline && (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
           <span className="min-w-0 flex-1">
-            所有生成机器当前离线，排队的任务会在恢复后自动继续。{backends.map((backend) => `${backend.label}：${backend.reason ?? '连不上'}`).join('；')}。
+            所有生成机器当前离线，排队的会在恢复后自动继续。{backends.map((backend) => `${backend.label}：${backend.reason ?? '连不上'}`).join('；')}。
           </span>
           <Button size="sm" variant="outline" className="h-7" disabled={probe.isPending} onClick={() => probe.mutate()}>
             <RotateCw className={probe.isPending ? 'animate-spin' : undefined} /> 立即重连

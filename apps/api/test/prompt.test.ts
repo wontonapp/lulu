@@ -10,7 +10,7 @@ describe('agent system prompt', () => {
   })
 
   it('requires a finish summary once and forbids repeating it', () => {
-    expect(SYSTEM).toContain('纯聊天和查事实不用 task.finish')
+    expect(SYSTEM).toContain('纯聊天和查事实不用 task_finish')
     expect(SYSTEM).toContain('不要换一种说法再把总结重复一遍')
   })
 
@@ -20,8 +20,8 @@ describe('agent system prompt', () => {
     expect(SYSTEM).toContain('“帮我做一个周报网页”→计划 + 沙箱')
     expect(SYSTEM).toContain('每个用户只有一个噜噜')
     expect(SYSTEM).toContain('不说 AI 助手、Agent 或助手')
-    expect(SYSTEM).toContain('public/zing.page.json')
-    expect(SYSTEM).toContain("zing.use('storage')")
+    expect(SYSTEM).toContain('public/.artifact.json')
+    expect(SYSTEM).toContain("claude.use('db')")
     expect(SYSTEM).toContain('说“你好”也列五步计划、开沙箱')
   })
   it('puts process files in the hidden work directory', () => {
@@ -63,6 +63,18 @@ describe('agent system prompt', () => {
 
   it('defaults table requests to xlsx', () => {
     expect(SYSTEM).toContain('默认用 openpyxl 交 xlsx')
+  })
+
+  it('says where folded tool output lives and how to page it', () => {
+    expect(SYSTEM).toContain('.work/context/')
+    expect(SYSTEM).toContain('file_read')
+    expect(SYSTEM).toContain('2 MB')
+  })
+
+  it('warns that earlier images are only a record', () => {
+    expect(SYSTEM).toContain('不会重附')
+    expect(SYSTEM).toContain('让主人重发')
+    expect(SYSTEM).toContain('重新拍')
   })
 
   it('installs extra packages through uv and pnpm, not user pip', () => {

@@ -1,4 +1,13 @@
 {
+  "compilerOptions": {
+    "tsBuildInfoFile": "../../node_modules/.cache/tsc/web-build.tsbuildinfo"
+  },
   "extends": "./tsconfig.json",
-  "include": ["src"]
+  "include": [
+    "src"
+  ],
+  "exclude": [
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx"
+  ]
 }

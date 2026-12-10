@@ -5,7 +5,7 @@ import type { ErrorCategory } from '@cellar/shared'
 
 import { allowedBy, isPublicAddress, parseCidr, WebhookError, type Cidr } from './webhook.js'
 
-/** Never reachable through web.fetch, even with an allowlist entry. */
+/** Never reachable through web_fetch, even with an allowlist entry. */
 const HARD_DENY: Cidr[] = [
   '127.0.0.0/8',
   '0.0.0.0/8',

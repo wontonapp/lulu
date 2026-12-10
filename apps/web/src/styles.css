@@ -1,5 +1,6 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
+@import './features/chat/read-water/water.css';
 /* Only the Latin faces ship; CJK falls back to the system font. */
 @font-face {
   font-family: 'Geist Variable';
@@ -36,63 +37,77 @@
 @source '../../../node_modules/streamdown/dist/*.js';
 
 @custom-variant dark (&:is(.dark *));
+/* The in-app motion switch (lib/motion.ts) puts data-motion on <html>; Tailwind's variants follow it, not the system media query. */
+@custom-variant motion-reduce (:root[data-motion='reduced'] &);
+@custom-variant motion-safe (:root[data-motion='full'] &);
 
 /*
- * Zing: the studio the mascots are photographed in. Cool grey surfaces, the
+ * Zing: the studio the mascots are photographed in. A white page whose
+ * surfaces part by a hairline or a faint tint rather than a shadow, the
  * matte charcoal of the step eyes for text and primary actions, and one warm
  * fur orange (--seal) that only marks live work. Focus is neutral; errors are
  * crimson and sit well away from the orange.
  */
-:root {
+:root,
+.light {
   --radius: 0.625rem;
-  --background: oklch(0.972 0.003 262);
+  --background: oklch(1 0 0);
   --foreground: oklch(0.21 0.008 262);
-  --card: oklch(0.995 0.002 262);
+  --card: oklch(1 0 0);
   --card-foreground: oklch(0.21 0.008 262);
-  --popover: oklch(0.998 0.002 262);
+  --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.21 0.008 262);
   --primary: oklch(0.235 0.009 262);
   --primary-foreground: oklch(0.985 0.002 262);
   --secondary: oklch(0.938 0.005 262);
   --secondary-foreground: oklch(0.24 0.009 262);
-  --muted: oklch(0.948 0.004 262);
-  --muted-foreground: oklch(0.5 0.012 262);
-  --accent: oklch(0.93 0.006 262);
+  --muted: oklch(0.965 0.004 262);
+  /* What the other side says: a tint just off the page, no frame. */
+  --bubble: oklch(0.965 0.004 262);
+  /* What I said: the chat blue (--icon-chat's hue) thinned to a wash, dark text on it. */
+  --bubble-own: oklch(0.95 0.03 260.5);
+  --muted-foreground: oklch(0.49 0.012 262);
+  --accent: oklch(0.945 0.005 262);
   --accent-foreground: oklch(0.21 0.008 262);
-  --destructive: oklch(0.55 0.2 18);
-  --border: oklch(0.905 0.006 262);
-  --input: oklch(0.87 0.008 262);
+  --destructive: oklch(0.54 0.2 18);
+  /* Hairlines part surfaces and frame buttons, whose label already says where they are; the edge of a field or a checkbox has to be found on its own, so it is 3:1 on the page. */
+  --border: oklch(0.9 0.006 262);
+  --input: oklch(0.64 0.01 262);
+  /* A switch that is off: found on the page (3:1) and far from the dark track of one that is on. */
+  --switch-off: oklch(0.64 0.01 262);
   --ring: oklch(0.45 0.014 262);
-  --seal: oklch(0.575 0.165 47);
+  --seal: oklch(0.555 0.165 47);
   --seal-foreground: oklch(0.985 0.004 48);
-  --seal-soft: oklch(0.575 0.165 47 / 0.12);
-  --ok: oklch(0.56 0.11 155);
+  --seal-soft: oklch(0.555 0.165 47 / 0.12);
+  --ok: oklch(0.5 0.11 155);
   --warn: oklch(0.6 0.13 84);
   /* Small warn text needs more ink than the icon and border tone. */
   --warn-text: oklch(0.52 0.12 80);
-  --info: oklch(0.555 0.1 248);
-  --unread: oklch(0.56 0.14 262);
-  --chart-1: oklch(0.575 0.165 47);
+  --info: oklch(0.52 0.1 248);
+  --unread: oklch(0.54 0.14 262);
+  --unread-foreground: oklch(1 0 0);
+  --chart-1: oklch(0.555 0.165 47);
   --chart-2: oklch(0.56 0.11 155);
   --chart-3: oklch(0.555 0.1 248);
   --chart-4: oklch(0.6 0.13 84);
   --chart-5: oklch(0.5 0.012 262);
-  /* Interface icon accents, one per meaning group; orange stays reserved for live work. */
-  --icon-chat: #4f8df7;
-  --icon-lulu: #f06fa8;
-  --icon-work: #20b39b;
-  --icon-money: #e9a800;
+  /* Interface icon accents, one per meaning group; orange stays reserved for live work. Each is at least 3.5:1 on the page so its outline holds on the grey sidebar too. */
+  --icon-chat: #4784ed;
+  --icon-lulu: #d85993;
+  --icon-work: #009780;
+  --icon-money: #b87a00;
   --icon-people: #8b6cf6;
-  --icon-time: #2fae66;
+  --icon-time: #099b54;
   --icon-system: #6b7a99;
   --icon-danger: #e5484d;
-  --sidebar: oklch(0.955 0.004 262);
+  --icon-live: var(--seal);
+  --sidebar: oklch(0.965 0.004 262);
   --sidebar-foreground: oklch(0.24 0.009 262);
   --sidebar-primary: oklch(0.235 0.009 262);
   --sidebar-primary-foreground: oklch(0.985 0.002 262);
-  --sidebar-accent: oklch(0.918 0.006 262);
+  --sidebar-accent: oklch(0.925 0.006 262);
   --sidebar-accent-foreground: oklch(0.21 0.008 262);
-  --sidebar-border: oklch(0.895 0.006 262);
+  --sidebar-border: oklch(0.9 0.006 262);
   /* Secondary text on the sidebar: >=4.5:1 against --sidebar. */
   --sidebar-muted: oklch(0.45 0.012 262);
   --sidebar-ring: oklch(0.45 0.014 262);
@@ -102,30 +117,38 @@
   --overlay: oklch(0.21 0.01 262 / 0.3);
   /* Hairline drawn inside pet pictures so their studio backdrop has an edge. */
   --pet-edge: oklch(0 0 0 / 0.07);
+  /* The grey starter's coat, for the drawn stand-in head. */
+  --cat-fur-light: #cfcdd2;
+  --cat-fur-shade: #aeacb3;
+  --pet-ground: oklch(0 0 0 / 0.16);
   /* Three depths only: flat, raised (composer, active segment), floating (popover, dialog). */
-  --elev-1: 0 1px 2px oklch(0.21 0.01 262 / 0.05), 0 4px 14px -4px oklch(0.21 0.01 262 / 0.08);
+  --elev-1: 0 1px 2px oklch(0.21 0.01 262 / 0.06), 0 6px 18px -6px oklch(0.21 0.01 262 / 0.12);
   --elev-2: 0 4px 12px oklch(0.21 0.01 262 / 0.06), 0 20px 44px -10px oklch(0.21 0.01 262 / 0.14);
   accent-color: var(--primary);
 }
 
+/* Dark climbs in lightness with height: page, sidebar, card, bubble, popover. */
 .dark {
-  --background: oklch(0.205 0.006 262);
+  --background: oklch(0.165 0.006 262);
   --foreground: oklch(0.93 0.004 262);
-  --card: oklch(0.248 0.007 262);
+  --card: oklch(0.222 0.007 262);
   --card-foreground: oklch(0.93 0.004 262);
-  --popover: oklch(0.288 0.008 262);
+  --popover: oklch(0.295 0.008 262);
   --popover-foreground: oklch(0.93 0.004 262);
   --primary: oklch(0.93 0.004 262);
   --primary-foreground: oklch(0.2 0.007 262);
-  --secondary: oklch(0.278 0.008 262);
+  --secondary: oklch(0.282 0.008 262);
   --secondary-foreground: oklch(0.93 0.004 262);
-  --muted: oklch(0.232 0.007 262);
-  --muted-foreground: oklch(0.69 0.01 262);
-  --accent: oklch(0.305 0.009 262);
+  --muted: oklch(0.245 0.007 262);
+  --bubble: oklch(0.25 0.007 262);
+  --bubble-own: oklch(0.31 0.055 260.5);
+  --muted-foreground: oklch(0.72 0.01 262);
+  --accent: oklch(0.33 0.009 262);
   --accent-foreground: oklch(0.94 0.004 262);
-  --destructive: oklch(0.68 0.18 18);
-  --border: oklch(0.32 0.008 262);
-  --input: oklch(0.38 0.009 262);
+  --destructive: oklch(0.73 0.16 18);
+  --border: oklch(0.35 0.008 262);
+  --input: oklch(0.58 0.01 262);
+  --switch-off: oklch(0.52 0.01 262);
   --ring: oklch(0.72 0.012 262);
   --seal: oklch(0.75 0.145 52);
   --seal-foreground: oklch(0.2 0.02 48);
@@ -135,11 +158,12 @@
   --warn-text: var(--warn);
   --info: oklch(0.72 0.1 248);
   --unread: oklch(0.73 0.12 262);
+  --unread-foreground: var(--background);
   --chart-1: oklch(0.75 0.145 52);
   --chart-2: oklch(0.72 0.115 155);
   --chart-3: oklch(0.72 0.1 248);
   --chart-4: oklch(0.8 0.125 90);
-  --chart-5: oklch(0.69 0.01 262);
+  --chart-5: oklch(0.72 0.01 262);
   --icon-chat: #7dabff;
   --icon-lulu: #ff96c2;
   --icon-work: #4fd6bf;
@@ -148,19 +172,23 @@
   --icon-time: #5fd38e;
   --icon-system: #a3b1cc;
   --icon-danger: #ff7a75;
-  --sidebar: oklch(0.175 0.006 262);
+  --sidebar: oklch(0.195 0.006 262);
   --sidebar-foreground: oklch(0.92 0.004 262);
   --sidebar-primary: oklch(0.93 0.004 262);
   --sidebar-primary-foreground: oklch(0.2 0.007 262);
-  --sidebar-accent: oklch(0.25 0.008 262);
+  --sidebar-accent: oklch(0.275 0.008 262);
   --sidebar-accent-foreground: oklch(0.94 0.004 262);
-  --sidebar-border: oklch(0.27 0.008 262);
+  --sidebar-border: oklch(0.32 0.008 262);
   --sidebar-muted: oklch(0.78 0.01 262);
   --sidebar-ring: oklch(0.72 0.012 262);
-  --terminal: oklch(0.15 0.005 262);
+  --terminal: oklch(0.13 0.005 262);
   --terminal-foreground: oklch(0.91 0.005 262);
   --overlay: oklch(0.1 0.005 262 / 0.6);
   --pet-edge: oklch(1 0 0 / 0.1);
+  /* Dimmer so the tile does not glare, still light enough to carry black eyes. */
+  --cat-fur-light: #8f8d95;
+  --cat-fur-shade: #6f6d76;
+  --pet-ground: oklch(0 0 0 / 0.45);
   --elev-1: 0 2px 8px oklch(0 0 0 / 0.4), 0 8px 20px -6px oklch(0 0 0 / 0.45), inset 0 1px 0 oklch(1 0 0 / 0.05);
   --elev-2: 0 10px 28px oklch(0 0 0 / 0.45), 0 24px 56px -12px oklch(0 0 0 / 0.6), inset 0 1px 0 oklch(1 0 0 / 0.06);
 }
@@ -197,12 +225,15 @@
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
+  --color-bubble: var(--bubble);
+  --color-bubble-own: var(--bubble-own);
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-border: var(--border);
   --color-input: var(--input);
+  --color-switch-off: var(--switch-off);
   --color-ring: var(--ring);
   --color-seal: var(--seal);
   --color-seal-foreground: var(--seal-foreground);
@@ -212,6 +243,7 @@
   --text-color-warn: var(--warn-text);
   --color-info: var(--info);
   --color-unread: var(--unread);
+  --color-unread-foreground: var(--unread-foreground);
   --color-icon-lulu: var(--icon-lulu);
   --color-overlay: var(--overlay);
   --color-chart-1: var(--chart-1);
@@ -243,9 +275,78 @@
   border-radius: var(--radius-sm);
 }
 
+/*
+ * What is said in a conversation: replies, my own messages and what I am
+ * typing. One size on a phone (17 px, set a little looser than Latin text
+ * because of the Chinese), one step down on the narrowest phones and on a
+ * desktop. 16 px or more also keeps iOS from zooming the page when the input
+ * takes focus.
+ */
+@utility text-chat {
+  font-size: var(--chat-size);
+  line-height: var(--chat-leading);
+}
+/* Side margin of a phone page: the list, the composer and the cards line up on it. */
+@utility px-page {
+  padding-inline: var(--page-x);
+}
+:root {
+  --chat-size: 17px;
+  --chat-leading: 26px;
+  --page-x: 12px;
+  /* A control a thumb hits: the composer's buttons; one line of the input is as tall. */
+  --control: 44px;
+  --control-pad: calc((var(--control) - var(--chat-leading)) / 2);
+  /* A top bar: a 44 px control and 4 px above and below it, under the status bar. */
+  --bar: calc(52px + env(safe-area-inset-top, 0px));
+  /* The notch insets, for floating layers that must stay clear of the status bar and the home bar. */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+/*
+ * A home-screen app whose status bar is translucent: iOS shrinks the viewport
+ * by the status bar once the document has nothing to scroll (innerHeight and
+ * 100dvh fall from the screen height to height minus status bar, and the
+ * strip below the shell stays unpainted). A root as tall as the large
+ * viewport keeps the full height. Measured on the iOS 26.5 simulator.
+ */
+@media (display-mode: standalone) {
+  /* iOS WebKit only: with interactive-widget=resizes-content an Android PWA would keep this height above the keyboard as empty scroll. */
+  @supports (-webkit-touch-callout: none) {
+    html {
+      min-height: 100lvh;
+    }
+  }
+}
+@media (max-width: 374px) {
+  :root {
+    --chat-size: 16px;
+    --chat-leading: 25px;
+  }
+}
+@media (min-width: 420px) {
+  :root {
+    --page-x: 16px;
+  }
+}
+@media (min-width: 768px) {
+  :root {
+    --chat-size: 16px;
+    --chat-leading: 28px;
+    --control: 40px;
+  }
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;
+  }
+  /* A link or button with no focus style of its own: the ring goes inside it,
+     so a card that clips its rows cannot cut it to two lines, and Safari does
+     not fall back to its own blue ring. */
+  :where(a, button, [tabindex]):focus-visible {
+    outline: 2px solid color-mix(in oklch, var(--ring) 50%, transparent);
+    outline-offset: -2px;
   }
   html,
   body,
@@ -258,6 +359,11 @@
     /* Points, counts and timers line up in columns everywhere. */
     font-variant-numeric: tabular-nums;
     -webkit-tap-highlight-color: transparent;
+    /* Anything a person typed or an agent pasted (names, titles, links, paths) breaks anywhere instead of
+       widening its box. Unlike break-word, anywhere also lowers the minimum width, so a long string inside a
+       flex or grid child lets that child shrink; it inherits into every dialog and sheet portaled to body.
+       Only places that need otherwise say so (markdown tables scroll sideways). */
+    overflow-wrap: anywhere;
   }
   ::selection {
     background: color-mix(in oklch, var(--foreground) 14%, transparent);
@@ -279,6 +385,18 @@
    */
   textarea {
     resize: none;
+  }
+  /*
+   * iOS Safari zooms the page when a focused field is smaller than 16px.
+   * Touch screens use a floor of 16px; desktop keeps its denser type.
+   */
+  @media (pointer: coarse) {
+    :is(input, textarea, select, [contenteditable]:not([contenteditable='false'])):not([type='checkbox']):not([type='radio']):not([type='range']) {
+      font-size: max(16px, 1em) !important;
+    }
+    :is(input, textarea, [contenteditable]:not([contenteditable='false']))::placeholder {
+      font-size: inherit;
+    }
   }
   input[type='checkbox'],
   input[type='radio'] {
@@ -314,10 +432,6 @@
     width: 0.375rem;
     height: 0.375rem;
     border-radius: 9999px;
-  }
-  .dark input[type='checkbox'],
-  .dark input[type='radio'] {
-    border-color: color-mix(in oklab, var(--muted-foreground) 55%, transparent);
   }
   input[type='checkbox']:checked,
   input[type='radio']:checked {
@@ -404,10 +518,6 @@
   input[type='search']::-webkit-search-cancel-button {
     appearance: none;
   }
-  .dark input[type='checkbox']:disabled,
-  .dark input[type='radio']:disabled {
-    border-color: var(--muted-foreground);
-  }
   input[type='number']::-webkit-inner-spin-button,
   input[type='number']::-webkit-outer-spin-button {
     appearance: none;
@@ -473,6 +583,24 @@
   .dark .pet-frame::after {
     box-shadow: inset 0 0 0 1px var(--pet-edge), inset 0 0 18px oklch(0.14 0.006 262 / 0.25);
   }
+  .pet-frame-alpha::after,
+  .dark .pet-frame-alpha::after {
+    box-shadow: none;
+  }
+  /* Transparent art has no baked ground shadow; a faint ellipse keeps it seated. */
+  .pet-ground {
+    position: absolute;
+    z-index: -1;
+    left: 50%;
+    bottom: 6%;
+    width: 42%;
+    height: 6%;
+    transform: translateX(-50%);
+    border-radius: 9999px;
+    background: radial-gradient(closest-side, var(--pet-ground), transparent 75%);
+    filter: blur(2px);
+    pointer-events: none;
+  }
   .step-eyes-blink {
     transform-box: fill-box;
     transform-origin: center;
@@ -482,6 +610,410 @@
     0%, 91%, 100% { transform: scaleY(1); }
     95% { transform: scaleY(0.12); }
   }
+
+  /* Floating glass: the page shows through softly and type on it stays crisp. */
+  .glass {
+    background: color-mix(in oklch, var(--card) 62%, transparent);
+    backdrop-filter: blur(22px) saturate(1.7);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in oklch, var(--foreground) 7%, transparent),
+      inset 0 1px 0 0 color-mix(in oklch, white 38%, transparent),
+      0 6px 20px -10px oklch(0.2 0.02 262 / 0.28);
+  }
+  .dark .glass {
+    background: color-mix(in oklch, var(--card) 58%, transparent);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in oklch, white 9%, transparent),
+      inset 0 1px 0 0 color-mix(in oklch, white 10%, transparent),
+      0 8px 24px -10px oklch(0 0 0 / 0.6);
+  }
+  .glass-panel {
+    background: color-mix(in oklch, var(--popover) 82%, transparent);
+    backdrop-filter: blur(28px) saturate(1.7);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in oklch, var(--foreground) 7%, transparent),
+      inset 0 1px 0 0 color-mix(in oklch, white 40%, transparent),
+      0 18px 48px -16px oklch(0.2 0.02 262 / 0.35);
+  }
+  .dark .glass-panel {
+    background: color-mix(in oklch, var(--popover) 80%, transparent);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in oklch, white 10%, transparent),
+      inset 0 1px 0 0 color-mix(in oklch, white 10%, transparent),
+      0 20px 50px -14px oklch(0 0 0 / 0.7);
+  }
+
+  /*
+   * The conversation's crown: a face with its capsule underneath, floating
+   * over the text. It is tall only while the pet works. The text never moves
+   * for it: the crown and the veil behind it change size on top of the page.
+   */
+  .chat-top {
+    --ease: cubic-bezier(0.22, 0.9, 0.24, 1);
+    --pet: var(--pet-small);
+    --safe: env(safe-area-inset-top, 0px);
+    /* Sizes below follow the conversation's own box: beside an open page it
+       is narrower than the window, and above a keyboard it is shorter. */
+    container-type: size;
+  }
+  .chat-top-row {
+    padding-top: var(--safe);
+  }
+  .status-panel {
+    width: min(22rem, calc(100cqw - 1.5rem));
+    max-height: min(30rem, calc(100cqh - var(--safe) - var(--pet) - 124px));
+  }
+  .chat-top[data-big] {
+    --pet: var(--pet-big);
+  }
+  /*
+   * Whatever passes under a top bar blurs and thins out towards the top of
+   * the screen, the status bar included; no painted band and no hard edge.
+   * Safari paints its own bars from a fixed, opaque, full-width element at the
+   * top edge, so the veil is absolute and never opaque.
+   */
+  .veil {
+    /* Whole down to --veil-solid, then gone by the bottom edge. */
+    --veil-solid: 52%;
+    --veil-top: 78%;
+    --veil-mid: 40%;
+    pointer-events: none;
+    position: absolute;
+    inset: 0 0 auto;
+    background: linear-gradient(to bottom, color-mix(in oklch, var(--background) var(--veil-top), transparent), color-mix(in oklch, var(--background) var(--veil-mid), transparent) var(--veil-solid), transparent);
+    backdrop-filter: blur(12px);
+    mask-image: linear-gradient(to bottom, #000 0, #000 var(--veil-solid), transparent);
+  }
+  /* Behind a 52 px bar the title sits on the veil itself: it stays thick
+     under the whole bar and only fades in the strip below it. */
+  .veil-bar {
+    --veil-tail: 1.5rem;
+    --veil-solid: calc(100% - var(--veil-tail));
+    --veil-top: 90%;
+    --veil-mid: 72%;
+    height: calc(100% + var(--veil-tail));
+    backdrop-filter: blur(16px);
+  }
+  /* A PageHeader's veil is only drawn while the bar floats over a scroller (see the end of this file). */
+  [data-bar] {
+    position: relative;
+    z-index: 20;
+  }
+  [data-bar]:not(:has(+ .overflow-y-auto)) > .veil {
+    display: none;
+  }
+  /* Worded controls a page puts on the right of its bar stand as tall on a
+     phone as the bar's own pills. */
+  @media (max-width: 767px) {
+    .bar-end :is(button, a):not([role='switch']) {
+      min-height: 36px;
+    }
+  }
+  /*
+   * Controls drawn smaller than a thumb keep their look; on a touch screen each
+   * gets a target of at least 44 px around it. `tap` marks one (it must be
+   * positioned); the controls on the right of a top bar and the copy and
+   * download marks of a code block get it without the mark.
+   */
+  @media (pointer: coarse) {
+    .bar-end :is(button, a),
+    .md :is([data-streamdown='code-block-copy-button'], [data-streamdown='code-block-download-button']) {
+      position: relative;
+    }
+    :is(.tap, .bar-end :is(button, a), .md :is([data-streamdown='code-block-copy-button'], [data-streamdown='code-block-download-button']))::after {
+      position: absolute;
+      inset: 50% auto auto 50%;
+      width: max(100%, 44px);
+      height: max(100%, 44px);
+      transform: translate(-50%, -50%);
+      content: '';
+    }
+  }
+  /* A page whose top bar or main corner has a place for the link sign: the
+     screen-corner one stands down. A bar hidden with its view does not count. */
+  :root:has([data-link-host]:not(.hidden *)) [data-link-status='float'] {
+    display: none;
+  }
+  .chat-veil {
+    height: calc(var(--pet) + 62px + var(--safe));
+    transition: height 0.4s var(--ease);
+  }
+  .chat-corner {
+    pointer-events: auto;
+    position: absolute;
+    top: calc(8px + var(--safe));
+    display: grid;
+    width: 44px;
+    height: 44px;
+    place-items: center;
+    border-radius: 9999px;
+    color: color-mix(in oklch, var(--foreground) 85%, transparent);
+  }
+  .chat-crown {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    /* Leaves the corner buttons their room on both sides. */
+    max-width: min(24rem, calc(100cqw - 136px));
+    flex-direction: column;
+    align-items: center;
+    padding-top: 6px;
+  }
+  .chat-crown-pet {
+    pointer-events: auto;
+    position: relative;
+    display: block;
+    width: var(--pet);
+    height: var(--pet);
+    transition: width 0.4s var(--ease), height 0.4s var(--ease);
+  }
+  /* The capsule tucks 7px under the face. Those 7px still belong to the face:
+     the capsule takes taps only from its own strip below, through ::after. */
+  .chat-crown-status {
+    pointer-events: none;
+    position: relative;
+    z-index: 1;
+    display: flex;
+    min-width: 0;
+    max-width: 100%;
+    height: 30px;
+    margin-top: -7px;
+    align-items: center;
+    gap: 6px;
+    border-radius: 9999px;
+    padding: 0 12px;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1;
+  }
+  button.chat-crown-status::after {
+    pointer-events: auto;
+    position: absolute;
+    inset: 7px 0 -7px;
+    border-radius: inherit;
+    content: '';
+  }
+  .chat-crown-ring {
+    pointer-events: none;
+    position: absolute;
+    inset: -3px;
+    border-width: 2px;
+    border-style: solid;
+    border-radius: 9999px;
+  }
+  :root[data-motion='reduced'] .chat-veil,
+  :root[data-motion='reduced'] .chat-crown-pet {
+    transition: none;
+  }
+  /* A folded message fades out over its last line, so the lower half of that
+     line is mostly gone. A shorter fade can land between two lines and read
+     as a clean cut. */
+  .fold-long {
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5rem), transparent);
+  }
+
+  /* A message bubble. The stamp (time, ticks) sits in the bottom-right corner
+     over room the text's last line leaves for it; see `reserve` in bubble.tsx. */
+  .bubble {
+    position: relative;
+    min-width: 0;
+    outline: none;
+    --stamp-room: 0px;
+  }
+  .bubble :not(pre) > code,
+  .md :not(pre) > code {
+    white-space: normal;
+  }
+  .bubble-stamped {
+    --stamp-room: 2.2rem;
+  }
+  .bubble-stamped.bubble-ticked {
+    --stamp-room: 3.3rem;
+  }
+  .bubble-meta {
+    position: absolute;
+    right: 0.6rem;
+    /* The bubble's own line height and bottom padding put the stamp on the
+       last line of text, where its smaller type hangs a little under the baseline. */
+    bottom: calc(0.5rem + 1px);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    /* Time and ticks are read, so they keep the secondary text's contrast on either bubble. */
+    color: var(--muted-foreground);
+    user-select: none;
+  }
+  .bubble-tail::after {
+    content: '';
+    display: inline-block;
+    width: var(--stamp-room);
+    height: 1px;
+  }
+  .bubble[data-stamp-below] {
+    padding-bottom: 1.5rem;
+  }
+  /* A folded message is one target: the whole bubble opens it, padding
+     included, so the fold reaches over the bubble's own padding (every chat
+     bubble is px-3.5 py-2). */
+  .fold-shut {
+    margin: -0.5rem -0.875rem;
+    /* A strip under the faded text for the mark and the stamp, level with each other. */
+    padding: 0.5rem 0.875rem 2rem;
+    cursor: pointer;
+  }
+  .fold-mark,
+  .fold-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted-foreground);
+    border-radius: 0.375rem;
+  }
+  .fold-mark svg,
+  .fold-bar svg {
+    width: 18px;
+    height: 18px;
+  }
+  .fold-mark {
+    position: absolute;
+    left: 50%;
+    bottom: 0.5rem;
+    translate: -50% 0;
+    width: 2.75rem;
+    height: 1.5rem;
+  }
+  /* The bar reaches the bubble's edges; the stamp keeps its corner, on the bar. */
+  .fold-bar {
+    width: calc(100% + 1.75rem);
+    height: 2rem;
+    margin: 0.125rem -0.875rem -0.25rem;
+  }
+  .fold-bar:hover,
+  .fold-shut:hover .fold-mark {
+    color: var(--foreground);
+  }
+  /* A finger's long press opens the bubble menu; it must not also start a
+     text selection or the system's link sheet. */
+  @media (pointer: coarse) {
+    .bubble {
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+  }
+
+  /* A picture this device has never seen: a quiet lit surface, no drawing. */
+  .image-wait {
+    background: radial-gradient(120% 120% at 30% 18%, color-mix(in oklch, var(--foreground) 3%, var(--muted)), color-mix(in oklch, var(--foreground) 12%, var(--muted)));
+    animation: image-wait 1.8s ease-in-out infinite;
+  }
+  @keyframes image-wait {
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
+  }
+  :root[data-motion='reduced'] .image-wait {
+    animation: none;
+  }
+
+  /* SoftField: a rounded field drawn with a slightly thick line. The line is
+     the field edge every input uses, so it reads at 3:1 on both themes. */
+  .soft-field {
+    display: flex;
+    align-items: center;
+    height: 3rem;
+    border: 2px solid var(--input);
+    border-radius: 1rem;
+    background: var(--card);
+    transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  }
+  .soft-field:hover {
+    border-color: color-mix(in oklch, var(--input) 65%, var(--foreground));
+  }
+  .soft-field:focus-within {
+    border-color: var(--field-tone);
+    box-shadow: 0 0 0 4px color-mix(in oklch, var(--field-tone) 16%, transparent);
+  }
+  .soft-field:has(.soft-field-input[aria-invalid='true']) {
+    border-color: var(--destructive);
+  }
+  .soft-field-icon {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 2.75rem;
+    padding-left: 0.25rem;
+  }
+  .soft-field-icon svg {
+    width: 1.375rem;
+    height: 1.375rem;
+  }
+  .soft-field:focus-within .soft-field-icon svg {
+    animation: soft-field-hop 0.5s cubic-bezier(0.3, 1.5, 0.5, 1);
+  }
+  @keyframes soft-field-hop {
+    0% { transform: translateY(0) rotate(0); }
+    35% { transform: translateY(-4px) rotate(-10deg); }
+    70% { transform: translateY(0) rotate(6deg); }
+    100% { transform: translateY(0) rotate(0); }
+  }
+  .soft-field-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding-right: 0.875rem;
+    border-radius: inherit;
+    background: transparent;
+    font-size: 1rem;
+    outline: none;
+  }
+  /* A filled-in password paints the browser's own colour over the input
+     only; the icon and the eye beside it would stay on the card colour. */
+  .soft-field-input:-webkit-autofill,
+  .soft-field-input:-webkit-autofill:hover,
+  .soft-field-input:-webkit-autofill:focus {
+    box-shadow: 0 0 0 1000px var(--card) inset;
+    -webkit-text-fill-color: var(--foreground);
+    caret-color: var(--foreground);
+  }
+  /* Edge draws its own eye in password fields; this one already has one. */
+  .soft-field-input::-ms-reveal,
+  .soft-field-input::-ms-clear {
+    display: none;
+  }
+  .soft-field-input::placeholder {
+    color: var(--muted-foreground);
+  }
+  .soft-field-reveal {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    margin-right: 0.0625rem;
+    border-radius: 0.875rem;
+    color: var(--muted-foreground);
+    outline: none;
+  }
+  .soft-field-reveal:hover {
+    color: var(--foreground);
+  }
+  .soft-field-reveal:focus-visible {
+    box-shadow: 0 0 0 2px var(--ring);
+  }
+  .soft-field-reveal svg {
+    width: 1.25rem;
+    height: 1.25rem;
+  }
+  :root[data-motion='reduced'] .soft-field:focus-within .soft-field-icon svg {
+    animation: none;
+  }
+  :root[data-motion='reduced'] .soft-field {
+    transition: none;
+  }
+
   .hairline-grid {
     background-image:
       linear-gradient(to right, var(--border) 1px, transparent 1px),
@@ -489,9 +1021,7 @@
     background-size: 28px 28px;
   }
   .md {
-    @apply text-[0.94rem] leading-7;
-    /* Agents paste long signed URLs and paths; break them instead of widening the thread. */
-    overflow-wrap: anywhere;
+    @apply text-chat;
   }
   .md :where(table) {
     /* Tables scroll sideways instead of breaking every cell mid-word. */
@@ -549,22 +1079,24 @@
 ::view-transition-new(composer) {
   animation-duration: 240ms;
 }
-@media (prefers-reduced-motion: reduce) {
-  ::view-transition-group(composer),
-  ::view-transition-old(composer),
-  ::view-transition-new(composer) {
-    animation: none;
-  }
-  /* Loops stop and moves become instant; state changes still fade briefly. */
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 120ms !important;
-    transition-property: opacity, color, background-color, border-color, box-shadow !important;
-    scroll-behavior: auto !important;
-  }
+:root[data-motion='reduced']::view-transition-group(composer),
+:root[data-motion='reduced']::view-transition-old(composer),
+:root[data-motion='reduced']::view-transition-new(composer) {
+  animation: none;
+}
+/* Loops stop and moves become instant; state changes still fade briefly. A
+   spinner is the one loop kept: it is the only sign that something is still
+   going on in a button or placeholder that has no text, and a frozen ring
+   reads as a hung page. Breathing dots, skeletons and typing dots end on
+   their solid resting style, so they stay visible. */
+:root[data-motion='reduced'] *:where(:not(.animate-spin)),
+:root[data-motion='reduced'] *:where(:not(.animate-spin))::before,
+:root[data-motion='reduced'] *:where(:not(.animate-spin))::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 120ms !important;
+  transition-property: opacity, color, background-color, border-color, box-shadow !important;
+  scroll-behavior: auto !important;
 }
 
 /* Gacha open: knob turns, capsule drops in and splits, the result fades in. */
@@ -618,18 +1150,67 @@
   from { opacity: 0; transform: scale(0.92); }
   to { opacity: 1; transform: scale(1); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .gacha-knob,
-  .gacha-capsule,
-  .gacha-cap-top,
-  .gacha-cap-bottom {
-    animation-delay: 0ms !important;
-  }
-  .gacha-stage-done {
-    transition: none;
-  }
-  .gacha-reveal {
-    opacity: 1;
-    animation-delay: 0ms !important;
-  }
+
+/* A reaction lands with one short pop; the shared reduce rule makes it instant. */
+.reaction-pop {
+  animation: reaction-pop 0.16s ease-out both;
+}
+@keyframes reaction-pop {
+  from { opacity: 0; transform: scale(0.7); }
+  to { opacity: 1; transform: scale(1); }
+}
+:root[data-motion='reduced'] :is(.gacha-knob, .gacha-capsule, .gacha-cap-top, .gacha-cap-bottom) {
+  animation-delay: 0ms !important;
+}
+:root[data-motion='reduced'] .gacha-stage-done {
+  transition: none;
+}
+:root[data-motion='reduced'] .gacha-reveal {
+  opacity: 1;
+  animation-delay: 0ms !important;
+}
+
+/*
+ * A page of fixed height (anything with h-dvh inside the shell) never scrolls
+ * the document, so iOS has nothing to leave slid after the keyboard; and while
+ * the visible screen and the layout disagree (features/shell/screen.ts) the
+ * shell is held to the visible part. Unlayered, to win over the utilities.
+ */
+html:has([data-screen] .h-dvh),
+html:has([data-screen] .h-dvh) body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+html[data-screen-pinned] [data-screen]:has(.h-dvh) {
+  position: fixed;
+  inset-inline: 0;
+  top: var(--screen-top, 0px);
+  height: var(--screen-h);
+}
+
+/*
+ * A PageHeader straight above a scroller floats over it: the bar takes no
+ * room, the scroller runs from the top of the screen under the bar and the
+ * status bar, and leaves the bar's height free at its top. Unlayered, to win
+ * over the page's own padding utilities.
+ */
+[data-bar]:has(+ .overflow-y-auto) {
+  margin-bottom: calc(-1 * var(--bar));
+}
+[data-bar] > .veil,
+[data-sticky-bar] > .veil {
+  --veil-tail: 0.75rem;
+}
+[data-status-veil] {
+  height: env(safe-area-inset-top, 0px);
+}
+[data-bar] + .overflow-y-auto {
+  scroll-padding-top: calc(var(--bar) + 0.75rem);
+}
+/* The scroller keeps its own top padding; the bar's height is added in front, so the first row rests where it did under a bar in the flow and only a scrolled row reaches the veil. */
+[data-bar] + .overflow-y-auto::before {
+  content: '';
+  display: block;
+  flex-shrink: 0;
+  height: var(--bar);
 }

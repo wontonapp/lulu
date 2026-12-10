@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 
-import pickScript from '../../../../../deploy/zing/pick.js?raw'
+import pickScript from '../../../../../deploy/claude/pick.js?raw'
 
 /** Stylesheets, scripts and images by relative path need the preview host; a srcdoc frame has no base for them. */
 const RELATIVE_ASSET = /<(?:script|img|link|source|video|audio|iframe)\b[^>]*?\s(?:src|href)\s*=\s*["']?(?!https?:|data:|blob:|\/\/|#|mailto:|javascript:)[^"'\s>]/i

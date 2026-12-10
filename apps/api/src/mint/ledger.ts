@@ -2,6 +2,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sig
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
+import { canonicalJson } from '@cellar/shared'
 import type { Db } from '../db.js'
 import type { LedgerInput, LedgerRow } from './types.js'
 
@@ -61,7 +62,7 @@ export class Ledger {
       | undefined
     const seq = (last?.seq ?? 0) + 1
     const prevHash = last?.hash ?? GENESIS
-    const canonical = canonicalEvent({
+    const canonical = canonicalJson({
       seq,
       definition_id: input.definitionId ?? null,
       pet_id: input.petId ?? null,
@@ -130,13 +131,6 @@ export interface VerifyResult {
 
 type Unsigned = Omit<LedgerRow, 'hash' | 'signature'>
 
-/** Sorted-key JSON, the only thing that is hashed or signed. */
-function canonicalEvent(event: Unsigned): string {
-  const sorted: Record<string, unknown> = {}
-  for (const key of Object.keys(event).sort()) sorted[key] = (event as unknown as Record<string, unknown>)[key]
-  return JSON.stringify(sorted)
-}
-
 /**
  * Offline check. `complete` requires a gapless chain from genesis; filtered
  * exports pass false and still prove every event's hash, signature and order.
@@ -160,7 +154,7 @@ export function verifyLedgerChain(events: LedgerRow[], publicKeyPem: string, opt
       return { ok: false, index, reason: 'linked event skips a seq' }
     }
     const { hash, signature, ...rest } = event
-    const canonical = canonicalEvent(rest)
+    const canonical = canonicalJson(rest)
     const computed = createHash('sha256').update(canonical).digest('hex')
     if (computed !== hash) return { ok: false, index, reason: 'hash mismatch' }
     if (!verify(null, Buffer.from(canonical), publicKey, Buffer.from(signature, 'base64'))) {

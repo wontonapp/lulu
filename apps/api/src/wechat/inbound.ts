@@ -1,7 +1,11 @@
+import { readFile } from 'node:fs/promises'
+import path from 'node:path'
+
 import { toSessionUser } from '../auth.js'
 import { HttpError } from '../tasks.js'
-import { saveInbound } from './media.js'
-import type { MessageItem, WeixinMessage } from './types.js'
+import { VoiceError } from '../voice/types.js'
+import { saveInbound, type SavedMedia } from './media.js'
+import { WechatError, type MessageItem, type WeixinMessage } from './types.js'
 import type { WorkerHost } from './worker.js'
 
 const MAX_ATTACHMENTS = 5
@@ -28,6 +32,11 @@ function once(host: WorkerHost, link: NonNullable<ReturnType<WorkerHost['row']>>
   return true
 }
 
+function rollback(host: WorkerHost, userId: string, messageId: string): void {
+  if (messageId === '' || !host.db.open) return
+  host.db.raw.prepare('DELETE FROM wechat_seen WHERE message_id = ? AND user_id = ?').run(messageId, userId)
+}
+
 function seen(host: WorkerHost, userId: string, messageId: string): boolean {
   const inserted = host.db.raw
     .prepare('INSERT OR IGNORE INTO wechat_seen (message_id, user_id, at) VALUES (?, ?, ?)')
@@ -35,10 +44,12 @@ function seen(host: WorkerHost, userId: string, messageId: string): boolean {
   return inserted.changes === 0
 }
 
-export async function handleMessages(host: WorkerHost, userId: string, messages: WeixinMessage[]): Promise<void> {
+export async function handleMessages(host: WorkerHost, userId: string, messages: WeixinMessage[], cut?: AbortSignal): Promise<boolean> {
   const link = host.row(userId)
-  if (!link || link.status === 'disconnected') return
+  if (!link || link.status === 'disconnected') return true
+  const deadline = (ms: number): AbortSignal => (cut ? AbortSignal.any([cut, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms))
   for (const message of messages) {
+    if (cut?.aborted) return false
     const sender = message.from_user_id ?? ''
     if (message.group_id) {
       if (once(host, link, `group:${message.group_id}`)) await host.send(link, sender, message.context_token, '第一期只在单聊里回。').catch(() => undefined)
@@ -49,9 +60,9 @@ export async function handleMessages(host: WorkerHost, userId: string, messages:
       if (once(host, link, sender)) await host.send(link, sender, message.context_token, '这个噜噜已经连了别人的微信。').catch(() => undefined)
       continue
     }
-    if (message.context_token) host.saveContext(userId, message.context_token)
     const messageId = String(message.message_id ?? message.seq ?? '')
     if (messageId !== '' && seen(host, userId, messageId)) continue
+    if (message.context_token) host.saveContext(userId, message.context_token)
 
     let text = (message.item_list ?? [])
       .filter((item) => item.type === 1)
@@ -64,33 +75,74 @@ export async function handleMessages(host: WorkerHost, userId: string, messages:
       if (uploads.length >= MAX_ATTACHMENTS) break
       const kind = mediaItem(item)
       if (!kind) continue
-      if (kind === 'voice' && item.voice_item?.text) {
-        text = text ? `${text}\n${item.voice_item.text}` : item.voice_item.text
-        continue
+      if (kind === 'voice') {
+        const spoken = item.voice_item?.text?.trim() ?? ''
+        const signal = deadline(45_000)
+        let saved: SavedMedia | undefined
+        try {
+          if (spoken !== '') {
+            const polished = await host.voice().polishText(userId, spoken, signal)
+            text = text ? `${text}\n${polished}` : polished
+            continue
+          }
+          saved = await saveInbound({ staging: host.stagingRoot }, userId, item, kind, { allowLoopback: host.mediaLoopback, signal })
+          const relative = saved.entry.startsWith('staging/') ? saved.entry.slice('staging/'.length) : saved.entry
+          const bytes = await readFile(path.join(host.stagingRoot, relative))
+          const result = await host.voice().transcribeWechat(userId, bytes, signal)
+          text = text ? `${text}\n${result.polished}` : result.polished
+          continue
+        } catch (error) {
+          if (cut?.aborted) {
+            rollback(host, userId, messageId)
+            return false
+          }
+          if (spoken !== '') {
+            text = text ? `${text}\n${spoken}` : spoken
+            continue
+          }
+          if (saved) uploads.push(saved.entry)
+          markers.push(saved ? '[语音]' : '[语音没取下来]')
+          host.note(userId, error instanceof VoiceError || error instanceof HttpError || error instanceof WechatError ? error.message : '语音没认出来')
+          continue
+        }
       }
       try {
-        const saved = await saveInbound({ staging: host.stagingRoot }, userId, item, kind)
+        const saved = await saveInbound({ staging: host.stagingRoot }, userId, item, kind, { allowLoopback: host.mediaLoopback, signal: cut })
         uploads.push(saved.entry)
-        markers.push(kind === 'file' ? `[文件：${saved.name}]` : kind === 'image' ? '[图片]' : kind === 'video' ? '[视频]' : '[语音]')
+        markers.push(kind === 'file' ? `[文件：${saved.name}]` : kind === 'image' ? '[图片]' : '[视频]')
       } catch (error) {
+        if (cut?.aborted) {
+          rollback(host, userId, messageId)
+          return false
+        }
         markers.push(`[${kind === 'file' ? '文件' : '附件'}没取下来]`)
-        host.note(userId, error instanceof HttpError ? error.message : '附件没取下来')
+        host.note(userId, error instanceof HttpError || error instanceof WechatError ? error.message : '附件没取下来')
       }
     }
     const body = [text, ...markers].filter(Boolean).join('\n').slice(0, MAX_TEXT)
     if (body === '') {
       await host.send(link, sender, message.context_token, '这个格式还看不了。').catch(() => undefined)
+      if (cut?.aborted) return false
       continue
     }
     try {
       const user = host.db.user(userId)
-      if (!user || user.disabled === 1) return
+      if (!user || user.disabled === 1) return true
       const main = host.db.ensureMainTask(userId)
       const files = uploads.length > 0 ? await host.tasks().ingestUploads(userId, main.id, uploads) : undefined
-      await host.tasks().message(toSessionUser(user), main.id, body, files)
+      await host.tasks().message(toSessionUser(user), main.id, body, files, undefined, undefined, {
+        channel: 'wechat',
+        accountId: link.ilink_bot_id,
+        target: link.ilink_user_id,
+      })
     } catch (error) {
+      if (cut?.aborted) {
+        rollback(host, userId, messageId)
+        return false
+      }
       const reason = error instanceof HttpError ? error.message : '没送进噜噜'
       await host.send(link, sender, message.context_token, `这条没送进噜噜：${reason}`).catch(() => undefined)
     }
   }
+  return true
 }

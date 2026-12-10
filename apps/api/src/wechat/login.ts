@@ -32,6 +32,7 @@ export interface LoginDeps {
   apiFor: (baseUrl?: string) => WechatApi
   localTokens: (userId: string) => string[]
   onConfirmed: (userId: string, status: { botToken: string; botId: string; userId: string; baseUrl: string }) => Promise<void>
+  changed: (userId: string) => void
 }
 
 function dataUri(svg: string): string {
@@ -44,6 +45,7 @@ export class WechatLogins {
 
   constructor(deps: LoginDeps) {
     this.#deps = deps
+    deps.db.raw.prepare("UPDATE wechat_logins SET status = 'expired', error = '二维码过期了' WHERE status IN ('wait', 'scaned')").run()
   }
 
   #row(session: Session): void {
@@ -55,6 +57,7 @@ export class WechatLogins {
            pin_code = excluded.pin_code, qr_svg = excluded.qr_svg, expires_at = excluded.expires_at`,
       )
       .run(session.id, session.userId, session.qrcode, session.baseUrl, session.status, session.pin, session.qr, session.startedAt, session.expiresAt)
+    this.#deps.changed(session.userId)
   }
 
   #view(session: Session): LoginView {
@@ -127,6 +130,7 @@ export class WechatLogins {
     const session = this.#sessions.get(id)
     if (session) this.#stop(session)
     this.#deps.db.raw.prepare('DELETE FROM wechat_logins WHERE id = ?').run(id)
+    if (session) this.#deps.changed(session.userId)
   }
 
   cancelUser(userId: string): void {
@@ -134,6 +138,7 @@ export class WechatLogins {
       if (session.userId === userId) this.#stop(session)
     }
     this.#deps.db.raw.prepare('DELETE FROM wechat_logins WHERE user_id = ?').run(userId)
+    this.#deps.changed(userId)
   }
 
   stop(): void {
@@ -152,6 +157,7 @@ export class WechatLogins {
     this.#deps.db.raw
       .prepare('UPDATE wechat_logins SET status = ?, error = ? WHERE id = ?')
       .run(status, error ?? null, session.id)
+    this.#deps.changed(session.userId)
   }
 
   #poll(session: Session): void {
@@ -239,8 +245,4 @@ export class WechatLogins {
     }
     this.#poll(session)
   }
-}
-
-export function qrSessionTtlMs(): number {
-  return SESSION_TTL_MS
 }

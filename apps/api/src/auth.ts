@@ -6,10 +6,14 @@ import path from 'node:path'
 import { betterAuth } from 'better-auth'
 import { fromNodeHeaders } from 'better-auth/node'
 import { username } from 'better-auth/plugins'
+import { jwt } from 'better-auth/plugins/jwt'
 
 import type { ApiConfig, Quota } from './config.js'
 import type { Db, UserRow } from './db.js'
+import type { ModelService } from './models/service.js'
 import type { Storage } from '@atelier/storage'
+
+import { USERNAME_PATTERN } from '@cellar/shared'
 
 /** Legacy session cookie; Better Auth uses `atelier.session_token`. */
 export const SESSION_COOKIE = 'atelier_sid'
@@ -111,13 +115,15 @@ export class Accounts {
   readonly #config: ApiConfig
   readonly #apiKey: string
   #storage: Storage | undefined
+  readonly #models: ModelService | undefined
   readonly auth: AuthServer
   readonly hostAuth: AuthServer
 
-  constructor(options: { db: Db; config: ApiConfig; apiKey: string; sessionSecret: string; sessionTtlSeconds: number }) {
+  constructor(options: { db: Db; config: ApiConfig; apiKey: string; sessionSecret: string; sessionTtlSeconds: number; models?: ModelService }) {
     this.#db = options.db
     this.#config = options.config
     this.#apiKey = options.apiKey
+    this.#models = options.models
     this.auth = buildBetterAuth(options.db, options.config, options.sessionSecret)
     this.hostAuth = buildBetterAuth(options.db, options.config, options.sessionSecret, true)
     this.backfill()
@@ -144,6 +150,40 @@ export class Accounts {
       .getSession({ headers: fromNodeHeaders(headers) })
       .catch(() => null)
     return result?.session?.id ?? null
+  }
+
+  /** Public key set for app-side verification. */
+  jwks(): Promise<{ keys: Array<Record<string, unknown>> }> {
+    return this.auth.api.getJwks() as Promise<{ keys: Array<Record<string, unknown>> }>
+  }
+
+  /**
+   * Short-lived identity token for one registered official app. The plugin
+   * signs with Ed25519 and its own key ring; the audience is per app so a
+   * token for one app cannot be replayed at another.
+   */
+  async signAppToken(input: { user: SessionUser; audience: string; theme: 'light' | 'dark'; locale: string; picture: string | null }): Promise<{ token: string; expiresAt: string }> {
+    const now = Math.floor(Date.now() / 1000)
+    const { token } = await this.auth.api.signJWT({
+      body: {
+        payload: {
+          sub: input.user.id,
+          name: input.user.displayName,
+          ...(input.picture ? { picture: input.picture } : {}),
+          locale: input.locale,
+          theme: input.theme,
+          iat: now,
+          // A numeric plugin expirationTime is used as the claim verbatim, so
+          // the absolute value goes in the payload.
+          exp: now + this.#config.appTokenTtlSeconds,
+          jti: crypto.randomUUID(),
+        },
+        overrideOptions: {
+          jwt: { issuer: this.#config.appTokenIssuer, audience: input.audience, expirationTime: this.#config.appTokenTtlSeconds },
+        },
+      },
+    })
+    return { token, expiresAt: new Date((now + this.#config.appTokenTtlSeconds) * 1000).toISOString() }
   }
 
   /** True only for a signed-in browser session, not ops key or legacy cookie. */
@@ -318,6 +358,7 @@ export class Accounts {
       }
       await this.#storage?.removeUser(id)
       await rm(path.join(this.#config.storageRoot, 'staging', id), { recursive: true, force: true })
+      await this.#models?.purgeUser(id)
       this.#db.deleteUser(id)
     }
     return ids.length
@@ -338,10 +379,10 @@ function buildBetterAuth(db: Db, config: ApiConfig, legacySecret: string, host =
     database: db.raw,
     secret: createHash('sha256').update(`better-auth\n${legacySecret}`).digest('base64url'),
     basePath: '/api/auth',
-    baseURL: config.previewPublicOrigin,
+    baseURL: config.appPublicOrigin || config.appOrigins[0] || 'http://127.0.0.1:3020',
     // Static app origins only; echoing the request's own Origin would let a
     // preview origin pass Better Auth's checks by claiming itself.
-    trustedOrigins: [...config.appOrigins, config.previewPublicOrigin],
+    trustedOrigins: [...config.appOrigins, config.appPublicOrigin].filter(Boolean),
     session: {
       modelName: 'ba_session',
       fields: {
@@ -411,8 +452,35 @@ function buildBetterAuth(db: Db, config: ApiConfig, legacySecret: string, host =
       username({
         minUsernameLength: 3,
         maxUsernameLength: 40,
-        usernameValidator: (value) => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value),
+        usernameValidator: (value) => USERNAME_PATTERN.test(value.toLowerCase()),
         schema: { user: { fields: { username: 'username', displayUsername: 'display_username' } } },
+      }),
+      // App tokens: the plugin owns the Ed25519 key ring (stored in ba_jwks),
+      // rotates keys every 30 days and keeps expired public keys for 2 days.
+      jwt({
+        jwks: {
+          keyPairConfig: { alg: 'EdDSA', crv: 'Ed25519' },
+          rotationInterval: 30 * 86_400,
+          gracePeriod: 2 * 86_400,
+          jwksPath: '/.well-known/jwks.json',
+        },
+        jwt: {
+          issuer: config.appTokenIssuer,
+          expirationTime: config.appTokenTtlSeconds,
+        },
+        // Nothing reads a session JWT header; tokens are minted on demand.
+        disableSettingJwtHeader: true,
+        schema: {
+          jwks: {
+            modelName: 'ba_jwks',
+            fields: {
+              publicKey: 'public_key',
+              privateKey: 'private_key',
+              createdAt: 'created_at',
+              expiresAt: 'expires_at',
+            },
+          },
+        },
       }),
     ],
     databaseHooks: {

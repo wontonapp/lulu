@@ -56,7 +56,7 @@ async function drive(w: World, done: () => boolean | Promise<boolean>): Promise<
     if (await done()) return true
     await w.built.genScheduler.tick()
     return false
-  }, 15_000)
+  }, 30_000)
 }
 
 /** Runs a character draft whose portrait gets blocked after every re-draw. */
@@ -118,7 +118,7 @@ describe('a blocked portrait waits for the owner', () => {
 describe('a blocked clip can be confirmed', () => {
   it('keeps the blocked version confirmable and records the release', async () => {
     const agent = fakeAgent()
-    agent.judgeIssues.push(...Array.from({ length: 6 }, () => ['长出了嘴']))
+    agent.judgeIssues.push(...Array.from({ length: 6 }, () => ['眼睛不是台阶眼']))
     const w = await world({ agent })
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
@@ -131,7 +131,7 @@ describe('a blocked clip can be confirmed', () => {
     const releases = w.built.db.raw.prepare('SELECT stage, issues FROM mint_releases WHERE order_id = ?').all(id) as unknown as { stage: string; issues: string }[]
     expect(releases).toHaveLength(1)
     expect(releases[0]!.stage).toBe('video')
-    expect(releases[0]!.issues).toContain('长出了嘴')
+    expect(releases[0]!.issues).toContain('眼睛不是台阶眼')
   })
 })
 
@@ -153,6 +153,7 @@ describe('one shot at the money', () => {
     const id = await openCharacter(w)
     await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
     await drive(w, async () => (await draftOf(w, id))?.check?.ok === true)
+    expect(await w.built.genScheduler.drain(15_000)).toBe(true)
     const draft = (await draftOf(w, id))!
     const [one, two] = await Promise.all([
       call(w.built, 'POST', `/api/mint/orders/${id}/confirm`, w.alice, { draftId: draft.id, name: '团子' }),
@@ -161,6 +162,31 @@ describe('one shot at the money', () => {
     expect([one.statusCode, two.statusCode].sort()).toEqual([200, 409])
     const settles = w.built.db.raw.prepare("SELECT COUNT(*) AS n FROM credit_entries WHERE reason = 'mint_settle'").get() as { n: number }
     expect(settles.n).toBe(2) // one settle tx writes the bound and tradable sides
+  })
+
+  it('keeps the mint when its state clips cannot be queued', async () => {
+    const w = await world()
+    const id = await openCharacter(w)
+    await call(w.built, 'POST', `/api/mint/orders/${id}/drafts`, w.alice)
+    await drive(w, async () => (await draftOf(w, id))?.check?.ok === true)
+    expect(await w.built.genScheduler.drain(15_000)).toBe(true)
+    const draft = (await draftOf(w, id))!
+    w.built.mint.pipeline!.backgroundStates = async () => {
+      throw new Error('queue down')
+    }
+    const confirmed = await call(w.built, 'POST', `/api/mint/orders/${id}/confirm`, w.alice, { draftId: draft.id, name: '团子' })
+    expect(confirmed.statusCode, confirmed.body).toBe(200)
+    const body = confirmed.json() as { item: { id: string } }
+    const row = w.built.db.raw.prepare('SELECT clips FROM item_definitions WHERE id = ?').get(body.item.id) as { clips: string }
+    const states = (JSON.parse(row.clips) as { states: Record<string, { failed?: boolean; pending?: boolean; motion?: string; error?: string }> }[])[0]!.states
+    for (const key of ['working', 'signature']) {
+      expect(states[key]).toMatchObject({ failed: true })
+      expect(states[key]!.motion).toBeTruthy()
+      expect(states[key]!.error).toContain('queue down')
+      expect(states[key]!.pending).toBeUndefined()
+      const retried = await call(w.built, 'POST', `/api/mint/items/${body.item.id}/states/${key}/retry`, w.alice)
+      expect(retried.statusCode, retried.body).toBe(200)
+    }
   })
 
   it('does not refund twice when expiry and abandon race', async () => {

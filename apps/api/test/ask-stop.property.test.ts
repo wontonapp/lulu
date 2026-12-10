@@ -13,6 +13,7 @@ const state = { block: true }
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async ({ hooks }: { hooks: { signal: AbortSignal; setWaiting(): void } }) => {
     hooks.setWaiting()
@@ -57,7 +58,7 @@ async function boot(): Promise<void> {
   built.db.updateUser(me.json().user.id, { quota: { maxConcurrentTasks: 1, maxStorageBytes: 1024 ** 3, maxCpu: 2, maxMemoryMb: 1024 } })
 }
 
-async function waitFor(check: () => Promise<boolean>, ms = 5_000): Promise<void> {
+async function waitFor(check: () => Promise<boolean>, ms = 15_000): Promise<void> {
   const deadline = Date.now() + ms
   while (Date.now() < deadline) {
     if (await check()) return

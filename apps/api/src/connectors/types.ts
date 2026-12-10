@@ -1,3 +1,4 @@
+import type { ConnectorTool } from '@cellar/shared'
 export type ConnectorKind = 'mcp_remote' | 'mcp_stdio' | 'skill' | 'email'
 export type ConnectorSource = 'catalog' | 'url' | 'npm' | 'skill_git' | 'skill_zip' | 'builtin' | 'index'
 export type ConnectorStatus = 'active' | 'update_available' | 'error' | 'disconnected'
@@ -10,8 +11,12 @@ export type ConnectorErrorCategory =
   | 'connect_failed'
   | 'upstream_error'
   | 'disconnected'
+  | 'tool_failed'
+  | 'invalid_input'
   | 'oauth_expired'
   | 'scope_missing'
+  | 'repo_missing'
+  | 'no_skill'
 
 export interface ConnectorView {
   id: string
@@ -21,6 +26,7 @@ export interface ConnectorView {
   name: string
   ref: string
   version: string | null
+  license: string
   domains: string[]
   tools: ConnectorTool[]
   /** Off means installed but hidden from the Agent; builtin skills can only be off. */
@@ -31,21 +37,6 @@ export interface ConnectorView {
   hint: string
   lastTestAt: number | null
   createdAt: number
-}
-
-export interface ConnectorTool {
-  name: string
-  title?: string
-  description: string
-  /** Skill only: installed directory and path base. */
-  dir?: string
-  base?: string
-  /** MCP input schema, passed through to the model. */
-  inputSchema?: unknown
-  /** Standard MCP annotation; absence means unknown. */
-  readOnlyHint?: boolean
-  /** The user or a builtin marked it safe for unattended checks. */
-  readOnly?: boolean
 }
 
 export interface ConnectorSecret {
@@ -102,9 +93,8 @@ export class ConnectorError extends Error {
 
 const HTTP_CODES = new Map<number, ConnectorErrorCategory>([
   [401, 'token_invalid'],
-  [403, 'token_invalid'],
+  [403, 'scope_missing'],
   [407, 'egress_blocked'],
-  [502, 'egress_blocked'],
   [503, 'upstream_error'],
   [504, 'upstream_error'],
 ])
@@ -112,6 +102,8 @@ const HTTP_CODES = new Map<number, ConnectorErrorCategory>([
 export function classifyError(error: unknown): ConnectorErrorCategory {
   if (error instanceof ConnectorError) return error.category
   const message = error instanceof Error ? error.message : String(error)
+  if (/insufficient_scope/i.test(message)) return 'scope_missing'
+  if (/oauth|authorization (?:code|required)/i.test(message)) return 'oauth_expired'
   if (/401|unauthori[sz]ed|invalid.?token|token (?:expired|invalid)|AUTHENTICATIONFAILED/i.test(message)) return 'token_invalid'
   if (/ERR_(?:PROXY|TUNNEL)|proxy|blocked|407/i.test(message)) return 'egress_blocked'
   if (/ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|timed out|timeout/i.test(message)) return 'connect_failed'
@@ -132,5 +124,9 @@ export const CONNECTOR_ERROR_COPY: Record<ConnectorErrorCategory, string> = {
   upstream_error: '对方报错',
   disconnected: '已断开',
   oauth_expired: '授权过期',
+  invalid_input: '输入不对',
+  tool_failed: '工具执行失败',
   scope_missing: '权限不够',
+  repo_missing: '仓库不存在或没公开',
+  no_skill: '这里没有技能',
 }

@@ -12,7 +12,7 @@ COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY apps/web apps/web
 COPY deploy/preview-sources.json deploy/preview-sources.json
-COPY deploy/zing deploy/zing
+COPY deploy/claude deploy/claude
 RUN npm run build -w @cellar/shared && npm run build -w @cellar/web
 
 FROM caddy:2.10-alpine AS runtime

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 import * as webpush from 'web-push'
 
+import { publicLink } from './public-origin.js'
 import type { ApiConfig } from './config.js'
 import type { Db } from './db.js'
 
@@ -46,7 +47,7 @@ export class Pusher {
 
   #details(): NonNullable<webpush.RequestOptions['vapidDetails']> {
     return {
-      subject: `mailto:zing@${new URL(this.#deps.config.previewPublicOrigin).hostname}`,
+      subject: `mailto:zing@${this.#deps.config.appPublicOrigin ? publicLink(this.#deps.config.appPublicOrigin, '/') ? new URL(this.#deps.config.appPublicOrigin).hostname : 'localhost' : 'localhost'}`,
       publicKey: this.#vapid.publicKey,
       privateKey: this.#vapid.privateKey,
     }

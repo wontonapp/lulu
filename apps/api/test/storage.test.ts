@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -11,7 +11,7 @@ import { storageRoutes } from '../src/storage/index.js'
 
 const closers: (() => Promise<void>)[] = []
 
-async function harness(options: { quota?: number; convertImage?: (file: string) => Promise<Buffer | undefined> } = {}): Promise<{
+async function harness(options: { quota?: number; convertImage?: (file: string) => Promise<Buffer | undefined>; publishThrows?: boolean } = {}): Promise<{
   app: FastifyInstance
   storage: Storage
   changes: { taskId: string; path: string; action: string }[]
@@ -30,7 +30,10 @@ async function harness(options: { quota?: number; convertImage?: (file: string) 
     resolveUserId: (request) => (typeof request.headers['x-user'] === 'string' ? request.headers['x-user'] : null),
     ...(options.quota === undefined ? {} : { quotaFor: async () => options.quota ?? 0 }),
     ...(options.convertImage ? { convertImage: options.convertImage } : {}),
-    publishFileChanged: (change) => changes.push(change),
+    publishFileChanged: (change) => {
+      if (options.publishThrows) throw new Error('publish failed')
+      changes.push(change)
+    },
   })
   await app.ready()
   closers.push(async () => {
@@ -171,6 +174,35 @@ describe('shared spaces and admin', () => {
     const read = await app.inject({ method: 'GET', url: '/api/storage/spaces/team/files/content?path=docs/team.txt', headers: { 'x-user': 'alice' } })
     expect(read.statusCode, read.body).toBe(200)
     expect(read.json()).toMatchObject({ text: 'shared' })
+  })
+
+  it('does not create parents when a space rename source is missing', async () => {
+    const { app, storage } = await harness()
+    const space = await storage.createShared('team', [{ userId: 'carol', mode: 'rw' }])
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/storage/spaces/team/files/rename',
+      headers: { 'x-user': 'carol' },
+      payload: { from: 'missing/a.txt', to: 'missing/b.txt' },
+    })
+    expect(response.statusCode).toBe(404)
+    await expect(stat(path.join(storage.shared('team'), 'missing'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('keeps the old 400 for listing a file path in a space', async () => {
+    const { app, storage } = await harness()
+    const space = await storage.createShared('team', [{ userId: 'alice', mode: 'ro' }])
+    await writeFile(path.join(storage.shared('team'), 'one.txt'), 'x')
+    const response = await app.inject({ method: 'GET', url: '/api/storage/spaces/team/files?path=one.txt', headers: { 'x-user': 'alice' } })
+    expect(response.statusCode).toBe(400)
+  })
+
+  it('finishes a mkdir response even when the file.changed callback throws', async () => {
+    const { app, storage } = await harness({ publishThrows: true })
+    await storage.createTask('alice', 't1')
+    const response = await app.inject({ method: 'POST', url: '/api/tasks/t1/files/mkdir', headers: { 'x-user': 'alice' }, payload: { path: 'docs' } })
+    expect(response.statusCode, response.body).toBe(500)
+    expect(response.json().message).toBe('publish failed')
   })
 })
 

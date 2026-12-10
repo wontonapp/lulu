@@ -5,12 +5,11 @@ import { chmod, lstat, mkdir, open as openFile, readdir, readFile, readlink, rea
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 
-import { openBeneath, openRoot, relativeInside } from '@atelier/storage'
+import { cleanId, cleanRel, openBeneath, openRoot, relativeInside, resolveRealBeneath } from '@atelier/storage'
 
 import { safeFilename } from '@atelier/storage'
 import type { ApiConfig } from './config.js'
 
-/** A path that exists, but its real target sits outside the allowed tree. */
 export class PathEscapeError extends Error {
   constructor(candidate: string, base: string) {
     super(`"${candidate}" points outside ${base} through a symlink`)
@@ -19,8 +18,7 @@ export class PathEscapeError extends Error {
 }
 
 function assertInside(candidate: string, base: string): void {
-  const rel = path.relative(base, candidate)
-  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return
+  if (candidate === base || relativeInside(base, candidate) !== null) return
   throw new PathEscapeError(candidate, base)
 }
 
@@ -28,13 +26,6 @@ function skipLink(target: string): void {
   console.warn(`[paths] skip symlink ${target}: points outside the task or project`)
 }
 
-/**
- * Resolves `relative` under `base` and returns the canonical path. Every
- * existing component is checked after `realpath`, so a symlink cannot pull a
- * read or write onto the host. With `allowMissing` the deepest existing
- * ancestor is resolved and the remaining names are appended, so a new file
- * lands in a directory that was verified to stay inside.
- */
 /**
  * Opens a regular file inside `base` without following a final symlink, then
  * proves via /proc that the opened inode still lives inside the base. Callers
@@ -59,37 +50,28 @@ export async function openRegularInside(base: string, relative: string): Promise
   }
 }
 
+/**
+ * Resolves `relative` under `base` and returns the canonical path. Every
+ * existing component is checked after `realpath`, so a symlink cannot pull a
+ * read or write onto the host. With `allowMissing` the deepest existing
+ * ancestor is resolved and the remaining names are appended, so a new file
+ * lands in a directory that was verified to stay inside.
+ */
 export async function resolveRealWithin(base: string, relative: string | undefined, allowMissing = false): Promise<string> {
-  const baseReal = await realpath(base).catch(() => {
-    throw new Error(`directory does not exist: ${base}`)
-  })
-  const cleaned = (relative ?? '').trim().replace(/^\/+/, '')
-  const target = path.resolve(baseReal, cleaned)
-  assertInside(target, baseReal)
-
-  let probe = target
-  const tail: string[] = []
-  for (;;) {
-    try {
-      const real = await realpath(probe)
-      assertInside(real, baseReal)
-      return tail.length === 0 ? real : path.join(real, ...tail.reverse())
-    } catch (error) {
-      if (error instanceof PathEscapeError) throw error
-      const failure = error as NodeJS.ErrnoException
-      if (failure.code !== 'ENOENT' && failure.code !== 'ENOTDIR') throw error
-      if (!allowMissing || probe === baseReal) throw new Error(`"${cleaned || '.'}" does not exist`)
-      tail.push(path.basename(probe))
-      probe = path.dirname(probe)
-    }
+  try {
+    return await resolveRealBeneath(base, relative, allowMissing)
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException
+    if (failure.code === 'ESAFEPATH') throw new PathEscapeError(failure.message, base)
+    if (failure.code === 'ENOENT' || failure.code === 'ENOTDIR') throw new Error(`"${(relative ?? '').trim() || '.'}" does not exist`)
+    throw error
   }
 }
 
 /**
- * Host layout owned by the storage layer (A3). Mirrors `packages/storage` so the
- * API keeps working before that package is wired in; every path is resolved
- * under the user's task root. `resolve` is the lexical fast path (sandbox
- * cwd); anything that touches bytes uses `resolveReal`.
+ * Host layout owned by the storage layer (A3); every path is resolved under
+ * the user's task root. `resolve` is the lexical fast path (sandbox cwd);
+ * anything that touches bytes uses `resolveReal`.
  */
 export class Paths {
   readonly #root: string
@@ -103,20 +85,19 @@ export class Paths {
   }
 
   home(userId: string): string {
-    return path.join(this.#root, 'users', userId, 'home')
+    return path.join(this.#root, 'users', cleanId(userId, 'userId'), 'home')
   }
 
   task(userId: string, taskId: string): string {
-    return path.join(this.#root, 'users', userId, 'tasks', taskId)
+    return path.join(this.#root, 'users', cleanId(userId, 'userId'), 'tasks', cleanId(taskId, 'taskId'))
   }
 
   deliverable(taskId: string): string {
-    return path.join(this.#root, 'deliverables', taskId)
+    return path.join(this.#root, 'deliverables', cleanId(taskId, 'taskId'))
   }
 
-  /** Schedule-owned copy of source-task uploads; survives deleting the task. */
   schedule(userId: string, scheduleId: string): string {
-    return path.join(this.#root, '.meta', 'schedules', userId, scheduleId)
+    return path.join(this.#root, '.meta', 'schedules', cleanId(userId, 'userId'), cleanId(scheduleId, 'scheduleId'))
   }
 
   scheduleFiles(userId: string, scheduleId: string): string {
@@ -127,7 +108,7 @@ export class Paths {
   }
 
   project(projectId: string): string {
-    return path.join(this.#root, 'projects', projectId)
+    return path.join(this.#root, 'projects', cleanId(projectId, 'projectId'))
   }
 
   async ensure(userId: string, taskId: string): Promise<string> {
@@ -139,22 +120,19 @@ export class Paths {
     return dir
   }
 
-  /** Lexical-only resolution; refuses `..` escapes but follows no symlinks. */
   resolve(userId: string, taskId: string, relative: string | undefined): string {
-    const cleaned = (relative ?? '').trim().replace(/^\/+/, '')
     const base = this.task(userId, taskId)
-    const target = path.resolve(base, cleaned)
-    if (target !== base && !target.startsWith(`${base}${path.sep}`)) throw new Error('path escapes the task workspace')
+    const target = path.join(base, cleanRel(relative))
+    if (target !== base && relativeInside(base, target) === null) throw new Error('path escapes the task workspace')
     return target
   }
 
-  /** Canonical resolution; a symlink that leaves the task is refused. */
   async resolveReal(userId: string, taskId: string, relative: string | undefined, allowMissing = false): Promise<string> {
     return resolveRealWithin(this.task(userId, taskId), relative, allowMissing)
   }
 
   async sizeOf(userId: string): Promise<number> {
-    const dir = path.join(this.#root, 'users', userId)
+    const dir = path.join(this.#root, 'users', cleanId(userId, 'userId'))
     let total = 0
     const walk = async (current: string): Promise<void> => {
       const entries = await readdir(current, { withFileTypes: true }).catch(() => [])
@@ -205,7 +183,7 @@ export class Paths {
     const file = await this.resolveReal(userId, taskId, relative)
     const info = await lstat(file)
     if (!info.isFile()) throw new Error('not a regular file')
-    if (info.size > 4 * 1024 * 1024) throw new Error('file is larger than 4 MiB; use shell.run with head/tail')
+    if (info.size > 4 * 1024 * 1024) throw new Error('file is larger than 4 MiB; use shell_run with head/tail')
     const content = await readFile(file, 'utf8')
     const lines = content.split('\n')
     const start = Math.max(1, Math.floor(offset)) - 1
@@ -275,7 +253,6 @@ export class Paths {
     await rename(target, path.join(trash, `${Date.now()}-${path.basename(target)}`))
   }
 
-  /** Reflink copy of a regular workspace file into the immutable deliverable tree. */
   async deliver(userId: string, taskId: string, relative: string, name: string): Promise<{ path: string; size: number }> {
     const source = await this.resolveReal(userId, taskId, relative)
     const info = await lstat(source)

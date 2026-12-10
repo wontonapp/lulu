@@ -12,6 +12,7 @@ let dir = ''
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async () => ({ status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }),
 }))
@@ -28,6 +29,8 @@ async function harness(): Promise<{ built: BuiltApp; port: number }> {
       previewSecret: 'test-preview-secret',
       apiKey: 'test-ops-key',
       modelApiKey: 'test',
+      appPublicOrigin: 'https://zing.atelier.test:8888',
+      previewPublicOrigin: 'https://page.atelier.test:8889',
       execUrl: 'http://127.0.0.1:1',
     },
     logger: false,
@@ -86,13 +89,13 @@ afterEach(async () => {
 describe('websocket lanes', () => {
   it('refuses ?ticket= with a viewer session cookie but no lane marker', async () => {
     const { port, cookie, task } = await setup()
-    const res = await open(port, `/api/tasks/${task}/browser/screen?ticket=x`, { cookie, origin: 'https://page.atelier.test' })
+    const res = await open(port, `/api/tasks/${task}/browser/screen?ticket=x`, { cookie, origin: 'https://page.atelier.test:8889' })
     expect(res.status === 400 || res.close === 1008, JSON.stringify(res)).toBe(true)
   })
 
   it('refuses a forged ticket on the lane instead of falling back to the cookie', async () => {
     const { port, cookie, task } = await setup()
-    const res = await open(port, `/api/tasks/${task}/browser/input?ticket=garbage`, { cookie, origin: 'https://page.atelier.test', 'x-zing-lane': 'direct' })
+    const res = await open(port, `/api/tasks/${task}/browser/input?ticket=garbage`, { cookie, origin: 'https://page.atelier.test:8889', 'x-zing-lane': 'direct' })
     expect(res.status, JSON.stringify(res)).toBe(401)
   })
 
@@ -100,9 +103,9 @@ describe('websocket lanes', () => {
     const { built, port, cookie, task } = await setup()
     const minted = await built.app.inject({ method: 'POST', url: '/api/direct/ticket', headers: { cookie, 'x-zing-source': 'lan' }, payload: { taskId: task } })
     const ticket = encodeURIComponent(minted.json().ticket)
-    const fromPreview = await open(port, `/api/tasks/${task}/browser/screen?ticket=${ticket}`, { origin: 'https://page.atelier.test', 'x-zing-lane': 'direct' })
+    const fromPreview = await open(port, `/api/tasks/${task}/browser/screen?ticket=${ticket}`, { origin: 'https://page.atelier.test:8889', 'x-zing-lane': 'direct' })
     expect(fromPreview.status === 400 || fromPreview.close === 1008, JSON.stringify(fromPreview)).toBe(true)
-    const fromApp = await open(port, `/api/tasks/${task}/browser/screen?ticket=${ticket}`, { origin: 'https://zing.atelier.test', 'x-zing-lane': 'direct' })
+    const fromApp = await open(port, `/api/tasks/${task}/browser/screen?ticket=${ticket}`, { origin: 'https://zing.atelier.test:8888', 'x-zing-lane': 'direct' })
     expect(fromApp.status, JSON.stringify(fromApp)).toBeUndefined()
     expect(fromApp.close === 1008).toBe(false)
   })

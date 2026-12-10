@@ -17,7 +17,7 @@ describe('timeline model', () => {
   const events = [
     event(1, 'task.created', 0),
     event(2, 'task.status', 26_000, { status: 'running' }),
-    event(3, 'tool.call', 40_000, { name: 'shell.run' }),
+    event(3, 'tool.call', 40_000, { name: 'shell_run' }),
     event(4, 'tool.result', 50_000, { ok: true }),
     event(5, 'task.status', 124_000, { status: 'done' }),
     event(6, 'preview.ready', 124_000 + 75 * 60_000, { url: 'http://x/p/1/a.html' }),

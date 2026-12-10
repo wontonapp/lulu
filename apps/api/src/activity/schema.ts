@@ -31,4 +31,10 @@ CREATE INDEX IF NOT EXISTS activity_claims_user ON activity_claims(user_id, crea
 
 export function ensureActivitySchema(raw: DatabaseSync): void {
   raw.exec(DDL)
+  // The condition was renamed when "a task started today" became "a message
+  // today"; old rows would otherwise hit the unknown-condition error. The
+  // stock title moves with it, a title the operator chose stays as it is.
+  raw
+    .prepare("UPDATE activities SET condition = 'message_today', title = CASE WHEN title = '今天发一个任务' THEN '今天和噜噜聊一句' ELSE title END WHERE condition = 'task_used_today'")
+    .run()
 }

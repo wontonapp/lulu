@@ -1,9 +1,9 @@
-import { ArrowLeft, ChevronDown, ShieldCheck, ShieldX } from '@/components/icons'
+import { ChevronDown, ShieldCheck, ShieldQuestionMark, ShieldX } from '@/components/icons'
 import { Spinner } from '@/components/ui/spinner'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
-
+import { LuluImage } from '@/components/cat-head'
 import { ErrorState } from '@/components/error-state'
 import {
   AlertDialog,
@@ -25,12 +25,13 @@ import { formatTime } from '@/lib/format'
 
 import { useBuy, useCredits, useDelist, useItem, useLedger } from './data'
 import { IMAGE_CREDIT } from './credit'
+import { actionClips, ItemActions } from './item-actions'
 import { petError, ITEM_STATE, LEDGER_TYPE } from './labels'
 import { Stage } from './media'
 import { PriceDialog, TransferDialog } from './my-pets-page'
 import type { Item } from './types'
 import { Mono, Tag } from './ui'
-import { verifyLedger } from './verify'
+import { verifyLedger, type VerifyResult } from './verify'
 
 function BuyDialog({ item, open, onOpenChange }: { item: Item; open: boolean; onOpenChange: (open: boolean) => void }) {
   const credits = useCredits()
@@ -65,12 +66,12 @@ function BuyDialog({ item, open, onOpenChange }: { item: Item; open: boolean; on
         <DialogHeader>
           <DialogTitle>买下「{item.manifest.name}」？</DialogTitle>
           <DialogDescription>
-            花 {price} 点，{item.kind === 'character' ? '你会得到一只噜噜。' : '你会得到一瓶药水。'}
+            花 {price} 点数，{item.kind === 'character' ? '你会得到一只噜噜。' : '你会得到一瓶药水。'}
           </DialogDescription>
         </DialogHeader>
         {short > 0 && (
           <p className="rounded-md border border-warn/40 bg-warn/5 px-2.5 py-2 text-xs text-warn">
-            点不够，还差 {short} 点。<Link to="/pets/activities" className="underline">去做任务领点</Link>
+            点数不够，还差 {short} 点数。<Link to="/pets/activities" className="underline">去做任务领点数</Link>
           </p>
         )}
         {error && <p className="text-xs text-destructive">{error}</p>}
@@ -110,11 +111,11 @@ function GiftDialog({ item, open, onOpenChange }: { item: Item; open: boolean; o
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-sm">
         <DialogHeader>
-          <DialogTitle>买下送给朋友</DialogTitle>
-          <DialogDescription>花 {item.price ?? 0} 点，直接送到对方手里。</DialogDescription>
+          <DialogTitle>买下送给好友</DialogTitle>
+          <DialogDescription>花 {item.price ?? 0} 点数，直接送到对方手里。</DialogDescription>
         </DialogHeader>
-        <Input placeholder="朋友的用户名" value={recipient} onChange={(event) => setRecipient(event.target.value)} />
-        <p className="text-xs text-muted-foreground">你有 {credits.data?.tradable ?? 0} 点</p>
+        <Input placeholder="好友的用户名" value={recipient} onChange={(event) => setRecipient(event.target.value)} />
+        <p className="text-xs text-muted-foreground">你有 {credits.data?.tradable ?? 0} 点数</p>
         {error && <p className="text-xs text-destructive">{error}</p>}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>再看看</Button>
@@ -139,8 +140,11 @@ export function ItemPage() {
   const [delistOpen, setDelistOpen] = useState(false)
   const [ledgerOpen, setLedgerOpen] = useState(false)
   const [big, setBig] = useState<string | null>(null)
+  const [action, setAction] = useState({ index: 0, plays: 0 })
+  // The route keeps this page mounted from one work to the next.
+  useEffect(() => setAction({ index: 0, plays: 0 }), [itemId])
   const ledger = useLedger(ledgerOpen ? itemId : undefined)
-  const [verified, setVerified] = useState<{ ok: boolean; reason?: string } | null>(null)
+  const [verified, setVerified] = useState<VerifyResult | null>(null)
 
   if (item.isPending) return <div className="mx-auto max-w-4xl px-4 py-4"><Skeleton className="aspect-square max-w-md" /></div>
   if (item.isError) {
@@ -154,6 +158,7 @@ export function ItemPage() {
     )
   }
   const row = item.data!
+  const actions = actionClips(row.clips)
   const state = ITEM_STATE(row)
   const mine = me.data?.id === row.operatorId
   const official = row.creatorId === 'platform'
@@ -175,7 +180,7 @@ export function ItemPage() {
     <div className="mx-auto max-w-4xl px-4 py-4">
       <div className="mb-3 flex items-center gap-2">
         <Button variant="ghost" size="sm" asChild>
-          <Link to="/pets/shop"><ArrowLeft /> 商店</Link>
+
         </Button>
         <h2 className="min-w-0 flex-1 truncate text-base font-medium">{row.manifest.name}</h2>
         {state.text !== '在售' && <Tag tone={state.tone}>{state.text}</Tag>}
@@ -183,19 +188,24 @@ export function ItemPage() {
 
       <div className="grid gap-5 md:grid-cols-2">
         <div>
-          <Stage clip={row.clips[0]} portrait={row.portrait} alt={row.manifest.name} />
+          <Stage clip={actions[action.index] ?? actions[0]} token={action.plays} portrait={row.portrait} portraitFallback={row.portraitFallback} transparent={row.transparentPortrait} alt={row.manifest.name} />
           {row.turnaround && (
             <div className="mt-2 flex gap-2 overflow-x-auto md:overflow-visible">
               {row.portrait && (
                 <button type="button" className="w-24 shrink-0 overflow-hidden rounded border md:w-1/2" onClick={() => setBig(row.portrait)}>
-                  <img src={row.portraitSmall ?? row.portrait} alt="定妆图" className="aspect-square w-full object-cover" />
+                  <LuluImage src={row.portraitSmall ?? row.portrait} fallback={row.portraitFallback} transparent={row.transparentPortrait} alt="定妆图" className="aspect-square w-full" />
                 </button>
               )}
               <button type="button" className="w-24 shrink-0 overflow-hidden rounded border md:w-1/2" onClick={() => setBig(row.turnaround!)}>
-                <img src={row.turnaroundSmall ?? row.turnaround} alt="多角度图" className="aspect-square w-full object-cover" />
+                <LuluImage src={row.turnaroundSmall ?? row.turnaround} alt="多角度图" className="aspect-square w-full" />
               </button>
             </div>
           )}
+          <ItemActions
+            clips={actions}
+            picked={action.index}
+            onPick={(index) => setAction((now) => ({ index, plays: now.plays + 1 }))}
+          />
         </div>
 
         <div className="space-y-3">
@@ -206,7 +216,7 @@ export function ItemPage() {
           {buyable && (
             <div className="space-y-2">
               <Button className="w-full" size="lg" onClick={() => setBuy(true)}>买下</Button>
-              <Button variant="outline" className="w-full" onClick={() => setGift(true)}>买下送给朋友</Button>
+              <Button variant="outline" className="w-full" onClick={() => setGift(true)}>买下送给好友</Button>
             </div>
           )}
           {note && <p className="rounded-md border px-3 py-2 text-sm text-muted-foreground">{note}</p>}
@@ -217,17 +227,17 @@ export function ItemPage() {
             </summary>
             <dl className="space-y-1.5 border-t px-3 py-2 text-xs text-muted-foreground">
               {row.editionSize !== null && (
-                <div className="flex justify-between"><dt>还剩</dt><dd><Mono>{row.remaining}</Mono> 份</dd></div>
+                <div className="flex justify-between gap-3"><dt className="shrink-0 whitespace-nowrap">还剩</dt><dd className="min-w-0"><Mono>{row.remaining}</Mono> 份</dd></div>
               )}
               {row.manifest.actions.map((action) => (
-                <div key={`${action.name}-${action.durationSec}`} className="flex justify-between">
-                  <dt>动作</dt>
-                  <dd>{action.name} <Mono>{action.durationSec} 秒</Mono></dd>
+                <div key={`${action.name}-${action.durationSec}`} className="flex justify-between gap-3">
+                  <dt className="shrink-0 whitespace-nowrap">动作</dt>
+                  <dd className="min-w-0">{action.name} <Mono>{action.durationSec} 秒</Mono></dd>
                 </div>
               ))}
-              <div className="flex justify-between"><dt>编号</dt><dd><Mono>{row.id}</Mono></dd></div>
-              <div className="flex justify-between"><dt>上架时间</dt><dd>{formatTime(row.createdAt)}</dd></div>
-              {row.operatorId !== 'platform' && <div className="flex justify-between"><dt>主人</dt><dd>@{row.operatorName ?? row.operatorId.slice(0, 8)}</dd></div>}
+              <div className="flex justify-between gap-3"><dt className="shrink-0 whitespace-nowrap">编号</dt><dd className="min-w-0"><Mono>{row.id}</Mono></dd></div>
+              <div className="flex justify-between gap-3"><dt className="shrink-0 whitespace-nowrap">上架时间</dt><dd className="min-w-0">{formatTime(row.createdAt)}</dd></div>
+              {row.operatorId !== 'platform' && <div className="flex justify-between gap-3"><dt className="shrink-0 whitespace-nowrap">主人</dt><dd className="min-w-0">@{row.operatorName ?? row.operatorId.slice(0, 8)}</dd></div>}
               <p className="pt-1 text-[11px]">{IMAGE_CREDIT}</p>
             </dl>
             {mine && (
@@ -283,28 +293,33 @@ export function ItemPage() {
             {ledger.isError && <ErrorState error={ledger.error} onRetry={() => void ledger.refetch()} compact />}
             {ledger.isSuccess && (
               <>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     size="sm"
                     variant="outline"
+                    className="shrink-0"
                     onClick={() =>
-                      void verifyLedger(ledger.data.events, ledger.data.publicKey, ledger.data.complete).then((result) => setVerified(result))
+                      void verifyLedger(ledger.data.events, ledger.data.publicKey, ledger.data.complete)
+                        .then((result) => setVerified(result))
+                        .catch(() => setVerified({ status: 'unavailable', reason: '验算没跑完，再试一次' }))
                     }
                   >
                     验一下
                   </Button>
                   {verified &&
-                    (verified.ok ? (
-                      <Tag tone="ok"><ShieldCheck className="size-3" /> 是真的</Tag>
+                    (verified.status === 'ok' ? (
+                      <Tag tone="ok"><ShieldCheck className="size-3 shrink-0" /> 是真的</Tag>
+                    ) : verified.status === 'unavailable' ? (
+                      <Tag tone="info" className="min-w-0 shrink leading-snug whitespace-normal"><ShieldQuestionMark className="size-3 shrink-0" /> 没法验：{verified.reason}</Tag>
                     ) : (
-                      <Tag tone="danger"><ShieldX className="size-3" /> 对不上：{verified.reason}</Tag>
+                      <Tag tone="danger" className="min-w-0 shrink leading-snug whitespace-normal"><ShieldX className="size-3 shrink-0" /> 对不上：{verified.reason}</Tag>
                     ))}
                 </div>
                 {ledger.data.events.map((event) => (
                   <div key={event.seq} className="rounded border p-2">
-                    <div className="flex justify-between">
-                      <span>#{event.seq} · {LEDGER_TYPE[event.type] ?? event.type}</span>
-                      <Mono>{event.credits} 点</Mono>
+                    <div className="flex justify-between gap-2">
+                      <span className="min-w-0">#{event.seq} · {LEDGER_TYPE[event.type] ?? event.type}</span>
+                      <Mono className="shrink-0 whitespace-nowrap">{event.credits} 点数</Mono>
                     </div>
                     <p className="text-[10px] break-all font-mono text-muted-foreground">{event.hash}</p>
                   </div>
@@ -316,7 +331,7 @@ export function ItemPage() {
         </SheetContent>
       </Sheet>
       {big && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-4" onClick={() => setBig(null)}>
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 px-4 pt-[max(1rem,var(--safe-top))] pb-[max(1rem,var(--safe-bottom))]" onClick={() => setBig(null)}>
           <img src={big} alt="" className="max-h-full max-w-full rounded-lg" />
         </div>
       )}

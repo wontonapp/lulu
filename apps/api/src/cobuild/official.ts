@@ -16,7 +16,7 @@ const QUOTA = { maxConcurrentTasks: 32, maxStorageBytes: 1024 ** 4, maxCpu: 16, 
  * The platform's public identity. It never signs in with a password a person
  * knows; admin actions run as the caller, official sessions run as this row.
  */
-export function ensureCobuildOfficial(db: Db, defaults: Defaults, mint: Mint): UserRow {
+export function ensureCobuildOfficial(db: Db, defaults: Defaults, mint: Mint, withStarter = true): UserRow {
   const existing = db.raw.prepare('SELECT * FROM users WHERE system_kind = ?').get(OFFICIAL_SYSTEM_KIND) as unknown as UserRow | undefined
   if (existing) {
     const agent = db.ensureAgent(existing.id)
@@ -35,7 +35,7 @@ export function ensureCobuildOfficial(db: Db, defaults: Defaults, mint: Mint): U
   db.raw.prepare('UPDATE users SET system_kind = ? WHERE id = ?').run(OFFICIAL_SYSTEM_KIND, id)
   const agent = db.ensureAgent(id)
   db.updateAgent(id, { name: OFFICIAL_DISPLAY_NAME })
-  if (agent.active_pet_id === null) {
+  if (withStarter && agent.active_pet_id === null) {
     const starter = STARTER_CHARACTERS[0]
     try {
       defaults.pick(mint, id, starter)

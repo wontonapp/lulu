@@ -71,7 +71,7 @@ async function world() {
 describe('an open resale listing follows its asset', () => {
   it('cancels the listing when the potion is gifted, and the new holder can list again', async () => {
     const w = await world()
-    expect(() => giftAsset(w.built.mint, w.bobId, 'potion', w.potionId, 'carol', false)).not.toThrow()
+    expect(() => giftAsset(w.built.mint, w.bobId, 'potion', w.potionId, 'carol')).not.toThrow()
 
     expect(w.statusOf(w.potionListing)).toBe('cancelled')
     const listed = resaleList(w.built.db, w.carolId).map((row) => row.id)
@@ -108,7 +108,7 @@ describe('an open resale listing follows its asset', () => {
 
   it('cancels the listing when the pet is gifted', async () => {
     const w = await world()
-    expect(() => giftAsset(w.built.mint, w.bobId, 'pet', w.petId, 'carol', false)).not.toThrow()
+    expect(() => giftAsset(w.built.mint, w.bobId, 'pet', w.petId, 'carol')).not.toThrow()
     expect(w.statusOf(w.petListing)).toBe('cancelled')
   })
 

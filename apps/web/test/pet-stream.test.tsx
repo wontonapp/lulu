@@ -5,6 +5,7 @@ import type { JSX, PropsWithChildren } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useOrderEvents } from '../src/features/pets/data'
+import { setCacheOwner } from '../src/lib/query-cache'
 
 function sse(body: string): Response {
   return new Response(
@@ -26,6 +27,7 @@ function wrap(client: QueryClient) {
 
 let client: QueryClient
 beforeEach(() => {
+  setCacheOwner('u1')
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 })
 afterEach(() => {

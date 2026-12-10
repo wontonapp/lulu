@@ -1,6 +1,9 @@
 import net from 'node:net'
-import tls from 'node:tls'
 
+import { ImapFlow } from 'imapflow'
+import nodemailer from 'nodemailer'
+
+import { resolveFetchTarget } from '../fetch-target.js'
 import { ConnectorError } from './types.js'
 
 export interface MailAccount {
@@ -14,267 +17,167 @@ export interface MailAccount {
   secure: boolean
 }
 
-function connect(host: string, port: number, secure: boolean, timeoutMs = 20_000): Promise<net.Socket> {
-  return new Promise((resolve, reject) => {
-    const socket = secure
-      ? tls.connect({ host, port, servername: host }, () => resolve(socket))
-      : net.connect({ host, port }, () => resolve(socket))
-    socket.setTimeout(timeoutMs)
-    socket.once('timeout', () => {
-      socket.destroy()
-      reject(new ConnectorError('connect_failed', `连接 ${host}:${port} 超时`))
-    })
-    socket.once('error', (error) => reject(new ConnectorError('connect_failed', error.message)))
-  })
+const TIMEOUT_MS = 20_000
+
+interface Address {
+  address: string
+  family: 4 | 6
 }
 
-/** Line-oriented reader with an idle deadline; every command waits its reply. */
-class LineReader {
-  #buffer = ''
-  #waiter: { resolve: (line: string) => void; reject: (error: Error) => void } | undefined
-  #failed: Error | undefined
-
-  constructor(socket: net.Socket) {
-    socket.on('data', (chunk: Buffer) => {
-      this.#buffer += chunk.toString('utf8')
-      this.#flush()
-    })
-    socket.on('error', (error) => this.#break(error))
-    socket.on('close', () => this.#break(new Error('连接被对方关闭')))
-    socket.on('timeout', () => this.#break(new Error('连接超时')))
-  }
-
-  #break(error: Error): void {
-    this.#failed = error
-    this.#flush()
-  }
-
-  #flush(): void {
-    const waiter = this.#waiter
-    if (!waiter) {
-      if (this.#failed && this.#buffer === '') return
-      return
+/**
+ * Public-address check before either protocol connects. A mail host that
+ * resolves into the LAN, loopback or link-local space is refused; nothing
+ * falls back to an unchecked lookup.
+ */
+export async function resolveMailTarget(host: string, port: number): Promise<Address[]> {
+  const literal = host.replace(/^\[|\]$/g, '')
+  try {
+    const target = await resolveFetchTarget(new URL(`http://${literal.includes(':') ? `[${literal}]` : literal}:${port}`), [])
+    return target.addresses
+  } catch (error) {
+    const code = (error as { code?: string }).code
+    if (code === 'private') {
+      const resolved = /→\s*([\d.a-f:]+)/i.exec((error as Error).message)?.[1]
+      throw new ConnectorError('egress_blocked', `邮箱服务器在内网，连接器不连内网地址（${host}${resolved ? ` → ${resolved}` : ''}）`)
     }
-    const index = this.#buffer.indexOf('\n')
-    if (index >= 0) {
-      const line = this.#buffer.slice(0, index).replace(/\r$/, '')
-      this.#buffer = this.#buffer.slice(index + 1)
-      this.#waiter = undefined
-      waiter.resolve(line)
-      return
-    }
-    const error = this.#failed
-    if (!error) return
-    this.#waiter = undefined
-    this.#buffer = ''
-    waiter.reject(error)
-  }
-
-  next(): Promise<string> {
-    const index = this.#buffer.indexOf('\n')
-    if (index >= 0) {
-      const line = this.#buffer.slice(0, index).replace(/\r$/, '')
-      this.#buffer = this.#buffer.slice(index + 1)
-      return Promise.resolve(line)
-    }
-    const { promise, resolve, reject } = Promise.withResolvers<string>()
-    this.#waiter = { resolve, reject }
-    return promise
-  }
-
-  rest(): string {
-    const text = this.#buffer
-    this.#buffer = ''
-    return text
-  }
-
-  unshift(text: string): void {
-    this.#buffer = text + this.#buffer
+    throw new ConnectorError('connect_failed', error instanceof Error ? error.message : String(error))
   }
 }
 
+function imapFailure(error: unknown): ConnectorError {
+  const failed = error as { authenticationFailed?: boolean; message?: string; code?: string }
+  if (failed.authenticationFailed) return new ConnectorError('token_invalid', '邮箱授权码不对')
+  if (failed.code === 'NoConnection' || failed.code === 'CONNECT_TIMEOUT') {
+    return new ConnectorError('connect_failed', `连不上邮件服务器：${failed.message ?? failed.code}`)
+  }
+  if (/STARTTLS/i.test(failed.message ?? '')) return new ConnectorError('connect_failed', `邮件服务器没开 STARTTLS：${failed.message}`)
+  return new ConnectorError('upstream_error', failed.message ?? 'IMAP 出错')
+}
+
+/** RFC 6066: IP literals make no valid SNI name; they still need IP SANs. */
+export function tlsName(host: string): string | undefined {
+  const bare = host.replace(/^\[|\]$/g, '')
+  return net.isIP(bare) === 0 ? bare : undefined
+}
+
+type TlsOptions = { ca?: Buffer | string }
+
+/** Every attempt dials a validated address; the name only travels as SNI. */
 export class ImapClient {
-  readonly #socket: net.Socket
-  readonly #reader: LineReader
-  #seq = 0
+  readonly #client: ImapFlow
 
-  private constructor(socket: net.Socket) {
-    this.#socket = socket
-    this.#reader = new LineReader(socket)
+  private constructor(client: ImapFlow) {
+    this.#client = client
   }
 
-  static async open(account: MailAccount): Promise<ImapClient> {
-    const socket = await connect(account.imapHost, account.imapPort, account.secure)
-    const client = new ImapClient(socket)
-    const greeting = await client.#reader.next()
-    if (!/^\* OK/i.test(greeting)) throw new ConnectorError('connect_failed', `IMAP 问候不对：${greeting.slice(0, 80)}`)
-    try {
-      await client.login(account)
-    } catch (error) {
-      socket.destroy()
-      throw error
-    }
-    return client
-  }
-
-  async login(account: MailAccount): Promise<void> {
-    await this.#command(`LOGIN ${quote(account.username)} ${quote(account.authCode)}`)
-  }
-
-  async #command(text: string, tolerate = false): Promise<string[]> {
-    const tag = `A${++this.#seq}`
-    this.#socket.write(`${tag} ${text}\r\n`)
-    const lines: string[] = []
-    for (;;) {
-      const line = await this.#reader.next()
-      lines.push(line)
-      if (line.startsWith(`${tag} `)) {
-        if (!tolerate && !/^\S+ OK/i.test(line)) throw imapError(lines.join('\n'))
-        return lines
+  static async open(account: MailAccount, tlsOptions: TlsOptions = {}): Promise<ImapClient> {
+    const addresses = await resolveMailTarget(account.imapHost, account.imapPort)
+    let last: ConnectorError | undefined
+    for (const target of addresses) {
+      const client = new ImapFlow({
+        host: target.address,
+        port: account.imapPort,
+        secure: account.secure,
+        doSTARTTLS: !account.secure,
+        servername: tlsName(account.imapHost),
+        tls: { ...(tlsName(account.imapHost) ? { servername: tlsName(account.imapHost) } : {}), ...(tlsOptions.ca === undefined ? {} : { ca: tlsOptions.ca }) },
+        auth: { user: account.username, pass: account.authCode },
+        connectionTimeout: TIMEOUT_MS,
+        greetingTimeout: TIMEOUT_MS,
+        socketTimeout: 60_000,
+        logger: false,
+      })
+      client.on('error', () => undefined)
+      try {
+        await client.connect()
+        return new ImapClient(client)
+      } catch (error) {
+        const failure = imapFailure(error)
+        if (failure.category === 'token_invalid') throw failure
+        last = failure
+        await client.logout().catch(() => undefined)
       }
     }
+    throw last ?? new ConnectorError('connect_failed', `连不上邮件服务器 ${account.imapHost}`)
   }
 
   async listMailboxes(): Promise<string[]> {
-    const lines = await this.#command('LIST "" "*"')
-    return lines.flatMap((line) => {
-      const match = /^\* LIST \([^)]*\) "[^"]*" (.*)$/.exec(line)
-      return match ? [unquote(match[1] ?? '')] : []
-    })
+    const list = await this.#client.list()
+    return list.map((item) => item.path)
   }
 
-  async select(mailbox: string): Promise<number> {
-    const lines = await this.#command(`SELECT ${quote(mailbox)}`)
-    const match = lines.find((line) => /^\* \d+ EXISTS/.test(line))
-    return match ? Number(/\d+/.exec(match)?.[0] ?? 0) : 0
-  }
-
-  /** Newest `limit` messages as uid + header block. */
+  /** Newest `limit` messages of a mailbox as uid + raw header block. */
   async recent(mailbox: string, limit: number): Promise<{ uid: number; header: string }[]> {
-    await this.select(mailbox)
-    const search = await this.#command('UID SEARCH ALL')
-    const uids = (search.find((line) => line.startsWith('* SEARCH')) ?? '').replace('* SEARCH', '').trim()
-    const wanted = uids === '' ? [] : uids.split(/\s+/).slice(-limit)
-    if (wanted.length === 0) return []
-    const set = wanted.join(',')
-    this.#socket.write(`A${++this.#seq} UID FETCH ${set} (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])\r\n`)
-    const out: { uid: number; header: string }[] = []
-    let current: { uid: number; header: string } | undefined
-    for (;;) {
-      const line = await this.#reader.next()
-      if (/^A\d+ (OK|NO|BAD)/.test(line)) break
-      const lead = /^\* \d+ FETCH \(UID (\d+) \{(\d+)\}/.exec(line)
-      if (lead) {
-        current = { uid: Number(lead[1]), header: '' }
-        out.push(current)
-        continue
-      }
-      if (current && line === ')') {
-        current = undefined
-        continue
-      }
-      if (current && line !== '') current.header += `${line}\n`
+    const lock = await this.#client.getMailboxLock(mailbox)
+    try {
+      const total = this.#client.mailbox ? this.#client.mailbox.exists : 0
+      if (total === 0) return []
+      const start = Math.max(1, total - limit + 1)
+      const rows = await this.#client.fetchAll(`${start}:*`, { uid: true, headers: ['from', 'to', 'subject', 'date'] })
+      return rows.map((row) => ({ uid: row.uid, header: row.headers?.toString('utf8') ?? '' }))
+    } finally {
+      lock.release()
     }
-    return out
   }
 
   async read(mailbox: string, uid: number): Promise<string> {
-    await this.select(mailbox)
-    this.#socket.write(`A${++this.#seq} UID FETCH ${uid} (BODY.PEEK[])\r\n`)
-    let body = ''
-    let inBody = false
-    for (;;) {
-      const line = await this.#reader.next()
-      if (/^A\d+ (OK|NO|BAD)/.test(line)) break
-      if (/^\* \d+ FETCH \(.*\{(\d+)\}/.test(line)) {
-        inBody = true
-        const size = Number(/^.*\{(\d+)\}/.exec(line)?.[1] ?? 0)
-        // Read exactly `size` bytes; the reader already consumed the length line.
-        body += await this.#readBytes(size)
-        continue
-      }
-      if (inBody && line === ')') inBody = false
+    const lock = await this.#client.getMailboxLock(mailbox)
+    try {
+      const message = await this.#client.fetchOne(String(uid), { source: true }, { uid: true })
+      if (!message) throw new ConnectorError('upstream_error', '没有这封信')
+      return message.source?.toString('utf8') ?? ''
+    } finally {
+      lock.release()
     }
-    return body
-  }
-
-  async #readBytes(size: number): Promise<string> {
-    let text = this.#reader.rest()
-    while (Buffer.byteLength(text, 'utf8') < size) {
-      const line = await this.#reader.next()
-      text += `${line}\r\n`
-    }
-    const bytes = Buffer.from(text, 'utf8')
-    this.#reader.unshift(bytes.subarray(size).toString('utf8'))
-    return bytes.subarray(0, size).toString('utf8')
   }
 
   close(): void {
-    this.#socket.write('A999 LOGOUT\r\n')
-    this.#socket.end()
+    void this.#client.logout().catch(() => undefined)
   }
 }
 
-export async function sendMail(account: MailAccount, message: { to: string; subject: string; text: string }): Promise<void> {
-  const socket = await connect(account.smtpHost, account.smtpPort, account.secure)
-  const reader = new LineReader(socket)
-  const say = async (line: string): Promise<string> => {
-    socket.write(`${line}\r\n`)
-    let reply = await reader.next()
-    while (/^\d{3}-/.test(reply)) reply = await reader.next()
-    if (!/^[23]/.test(reply)) throw smtpError(reply)
-    return reply
+function smtpFailure(error: unknown): ConnectorError {
+  const failed = error as { code?: string; responseCode?: number; message?: string }
+  if (failed.code === 'EAUTH' || failed.responseCode === 535 || failed.responseCode === 534) {
+    return new ConnectorError('token_invalid', `发信认证失败：${failed.message ?? failed.code}`)
   }
-  try {
-    await reader.next()
-    await say(`EHLO zing.local`)
-    const auth = Buffer.from(`\u0000${account.username}\u0000${account.authCode}`).toString('base64')
-    await say(`AUTH PLAIN ${auth}`)
-    await say(`MAIL FROM:<${account.email}>`)
-    await say(`RCPT TO:<${message.to}>`)
-    await say('DATA')
-    const body = [
-      `From: ${account.email}`,
-      `To: ${message.to}`,
-      `Subject: ${mimeSubject(message.subject)}`,
-      'MIME-Version: 1.0',
-      'Content-Type: text/plain; charset=utf-8',
-      `Date: ${new Date().toUTCString()}`,
-      '',
-      message.text.replace(/\n\./g, '\n..'),
-      '.',
-    ].join('\r\n')
-    await say(body)
-    socket.write('QUIT\r\n')
-  } finally {
-    socket.end()
+  if (failed.code === 'ETLS' || /STARTTLS/i.test(failed.message ?? '')) {
+    return new ConnectorError('connect_failed', `邮件服务器没开 STARTTLS：${failed.message}`)
   }
+  return new ConnectorError('connect_failed', `发信失败：${failed.message ?? '连不上服务器'}`)
 }
 
-function quote(value: string): string {
-  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-}
-
-function unquote(value: string): string {
-  return value.replace(/^"(.*)"$/, '$1').replace(/\\(.)/g, '$1')
-}
-
-function imapError(text: string): ConnectorError {
-  if (/AUTHENTICATIONFAILED|LOGIN failed|invalid credentials/i.test(text)) {
-    return new ConnectorError('token_invalid', '邮箱授权码不对')
+export async function sendMail(account: MailAccount, message: { to: string; subject: string; text: string }, tlsOptions: TlsOptions = {}): Promise<void> {
+  const addresses = await resolveMailTarget(account.smtpHost, account.smtpPort)
+  let last: ConnectorError | undefined
+  for (const target of addresses) {
+    // 465 is implicit TLS; every other SMTP port negotiates STARTTLS. One secure
+    // flag cannot serve IMAP 993 and SMTP 587 at once.
+    const smtpSecure = account.secure && account.smtpPort === 465
+    const servername = tlsName(account.smtpHost)
+    const transport = nodemailer.createTransport({
+      host: target.address,
+      port: account.smtpPort,
+      secure: smtpSecure,
+      requireTLS: !smtpSecure,
+      servername,
+      tls: { ...(servername ? { servername } : {}), ...(tlsOptions.ca === undefined ? {} : { ca: tlsOptions.ca }) },
+      auth: { user: account.username, pass: account.authCode },
+      name: 'zing.local',
+      connectionTimeout: TIMEOUT_MS,
+      greetingTimeout: TIMEOUT_MS,
+      socketTimeout: 60_000,
+    })
+    try {
+      await transport.sendMail({ from: account.email, to: message.to, subject: message.subject, text: message.text })
+      return
+    } catch (error) {
+      const failure = smtpFailure(error)
+      if (failure.category === 'token_invalid') throw failure
+      last = failure
+    } finally {
+      transport.close()
+    }
   }
-  return new ConnectorError('upstream_error', text.split('\n').at(-1)?.slice(0, 200) ?? 'IMAP 报错')
-}
-
-function smtpError(reply: string): ConnectorError {
-  if (/^5/.test(reply)) {
-    if (/auth|credential|535|534/i.test(reply)) return new ConnectorError('token_invalid', `发信认证失败：${reply.slice(0, 120)}`)
-    return new ConnectorError('upstream_error', `发信被拒：${reply.slice(0, 120)}`)
-  }
-  return new ConnectorError('connect_failed', `SMTP 出错：${reply.slice(0, 120)}`)
-}
-
-function mimeSubject(subject: string): string {
-  if (/^[\x20-\x7e]*$/.test(subject)) return subject
-  return `=?UTF-8?B?${Buffer.from(subject, 'utf8').toString('base64')}?=`
+  throw last ?? new ConnectorError('connect_failed', `连不上邮件服务器 ${account.smtpHost}`)
 }

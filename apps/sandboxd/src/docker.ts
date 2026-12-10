@@ -15,16 +15,13 @@ export interface CreateSpec {
   cpu: number
   memoryMb: number
   mounts: MountView[]
-  /** Host staging dir bound at /slot; the claim re-points its symlinks per task. */
   slot?: string
-  /** Loopback port mapping for the preview server (8080). */
   publishPreview: boolean
 }
 
 export interface CreatedContainer {
   id: string
   name: string
-  /** Container IP on the internal sandbox network; ports are not published. */
   host: string
   previewPort: number | null
   cdpPort: number | null
@@ -132,8 +129,6 @@ export class DockerBox {
     const cache = path.join(this.#cfg.storageRoot, 'cache')
     const env = path.join(cache, 'envs', spec.userId)
     const site = path.join(env, 'lib', 'python3.11', 'site-packages')
-    // P0: the host-side install broker is paused until its argument surface is
-    // tightened; the cache dirs stay ready for the next version.
     const broker = new InstallBroker(this.#cfg)
     await broker.prepare()
     await mkdir(site, { recursive: true, mode: 0o777 })
@@ -289,7 +284,6 @@ export class DockerBox {
     try {
       await this.#docker.getContainer(id).remove({ force: true })
     } catch {
-      // Already gone.
     }
   }
 

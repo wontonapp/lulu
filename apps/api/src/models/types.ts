@@ -9,12 +9,14 @@ export class ModelError extends Error {
   }
 }
 
+/** A provider as the settings page sees it: a preset one has no address of its own. */
 export interface ProviderView {
   id: string
   name: string
+  preset?: string
   baseUrl: string
+  zone: string
   hint: string
-  createdAt: number
   models: ModelLimitView[]
 }
 
@@ -24,13 +26,14 @@ export interface ModelLimitView {
   maxOutput: number
 }
 
-export interface ProviderRow {
+export interface PresetView {
   id: string
-  user_id: string
   name: string
-  base_url: string
-  created_at: number
-  updated_at: number
+  note?: string
+  kind: string
+  added: boolean
+  zones: { id: string; name: string }[]
+  defaultZone: string
 }
 
 export function classifyModelError(status: number | undefined, message: string): ModelErrorCategory {

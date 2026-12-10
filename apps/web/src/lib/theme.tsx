@@ -1,7 +1,8 @@
 import { setVariant } from 'kubai-icons-react'
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 
 import { useMediaQuery } from '@/hooks/use-media'
+import { initMotion } from '@/lib/motion'
 
 export type ThemeChoice = 'light' | 'dark' | 'system'
 
@@ -24,11 +25,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const prefersDark = useMediaQuery('(prefers-color-scheme: dark)')
   const resolved = theme === 'system' ? (prefersDark ? 'dark' : 'light') : theme
 
+  // Same job as the theme class: put the root attribute in place before the first paint.
+  useLayoutEffect(initMotion, [])
+
   useEffect(() => {
     const root = document.documentElement
     root.classList.toggle('dark', resolved === 'dark')
     root.style.colorScheme = resolved
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', resolved === 'dark' ? '#15171a' : '#f5f6f8')
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', resolved === 'dark' ? '#0d0e11' : '#ffffff')
     // Kubai layered icons: the saturated variant stays legible on both grounds;
     // soft loses contrast against the dark cards.
     setVariant(root, 'color')

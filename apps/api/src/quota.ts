@@ -13,7 +13,6 @@ const PERIOD_LABEL: Record<QuotaPeriod, string> = { hour: '小时', day: '天', 
 
 export interface UsageLimit {
   scope: QuotaScopeKind
-  /** Stored key: all, friends, groups, friend:<name> or group:<name>. */
   key: string
   name: string
   points: number
@@ -22,7 +21,6 @@ export interface UsageLimit {
   line: number
 }
 
-/** The chat turn being answered; named and per-kind rules match it. */
 export interface QuotaChat {
   kind: 'friend' | 'group'
   id: string
@@ -30,7 +28,6 @@ export interface QuotaChat {
 }
 
 export interface QuotaCheck {
-  /** Any of the counted calls fell back to a character estimate. */
   estimated: boolean
   rule: UsageLimit
   limit: number
@@ -39,7 +36,6 @@ export interface QuotaCheck {
   resetsAt: number
 }
 
-/** A sum of model tokens: `input` already contains `cachedInput`. */
 export interface TokenUsage {
   input: number
   cachedInput: number
@@ -96,7 +92,6 @@ function zonedTime(input: { year: number; month: number; day: number; hour: numb
   return guess
 }
 
-/** Natural local hour/day/week (weeks start Monday), returned as [start, end). */
 export function quotaWindow(period: QuotaPeriod, now: number, timeZone: string): { start: number; end: number } {
   const local = zoneParts(now, timeZone)
   if (period === 'hour') {
@@ -189,7 +184,6 @@ export function presetText(preset: { total: number; friend: number }): string {
 
 const SCOPE_START = /^(全部|所有好友|所有群|好友|群)\s*:/
 
-/** Replace the day segment of one 好友/群 line, keeping the prefix and other periods. */
 export function writeDayRule(text: string, kind: '好友' | '群', name: string, points: number | null): string {
   const scope = `${kind}: ${name}`
   const norm = (part: string) => part.trim().replace(/\s+/g, ' ')
@@ -259,7 +253,6 @@ export class QuotaService {
     return rule.scope === chat.kind && (rule.name === chat.name || rule.name === chat.id)
   }
 
-  /** Chat caps count that one chat; kind caps count every chat of that kind. */
   #used(userId: string, rule: UsageLimit, start: number, end: number, chat?: QuotaChat): number {
     if (rule.scope === 'all') return this.pointsOf(this.#usage.sumAll(userId, start, end))
     if (!chat) return 0
@@ -302,14 +295,26 @@ export class QuotaService {
     }
     const rank = (check: QuotaCheck): number => check.rule.scope === 'all' ? 2 : check.rule.key === `${chat?.kind}:${chat?.name}` ? 0 : 1
     all.sort((a, b) => rank(a) - rank(b))
-    return { paused: all.filter((check) => check.rule.action === 'pause'), reminded: all.filter((check) => check.rule.action === 'remind'), all }
+    const near: QuotaCheck[] = []
+    const points = this.points(estimateTokens)
+    for (const rule of this.rules(userId)) {
+      if (!this.#applies(rule, chat)) continue
+      const check = this.#check(userId, rule, timeZone, now, chat)
+      if (check.used + points > check.limit) continue
+      if (check.used === 0 || check.used + points < Math.ceil(check.limit * 0.8)) continue
+      near.push({ ...check, rule: { ...rule, key: `${rule.key}@80`, action: 'remind' } })
+    }
+    if (chat?.kind === 'group' && chat.id !== '') {
+      const check = this.defaultGroup(userId, { kind: 'group', id: chat.id, name: chat.name }, timeZone, now)
+      if (check.used > 0 && check.used + points <= check.limit && check.used + points >= Math.ceil(check.limit * 0.8)) near.push({ ...check, rule: { ...check.rule, key: `${check.rule.key}@80`, action: 'remind' } })
+    }
+    return { paused: all.filter((check) => check.rule.action === 'pause'), reminded: [...near, ...all.filter((check) => check.rule.action === 'remind')], all }
   }
 
   state(userId: string, rule: UsageLimit, timeZone: string, now = Date.now(), chat?: QuotaChat): QuotaCheck {
     return this.#check(userId, rule, timeZone, now, chat)
   }
 
-  /** The implicit daily cap for a group when the called owner configured none. */
   defaultGroup(userId: string, chat: { kind: 'group'; id: string; name: string }, timeZone: string, now = Date.now()): QuotaCheck {
     const rule: UsageLimit = { scope: 'group', key: `group:${chat.id}`, name: chat.name, points: this.defaultGroupPoints, period: 'day', action: 'pause', line: 0 }
     return this.#check(userId, rule, timeZone, now, chat)

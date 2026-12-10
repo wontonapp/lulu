@@ -38,23 +38,63 @@ export function tooFrequent(cron: string, timezone: string, minMinutes: number, 
 export class Scheduler {
   readonly #deps: { config: ApiConfig; db: Db; tasks: TaskManager; notifier: Notifier; paths: Paths }
   readonly #wake = new DueTimer(() => {
-    void this.tick().finally(() => this.#arm())
+    this.#inFlight = this.tick().finally(() => this.#arm())
   }, 1_000)
   readonly #firing = new Set<string>()
+  #running: Promise<void> | undefined
+  #catchUp: Promise<void> | undefined
+  #inFlight: Promise<void> = Promise.resolve()
+  #again = false
+  #stopping = false
 
   constructor(deps: { config: ApiConfig; db: Db; tasks: TaskManager; notifier: Notifier; paths: Paths }) {
     this.#deps = deps
   }
 
-  start(): void {
-    if (this.#wake.armed) return
-    void this.catchUp()
-      .catch(() => undefined)
-      .finally(() => this.#arm())
+  /** A live schedule must keep the clock running even on a quiet box. */
+  hasActiveSchedules(): boolean {
+    if (!this.#deps.db.open) return false
+    return this.#deps.db.raw.prepare("SELECT 1 FROM schedules WHERE status = 'active' LIMIT 1").get() !== undefined
   }
 
-  stop(): void {
+  /** Anything written in the last day means the box is not a cold demo. */
+  hasRecentActivity(hours = 24): boolean {
+    if (!this.#deps.db.open) return false
+    const cutoff = Date.now() - hours * 60 * 60_000
+    return (
+      this.#deps.db.raw
+        .prepare(
+          `SELECT 1 FROM tasks WHERE created_at > ? OR updated_at > ?
+           UNION ALL SELECT 1 FROM messages WHERE created_at > ?
+           UNION ALL SELECT 1 FROM schedules WHERE created_at > ? LIMIT 1`,
+        )
+        .get(cutoff, cutoff, cutoff, cutoff) !== undefined
+    )
+  }
+
+  start(): void {
+    this.#stopping = false
+    this.#arm()
+    if (this.#wake.armed && this.#catchUp !== undefined) return
+    this.#catchUp = this.catchUp()
+      .catch(() => undefined)
+      .finally(() => {
+        this.#catchUp = undefined
+        this.#arm()
+      })
+  }
+
+  /** Cancel the timer and wait for a firing tick, so the DB can close after. */
+  async stop(): Promise<void> {
+    this.#stopping = true
     this.#wake.cancel()
+    await this.#inFlight.catch(() => undefined)
+  }
+
+  /** Waits for an in-flight tick so the caller may close the database. */
+  async stopAndDrain(): Promise<void> {
+    await this.stop()
+    await Promise.all([this.#running, this.#catchUp])
   }
 
   /** A pending wake-up exists (tests and the admin view use this). */
@@ -64,13 +104,17 @@ export class Scheduler {
 
   /** A schedule was created, changed or fired: move the wake-up. */
   wake(): void {
+    if (this.#stopping) {
+      this.start()
+      return
+    }
     this.#arm()
   }
 
   /** Next due instant among active schedules; no schedules means no timer. */
   #arm(): void {
-    // A tick's finally can land after the app closed the database.
-    if (!this.#deps.db.open) return
+    // A tick's finally must not re-arm after shutdown.
+    if (this.#stopping) return
     let soonest = Number.POSITIVE_INFINITY
     for (const row of this.#deps.db.activeSchedules()) {
       const at = row.next_run_at
@@ -101,12 +145,25 @@ export class Scheduler {
   }
 
   async tick(): Promise<void> {
-    const now = Date.now()
-    for (const row of this.#deps.db.dueSchedules(now)) {
-      const scheduledFor = row.next_run_at ?? now
-      await this.#fire(row, scheduledFor)
+    this.#again = true
+    if (this.#running) return this.#running
+    this.#running = this.#drainTicks().finally(() => {
+      this.#running = undefined
+    })
+    return this.#running
+  }
+
+  /** One loop even when callers tick concurrently; a wake during a run queues another pass. */
+  async #drainTicks(): Promise<void> {
+    while (this.#again && !this.#stopping) {
+      this.#again = false
+      const now = Date.now()
+      for (const row of this.#deps.db.dueSchedules(now)) {
+        const scheduledFor = row.next_run_at ?? now
+        await this.#fire(row, scheduledFor)
+      }
     }
-    this.#arm()
+    if (!this.#stopping) this.#arm()
   }
 
   #next(row: ScheduleRow, after: number): number | null {
@@ -130,12 +187,14 @@ export class Scheduler {
       const limit = this.#deps.config.maxScheduleRunsPerDay
       const startedToday = this.#deps.db.scheduleRunsToday(row.user_id, dayStart.getTime())
       // Claim the slot before creating the task so a slow create never double-fires.
-      this.#deps.db.updateSchedule(row.id, { nextRunAt: null, lastRunAt: Date.now() })
+      const scheduledForValue = row.next_run_at ?? scheduledFor
+      if (!this.#deps.db.claimScheduleSlot(row.id, scheduledForValue, Date.now())) return
       if (startedToday >= limit) {
-        const reason = `今天由定时任务触发的任务已有 ${startedToday} 个（上限 ${limit} 个），这次先跳过；手动“立即跑”不受影响。`
+        const reason = `今天由定时触发的对话已有 ${startedToday} 个（上限 ${limit} 个），这次先跳过；手动“立即跑”不受影响。`
         this.#deps.db.addScheduleRun({ id: runId, scheduleId: row.id, scheduledFor, status: 'skipped', trigger: 'schedule', error: reason })
         this.#deps.notifier.notifyScheduleSkipped(row, reason)
-        this.#deps.db.updateSchedule(row.id, { nextRunAt: this.#next(row, Math.max(scheduledFor, Date.now())) })
+        if (row.once === 1) this.#deps.db.updateSchedule(row.id, { status: 'paused', nextRunAt: null })
+        else this.#deps.db.updateSchedule(row.id, { nextRunAt: this.#next(row, Math.max(scheduledFor, Date.now())) })
         return
       }
       const inherit = await this.#inherit(row)
@@ -148,7 +207,8 @@ export class Scheduler {
       this.#deps.tasks.onSettled(task.id, (settled) => {
         this.#deps.notifier.notifyScheduledTask(settled, row.id, row.title)
       })
-      this.#deps.db.updateSchedule(row.id, { nextRunAt: this.#next(row, Math.max(scheduledFor, Date.now())) })
+      if (row.once === 1) this.#deps.db.updateSchedule(row.id, { status: 'paused', nextRunAt: null })
+      else this.#deps.db.updateSchedule(row.id, { nextRunAt: this.#next(row, Math.max(scheduledFor, Date.now())) })
     } catch (error) {
       this.#deps.db.addScheduleRun({
         id: runId,
@@ -158,7 +218,8 @@ export class Scheduler {
         trigger: 'schedule',
         error: error instanceof Error ? error.message : String(error),
       })
-      this.#deps.db.updateSchedule(row.id, { nextRunAt: this.#next(row, Date.now()) })
+      if (row.once === 1) this.#deps.db.updateSchedule(row.id, { status: 'paused', nextRunAt: null })
+      else this.#deps.db.updateSchedule(row.id, { nextRunAt: this.#next(row, Date.now()) })
     } finally {
       this.#firing.delete(row.id)
     }
@@ -166,7 +227,7 @@ export class Scheduler {
 
   /** "立即跑一次" — does not move the regular slot. */
   async runNow(row: ScheduleRow): Promise<{ taskId: string }> {
-    if (this.#firing.has(row.id)) throw new Error('这次定时任务正在启动')
+    if (this.#firing.has(row.id)) throw new Error('这次定时正在启动')
     const user = this.#deps.db.user(row.user_id)
     if (!user || user.disabled === 1) throw new Error('账号不存在或已停用')
     this.#firing.add(row.id)

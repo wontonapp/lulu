@@ -1,28 +1,27 @@
 import type { ToolCallMessagePartProps } from '@assistant-ui/react'
-import { ChevronRight, ExternalLink } from '@/components/icons'
-import { useState } from 'react'
+import { ChevronRight, Copy, ExternalLink } from '@/components/icons'
+import { useRef, useState, type ReactNode } from 'react'
+import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { copyText } from '@/lib/clipboard'
 import { describeCategory } from '@/lib/errors'
 import { describeTool, stringifyResult, toolLabel } from '@/lib/tools'
 import { cn } from '@/lib/utils'
 
 import { useTaskContext } from './task-context'
+import { useThreadScrollAnchor } from './use-scroll-follow'
 
-function seconds(from: string, to: string | undefined): string {
-  if (!to) return ''
-  const ms = Date.parse(to) - Date.parse(from)
-  if (!Number.isFinite(ms) || ms < 0) return ''
-  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`
-}
-
-function Block({ title, children, tone }: { title: string; children: string; tone?: 'error' }) {
+function Block({ title, children, tone, action }: { title: string; children: string; tone?: 'error'; action?: ReactNode }) {
   if (!children.trim()) return null
   return (
     <div className="space-y-1">
-      <div className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{title}</div>
+      <div className="flex min-h-7 items-center justify-between gap-2">
+        <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{title}</span>
+        {action}
+      </div>
       <pre
         className={cn(
           'scrollbar-thin max-h-64 overflow-auto rounded-md bg-muted/70 p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all',
@@ -36,10 +35,19 @@ function Block({ title, children, tone }: { title: string; children: string; ton
 }
 
 function argsText(name: string, args: Record<string, unknown>): string {
-  if (name === 'shell.run' && typeof args.command === 'string') return args.command
-  if (name === 'python.run' && typeof args.code === 'string') return args.code
-  if (name === 'file.write' && typeof args.content === 'string') return `${String(args.path)}\n\n${args.content}`
+  if (name === 'shell_run' && typeof args.command === 'string') return args.command
+  if (name === 'python_run' && typeof args.code === 'string') return args.code
+  if (name === 'file_write' && typeof args.content === 'string') return `${String(args.path)}\n\n${args.content}`
   return stringifyResult(args)
+}
+
+/** What a step is worth copying: the command it ran, else the address or path it touched. */
+function copyable(args: Record<string, unknown>): { text: string; label: string } | null {
+  for (const [key, label] of [['command', '复制命令'], ['url', '复制链接'], ['path', '复制路径']] as const) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim() !== '') return { text: value, label }
+  }
+  return null
 }
 
 /** One tool call with its own expander; used both standalone and inside a group. */
@@ -57,6 +65,8 @@ export function ToolRow({
   fallbackError?: boolean
 }) {
   const { view, openSurface, replaying } = useTaskContext()
+  const preserveAnchor = useThreadScrollAnchor()
+  const buttonRef = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const tool = view.tools[callId]
   const args = (tool?.args ?? fallbackArgs ?? {}) as Record<string, unknown>
@@ -67,14 +77,15 @@ export function ToolRow({
   const stalled = lost && ['done', 'failed', 'interrupted', 'cancelled'].includes(view.status ?? '')
   const { icon: Icon, verb, target } = toolLabel({ name, args, done: done || lost })
   const surface = describeTool(name, args).surface
-  const took = tool ? seconds(tool.ts, tool.doneTs) : ''
+  const copy = copyable(args)
   const failure = failed ? describeCategory(tool?.category, tool?.error) : null
 
   return (
     <div className="my-0.5">
       <button
+        ref={buttonRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => preserveAnchor(buttonRef.current, () => setOpen((v) => !v))}
         aria-expanded={open}
         className={cn(
           'group flex w-full max-w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[13px] text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground',
@@ -90,24 +101,36 @@ export function ToolRow({
         {tool?.executor === 'local' && (
           <Tooltip>
             <TooltipTrigger asChild>
-              <span className="shrink-0 rounded border border-warn/40 px-1 text-[10px] text-warn">本机</span>
+              <span className="shrink-0 rounded border border-warn/40 px-1 text-[10px] text-warn">未隔离</span>
             </TooltipTrigger>
-            <TooltipContent>执行环境当时连不上，这一步直接在服务器上运行，没有沙箱隔离</TooltipContent>
+            <TooltipContent>独立运行环境当时连不上，这一步直接在服务器上运行，未做隔离</TooltipContent>
           </Tooltip>
         )}
         {stalled ? (
           <span className="shrink-0 text-xs text-warn">超时</span>
         ) : lost ? (
-          <span className="shrink-0 text-xs text-muted-foreground/80">结果没有记录</span>
+          <span className="shrink-0 text-xs text-muted-foreground">结果没有记录</span>
         ) : null}
-        <span className="ml-auto flex shrink-0 items-center gap-1 pl-2 font-mono text-[11px] opacity-70">
-          {took}
-          <ChevronRight className={cn('size-3.5 transition-transform', open && 'rotate-90')} />
-        </span>
+        <ChevronRight className={cn('ml-auto size-3.5 shrink-0 opacity-70 transition-transform', open && 'rotate-90')} />
       </button>
       {open && (
         <div className="mt-1 mb-2 ml-7 space-y-2.5 border-l pl-3">
-          <Block title={name === 'shell.run' ? '命令' : name === 'python.run' ? '代码' : '参数'}>{argsText(name, args)}</Block>
+          <Block
+            title={name === 'python_run' ? '代码' : '内容'}
+            action={copy && (
+              <button
+                type="button"
+                aria-label={copy.label}
+                title={copy.label}
+                className="tap relative grid size-7 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+                onClick={() => void copyText(copy.text).then(() => toast.success('已复制'), () => toast.error('复制不了，手动选一下'))}
+              >
+                <Copy className="size-3.5" />
+              </button>
+            )}
+          >
+            {argsText(name, args)}
+          </Block>
           {tool?.output && <Block title="输出">{tool.output.slice(-6000)}</Block>}
           {failure ? (
             <div className="space-y-1">
@@ -120,8 +143,8 @@ export function ToolRow({
             done && <Block title="结果">{stringifyResult(tool?.result ?? fallbackResult).slice(0, 8000)}</Block>
           )}
           {!done && !lost && !tool?.output && <p className="text-xs text-muted-foreground">还在运行…</p>}
-          {stalled && <p className="text-xs text-warn">这次调用卡住了，任务已经停下；点继续会换个做法接着做。</p>}
-          {lost && !stalled && <p className="text-xs text-muted-foreground">任务已经结束，但这次调用的结果没有记录下来。</p>}
+          {stalled && <p className="text-xs text-warn">这一步卡住了，已经先停下；点继续会换个做法接着做。</p>}
+          {lost && !stalled && <p className="text-xs text-muted-foreground">这次对话已经结束，但这一步的结果没有记录下来。</p>}
           {surface && (
             <Button variant="ghost" size="sm" className="-ml-2 h-7 text-xs" onClick={() => openSurface(surface)}>
               <ExternalLink /> 在电脑里看

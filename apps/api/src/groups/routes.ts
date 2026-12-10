@@ -1,13 +1,16 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
 
 import type { SessionUser, Accounts } from '../auth.js'
-import { HttpError } from '../tasks.js'
+import { authGuards } from '../route-auth.js'
+import { HttpError, parseUploads } from '../tasks.js'
 import type { Groups } from './service.js'
 
 export interface GroupRouteOptions {
   groups: Groups
   auth: Accounts
   resolveUser: (request: FastifyRequest) => SessionUser | null
+  changed: (groupId: string) => void
+  faceChanged: (code: string) => void
 }
 
 const id = (value: unknown): string => {
@@ -17,11 +20,7 @@ const id = (value: unknown): string => {
 }
 
 export const groupRoutes: FastifyPluginAsync<GroupRouteOptions> = async (app, options) => {
-  const user = (request: FastifyRequest): SessionUser => {
-    const found = options.resolveUser(request)
-    if (!found) throw new HttpError(401, 'unauthorized', '登录后才能用')
-    return found
-  }
+  const { user } = authGuards(options.resolveUser)
 
   app.get('/groups', async (request) => {
     const me = user(request)
@@ -39,7 +38,9 @@ export const groupRoutes: FastifyPluginAsync<GroupRouteOptions> = async (app, op
 
   app.post<{ Body: { code?: unknown } }>('/groups/face', async (request) => {
     const me = user(request)
-    return options.groups.faceInput(me, request.body?.code)
+    const view = options.groups.faceInput(me, request.body?.code)
+    options.faceChanged(view.code)
+    return view
   })
 
   app.get<{ Params: { code: string } }>('/groups/face/:code', async (request) => {
@@ -49,13 +50,23 @@ export const groupRoutes: FastifyPluginAsync<GroupRouteOptions> = async (app, op
 
   app.post<{ Params: { code: string } }>('/groups/face/:code/enter', async (request) => {
     const me = user(request)
-    return options.groups.faceEnter(me, request.params.code)
+    const code = request.params.code.trim()
+    const result = options.groups.faceEnter(me, code)
+    options.faceChanged(code)
+    options.changed(result.groupId)
+    return result
   })
 
-  app.get<{ Params: { id: string }; Querystring: { since?: string; peek?: string } }>('/groups/:id', async (request) => {
+  app.get<{ Params: { id: string } }>('/groups/:id', async (request) => {
     const me = user(request)
-    const since = Number(request.query.since)
-    return { group: options.groups.view(me.id, request.params.id, Number.isFinite(since) && since > 0 ? since : undefined, request.query.peek === '1') }
+    return { group: options.groups.view(me.id, request.params.id) }
+  })
+
+  app.post<{ Params: { id: string }; Body: { seq?: unknown } }>('/groups/:id/read', async (request) => {
+    const me = user(request)
+    const seq = Number(request.body?.seq)
+    if (!Number.isFinite(seq) || seq < 0) throw new HttpError(400, 'invalid_input', 'seq must be a non-negative number')
+    return options.groups.confirm(me.id, request.params.id, Math.floor(seq))
   })
 
   app.get<{ Params: { id: string }; Querystring: { before?: string; limit?: string } }>('/groups/:id/messages', async (request) => {
@@ -97,6 +108,12 @@ export const groupRoutes: FastifyPluginAsync<GroupRouteOptions> = async (app, op
     return options.groups.removeMember(me, request.params.id, request.params.userId)
   })
 
+  app.put<{ Params: { id: string }; Body: { trusted?: unknown } }>('/groups/:id/trust', async (request) => {
+    const me = user(request)
+    if (typeof request.body?.trusted !== 'boolean') throw new HttpError(400, 'invalid_input', 'trusted must be boolean')
+    return options.groups.setTrusted(me.id, request.params.id, request.body.trusted)
+  })
+
   app.post<{ Params: { id: string }; Body: { muted?: unknown } }>('/groups/:id/mute', async (request) => {
     const me = user(request)
     if (typeof request.body?.muted !== 'boolean') throw new HttpError(400, 'invalid_input', 'muted must be boolean')
@@ -119,10 +136,8 @@ export const groupRoutes: FastifyPluginAsync<GroupRouteOptions> = async (app, op
   app.post<{ Params: { id: string }; Body: { text?: unknown; attachments?: unknown; clientId?: unknown; typing?: unknown } }>('/groups/:id/messages', async (request, reply) => {
     const me = user(request)
     const text = typeof request.body?.text === 'string' ? request.body.text : ''
-    const attachments = Array.isArray(request.body?.attachments)
-      ? request.body.attachments.filter((item): item is string => typeof item === 'string').slice(0, 10)
-      : undefined
-    const clientId = typeof request.body?.clientId === 'string' ? request.body.clientId.slice(0, 64) : undefined
+    const attachments = parseUploads(request.body?.attachments)?.slice(0, 10)
+    const clientId = typeof request.body?.clientId === 'string' && request.body.clientId.trim() !== '' ? request.body.clientId.trim().slice(0, 64) : undefined
     const typing = typeof request.body?.typing === 'boolean' ? request.body.typing : undefined
     const result = await options.groups.send(me, request.params.id, text, attachments, clientId, typing)
     return reply.code(202).send(result)

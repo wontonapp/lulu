@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react'
 
 import { api } from '@/lib/api'
+import { useCacheVerified } from '@/lib/query-cache'
 
 const EVERY_MS = 2_000
 
@@ -15,14 +16,18 @@ export interface TypingReporter {
 }
 
 export function useTyping(taskId: string | null | undefined): TypingReporter {
+  const verified = useCacheVerified()
   const sentAt = useRef(0)
   const last = useRef<boolean | null>(null)
   const typedAt = useRef(0)
   const timer = useRef<number | undefined>(undefined)
+  const hasText = useRef(false)
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
-  const report = useCallback((hasText: boolean): void => {
-    if (hasText) typedAt.current = Date.now()
+  const report = useCallback((value: boolean): void => {
+    if (!verified) return
+    hasText.current = value
+    if (value) typedAt.current = Date.now()
     if (!taskId) return
     const send = (value: boolean): void => {
       if (value && last.current === true) return
@@ -30,7 +35,7 @@ export function useTyping(taskId: string | null | undefined): TypingReporter {
       sentAt.current = Date.now()
       void api(`/api/tasks/${encodeURIComponent(taskId)}/typing`, { method: 'POST', body: { hasText: value } }).catch(() => undefined)
     }
-    if (!hasText) {
+    if (!value) {
       window.clearTimeout(timer.current)
       timer.current = undefined
       send(false)
@@ -43,8 +48,9 @@ export function useTyping(taskId: string | null | undefined): TypingReporter {
     if (timer.current !== undefined) return
     timer.current = window.setTimeout(() => {
       timer.current = undefined
-      send(true)
+      // The box may have emptied since this was scheduled.
+      if (hasText.current) send(true)
     }, EVERY_MS - (Date.now() - sentAt.current))
-  }, [taskId])
+  }, [taskId, verified])
   return Object.assign(report, { recent: () => Date.now() - typedAt.current < 1_500 })
 }

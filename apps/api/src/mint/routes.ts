@@ -1,8 +1,9 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
+import { z } from 'zod'
 
 import type { SessionUser } from '../auth.js'
+import { authGuards } from '../route-auth.js'
 import { HttpError } from '../tasks.js'
-import { acceptBounty, cancelBounty, createBounty, deliverBounty, listBounties, takeBounty } from './bounties.js'
 import { abandonOrder, confirmOrder, continueDraft, getOrder, listOrders, openOrder, recheckDraft, updateSignature } from './orders.js'
 import { petsOf, potionsOf, viewPet, viewPotion } from './pets.js'
 import { startDraft, startDrink } from './start-generation.js'
@@ -13,6 +14,7 @@ import type { Activities } from '../activity/service.js'
 import type { Defaults } from '../gen/defaults.js'
 import type { Mint } from './service.js'
 import type { Analytics } from '../analytics/service.js'
+import { ACTION_TAG } from '../site-actions/openapi.js'
 
 export interface MintRouteOptions {
   mint: Mint
@@ -24,20 +26,13 @@ export interface MintRouteOptions {
   notify: () => void
 }
 
+const item = z.object({ id: z.string().min(1) })
+const action = (summary: string, cost: number, params: z.ZodTypeAny, body?: z.ZodTypeAny, role?: 'admin') => ({ schema: { tags: [ACTION_TAG], summary, 'x-cost-credits': cost, ...(role ? { 'x-role': role } : {}), params, ...(body ? { body } : {}) } })
+
 export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, options) => {
   const { mint } = options
 
-  const user = (request: FastifyRequest): SessionUser => {
-    const found = options.resolveUser(request)
-    if (!found) throw new HttpError(401, 'unauthorized', '登录后才能用')
-    return found
-  }
-  const member = user
-  const admin = (request: FastifyRequest): SessionUser => {
-    const found = member(request)
-    if (found.role !== 'admin') throw new HttpError(403, 'forbidden', '管理员才行')
-    return found
-  }
+  const { user, member, admin } = authGuards(options.resolveUser)
 
   app.get<{ Querystring: { kind?: string } }>('/mint/shop', async (request) => {
     await options.defaults.ensure()
@@ -54,41 +49,47 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
     return { item }
   })
 
-  app.post<{ Params: { id: string }; Body: { authorPrice?: unknown; price?: unknown } }>('/mint/items/:id/list', async (request) => {
+  app.post<{ Params: { id: string }; Body: { authorPrice?: unknown; price?: unknown } }>('/mint/items/:id/list', action('把设计作品上架，可写单价', 0, item, z.object({ authorPrice: z.number().int().nonnegative() })), async (request) => {
     const me = member(request)
-    return { item: listItem(mint, me.id, request.params.id, request.body?.authorPrice ?? request.body?.price) }
+    return { item: listItem(mint, me.id, request.params.id, request.body?.authorPrice) }
   })
 
-  app.post<{ Params: { id: string } }>('/mint/items/:id/delist', async (request) => {
+  app.post<{ Params: { id: string } }>('/mint/items/:id/delist', action('把设计作品下架', 0, item), async (request) => {
     const me = member(request)
     return { item: delistItem(mint, me.id, request.params.id) }
   })
 
-  app.post<{ Params: { id: string }; Body: { recipient?: unknown; expectedPrice?: unknown } }>('/mint/items/:id/buy', async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { recipient?: unknown; expectedPrice?: unknown } }>('/mint/items/:id/buy', action('按售价加平台费买一份作品，可直接送人', 0, item, z.object({ recipient: z.string().optional(), expectedPrice: z.number().int().nonnegative().optional() }).nullish()), async (request, reply) => {
     const me = member(request)
     await options.defaults.ensure()
     const result = buyItem(mint, me.id, request.params.id, request.body?.recipient, request.body?.expectedPrice)
     return reply.code(201).send(result)
   })
 
-  app.post<{ Params: { id: string }; Body: { to?: unknown; mode?: unknown; price?: unknown } }>('/mint/items/:id/operator', async (request) => {
+  app.post<{ Params: { id: string }; Body: { to?: unknown; mode?: unknown; price?: unknown } }>('/mint/items/:id/operator', action('把作品剩余份数转给别人：白送扣 1 点，转卖对方付费', 0, item, z.discriminatedUnion('mode', [
+    z.object({ to: z.string().min(1), mode: z.literal('gift') }),
+    z.object({ to: z.string().min(1), mode: z.literal('sale'), price: z.number().int().positive() }),
+  ])), async (request) => {
     const me = member(request)
     return transferOperator(mint, me.id, request.params.id, request.body ?? {})
   })
 
-  app.post<{ Params: { id: string } }>('/mint/items/:id/freeze', async (request) => {
+  app.post<{ Params: { id: string } }>('/mint/items/:id/freeze', action('冻结作品，暂停交易（管理员）', 0, item, undefined, 'admin'), async (request) => {
     const me = admin(request)
     return freezeItem(mint, me.id, request.params.id)
   })
 
-  app.post<{ Params: { id: string } }>('/mint/items/:id/unfreeze', async (request) => {
+  app.post<{ Params: { id: string } }>('/mint/items/:id/unfreeze', action('解冻作品，恢复交易（管理员）', 0, item, undefined, 'admin'), async (request) => {
     admin(request)
     return { item: unfreezeItem(mint, request.params.id) }
   })
 
   // orders ---------------------------------------------------------------
 
-  app.post<{ Body: Record<string, unknown> }>('/mint/orders', async (request, reply) => {
+  app.post<{ Body: Record<string, unknown> }>('/mint/orders', action('下一笔设计单：角色先扣 20 点，药水先扣 10 点', 20, z.object({}), z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('character'), request: z.record(z.string(), z.unknown()).optional(), slots: z.array(z.string()).optional(), photo: z.unknown().optional() }),
+  z.object({ kind: z.literal('transform'), basePetId: z.string().min(1), request: z.record(z.string(), z.unknown()).optional(), slots: z.array(z.string()).optional(), photo: z.unknown().optional() }),
+])), async (request, reply) => {
     const me = member(request)
     options.activities.onAccess(me.id)
     const order = await openOrder(mint, me.id, request.body ?? {})
@@ -109,7 +110,11 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
 
   app.post<{ Params: { id: string } }>('/mint/orders/:id/drafts', async (request, reply) => {
     const me = member(request)
-    return reply.code(202).send(await startDraft(mint, me.id, request.params.id))
+    try {
+      return reply.code(202).send(await startDraft(mint, me.id, request.params.id))
+    } finally {
+      options.notify()
+    }
   })
 
   app.post<{ Params: { id: string; draftId: string } }>('/mint/orders/:id/drafts/:draftId/recheck', async (request) => {
@@ -126,7 +131,7 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
     return { order }
   })
 
-  app.post<{ Params: { id: string }; Body: { draftId?: unknown; name?: unknown } }>('/mint/orders/:id/confirm', async (request) => {
+  app.post<{ Params: { id: string }; Body: { draftId?: unknown; name?: unknown } }>('/mint/orders/:id/confirm', action('确认一版草稿，开始生成并扣点', 0, item, z.object({ draftId: z.string().min(1), name: z.string().trim().min(1).max(20) })), async (request) => {
     const me = member(request)
     const result = await confirmOrder(mint, me.id, request.params.id, request.body?.draftId, request.body?.name)
     options.notify()
@@ -140,7 +145,7 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
     return { order }
   })
 
-  app.post<{ Params: { id: string } }>('/mint/orders/:id/abandon', async (request) => {
+  app.post<{ Params: { id: string } }>('/mint/orders/:id/abandon', action('放弃设计单，退回先扣的点数', 0, item), async (request) => {
     const me = member(request)
     const result = { order: abandonOrder(mint, me.id, request.params.id) }
     options.notify()
@@ -160,19 +165,22 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
     const limit = Math.min(Math.max(Number(request.query.limit ?? 50) || 50, 1), 200)
     const cursor = request.query.cursor === undefined ? undefined : Number(request.query.cursor)
     if (cursor !== undefined && !Number.isInteger(cursor)) throw new HttpError(400, 'invalid_input', 'cursor 不对')
-    const rows = mint.credits.entries(me.id, limit, cursor)
-    const self = `user:${me.id}`
+    const page = mint.credits.businessEntries(me.id, limit, cursor)
     return {
-      entries: rows.map((row) => ({
+      entries: page.entries.map((row) => ({
         seq: row.seq,
-        txId: row.tx_id,
-        account: row.account_id === self ? 'tradable' : 'bound',
-        amount: row.delta,
+        txId: row.txId,
+        amount: row.amount,
+        account: row.account,
+        boundAmount: row.boundAmount,
+        tradableAmount: row.tradableAmount,
         reason: row.reason,
+        business: row.business,
+        status: row.status,
         ref: row.ref,
-        createdAt: new Date(row.created_at).toISOString(),
+        createdAt: row.createdAt,
       })),
-      nextCursor: rows.length === limit ? rows[rows.length - 1]!.seq : null,
+      nextCursor: page.nextCursor,
     }
   })
 
@@ -242,48 +250,6 @@ export const mintRoutes: FastifyPluginAsync<MintRouteOptions> = async (app, opti
     return { item: getItem(mint.db, item.id) }
   })
 
-
-  // bounties -------------------------------------------------------------
-
-  app.get<{ Querystring: { status?: string; mine?: string } }>('/mint/bounties', async (request) => {
-    const me = user(request)
-    const mine = request.query.mine ?? 'all'
-    if (!['poster', 'taker', 'all'].includes(mine)) throw new HttpError(400, 'invalid_input', 'mine 只能是 poster、taker 或 all')
-    return { bounties: listBounties(mint, request.query.status ?? 'open', me.id, mine as 'poster' | 'taker' | 'all') }
-  })
-
-  app.post<{ Body: { title?: unknown; credits?: unknown } }>('/mint/bounties', async (request, reply) => {
-    const me = member(request)
-    const bounty = createBounty(mint, me.id, request.body?.title, request.body?.credits)
-    options.analytics.track(me, 'bounty.created', {})
-    return reply.code(201).send({ bounty })
-  })
-
-  app.post<{ Params: { id: string } }>('/mint/bounties/:id/take', async (request) => {
-    const me = member(request)
-    const bounty = takeBounty(mint, me.id, request.params.id)
-    options.analytics.track(me, 'bounty.taken', {})
-    return { bounty }
-  })
-
-  app.post<{ Params: { id: string }; Body: { deliverableRef?: unknown } }>('/mint/bounties/:id/deliver', async (request) => {
-    const me = member(request)
-    const bounty = deliverBounty(mint, me.id, request.params.id, request.body?.deliverableRef)
-    options.analytics.track(me, 'bounty.delivered', {})
-    return { bounty }
-  })
-
-  app.post<{ Params: { id: string } }>('/mint/bounties/:id/accept', async (request) => {
-    const me = member(request)
-    const bounty = acceptBounty(mint, me.id, request.params.id)
-    options.analytics.track(me, 'bounty.accepted', {})
-    return { bounty }
-  })
-
-  app.post<{ Params: { id: string } }>('/mint/bounties/:id/cancel', async (request) => {
-    const me = member(request)
-    return { bounty: cancelBounty(mint, me.id, request.params.id) }
-  })
 
   // ledger ---------------------------------------------------------------
 

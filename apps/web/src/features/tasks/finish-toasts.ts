@@ -26,8 +26,10 @@ export function useBackgroundTaskToasts(tasks: Task[] | undefined, activeId: str
       const was = before.get(task.id)
       if (!was || was === task.status || task.id === activeId || !WORKING.has(was)) continue
       const action = { label: '查看', onClick: () => open(task.id) }
-      if (task.status === 'done') toast.success('任务完成了', { description: short(task), action })
-      else if (task.status === 'failed') toast.error('任务没做成', { description: short(task), action })
+      const error = typeof task.error === 'object' && task.error !== null ? task.error : null
+      if (task.status === 'done') toast.success('做好了', { description: short(task), action })
+      else if (task.status === 'failed' && error?.category === 'step_limit') toast('步数用完，先停下了', { description: short(task), action })
+      else if (task.status === 'failed') toast.error('没做成', { description: short(task), action })
       else if (task.status === 'waiting_user') toast('噜噜在等你回答', { description: short(task), action })
     }
   }, [tasks, activeId, open])

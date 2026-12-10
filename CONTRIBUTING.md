@@ -32,3 +32,5 @@ npm test
 ```
 
 `npm run check` 只做类型检查，`npm test` 跑各工作区的测试。两边都要过。
+
+测试会调系统工具：ffmpeg/ffprobe、poppler-utils（pdfinfo/pdftotext/pdftoppm）、sqlite3 和 Noto CJK 字体。Debian/Ubuntu 上装 `ffmpeg poppler-utils sqlite3 fonts-noto-cjk`；缺了不是断言失败，是整组起不来。

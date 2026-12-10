@@ -62,7 +62,7 @@ describe('fetch error mapping', () => {
   })
 })
 
-describe('web.fetch behaviour', () => {
+describe('web_fetch behaviour', () => {
   const ctx = {
     config: { fetchAllowedNets: [], fetchTimeoutMs: 5_000, fetchMaxBytes: 65_536 },
     signal: new AbortController().signal,

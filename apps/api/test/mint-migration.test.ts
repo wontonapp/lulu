@@ -111,6 +111,8 @@ describe('generation schema migration', () => {
     const attempts = raw.prepare("PRAGMA table_info('mint_attempts')").all() as unknown as { name: string }[]
     expect(files.some((col) => col.name === 'pet_id')).toBe(true)
     expect(attempts.some((col) => col.name === 'planned')).toBe(true)
+    expect(attempts.some((col) => col.name === 'charged_bound')).toBe(true)
+    expect(attempts.some((col) => col.name === 'charged_tradable')).toBe(true)
     const index = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'gen_files_pet'").get()
     expect(index).toBeTruthy()
     raw.close()

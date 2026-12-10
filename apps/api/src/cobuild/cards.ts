@@ -104,6 +104,7 @@ export function propose(db: Db, buildId: string, userId: string, input: Record<s
   const title = text(input.title, MAX_TITLE)
   const goal = text(input.goal, MAX_TEXT)
   const acceptance = text(input.acceptance, MAX_TEXT)
+  if (input.size !== undefined && input.size !== 'S' && input.size !== 'M') throw new HttpError(400, 'invalid_input', 'size 只有 S 或 M')
   const size = input.size === 'M' ? 'M' : 'S'
   const points = type === 'trial' ? 0 : size === 'M' ? 2 : 1
   const id = randomUUID()
@@ -114,7 +115,7 @@ export function propose(db: Db, buildId: string, userId: string, input: Record<s
   if (bumped.changes === 0) throw new HttpError(429, 'daily_cap', `今天提的卡到上限了（${maxPerDay} 张）`)
   db.raw
     .prepare('INSERT INTO cobuild_cards (id, build_id, proposer_id, type, needs_vote, needs_dep, title, goal, acceptance, paths, size, core, points, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(id, buildId, userId, type, input.needsVote === true ? 1 : 0, input.needsDep === true ? 1 : 0, title, goal, acceptance, JSON.stringify(paths), size, input.core === true && type !== 'trial' ? 1 : 0, points, Date.now())
+    .run(id, buildId, userId, type, 0, input.needsDep === true ? 1 : 0, title, goal, acceptance, JSON.stringify(paths), size, 0, points, Date.now())
   return board(db, buildId).find((card) => card.id === id)!
 }
 

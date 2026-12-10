@@ -38,6 +38,9 @@ export interface SandboxdConfig {
   instance: string
   networkSubnet: string
   networkGateway: string
+  connectorNetwork: string
+  connectorSubnet: string
+  connectorGateway: string
   /** LAN address of this box; the self-check hostnames embed it. */
   hostIp: string
   dnsServers: string[]
@@ -70,10 +73,13 @@ export function loadConfig(): SandboxdConfig {
   const storageRoot = path.resolve(str('STORAGE_ROOT', path.join(process.cwd(), '.data/storage')))
   const keyFile = str('SANDBOXD_KEY_FILE', path.join(path.dirname(storageRoot), 'sandboxd.key'))
   const network = str('SANDBOX_NETWORK', 'demo-atelier-sandbox-internal')
+  const key = readFileSync(keyFile, 'utf8').trim()
+  // An empty or tiny key file would otherwise let every request through.
+  if (key.length < 16) throw new Error(`sandboxd key in ${keyFile} is empty or shorter than 16 characters`)
   return {
     host: str('SANDBOXD_HOST', '127.0.0.1'),
     port: int('SANDBOXD_PORT', 3022, 1, 65_535),
-    key: readFileSync(keyFile, 'utf8').trim(),
+    key,
     image: str('SANDBOX_IMAGE', 'demo-atelier-sandbox:dev'),
     sandboxUid: int('SANDBOX_UID', 10_001, 1_000, 2_147_483_647),
     storageRoot,
@@ -84,6 +90,9 @@ export function loadConfig(): SandboxdConfig {
     instance: str('SANDBOX_INSTANCE', network.replace(/^demo-atelier-sandbox-/, '')),
     networkSubnet: str('SANDBOX_NETWORK_SUBNET', '172.30.0.0/24'),
     networkGateway: str('SANDBOX_NETWORK_GATEWAY', '172.30.0.1'),
+    connectorNetwork: str('CONNECTOR_NETWORK', 'demo-atelier-connector-internal'),
+    connectorSubnet: str('CONNECTOR_NETWORK_SUBNET', '10.202.0.0/24'),
+    connectorGateway: str('CONNECTOR_NETWORK_GATEWAY', '10.202.0.1'),
     hostIp: str('ATELIER_HOST_IP', '192.0.2.10'),
     // Public resolvers on purpose when the local file has no list.
     dnsServers: csv('SANDBOX_DNS', ['1.1.1.1', '223.5.5.5']),
@@ -106,7 +115,7 @@ export function loadConfig(): SandboxdConfig {
     l0NetworkAllow: csv('L0_NETWORK_ALLOW', []),
     searxngUrl: str('SEARXNG_URL', 'http://127.0.0.1:3023'),
     httpProxy: str('SANDBOX_HTTP_PROXY', 'http://172.30.0.2:3128'),
-    connectorProxy: str('SANDBOX_CONNECTOR_PROXY', 'http://172.30.0.2:3129'),
+    connectorProxy: str('SANDBOX_CONNECTOR_PROXY', 'http://10.202.0.2:3129'),
     egressAclDir: path.resolve(str('EGRESS_ACL_DIR', path.join(process.cwd(), 'data/egress/connector-acl'))),
     egressContainer: str('EGRESS_CONTAINER', 'demo-atelier-egress'),
     sweep: str('SANDBOX_SWEEP', '1') !== '0',

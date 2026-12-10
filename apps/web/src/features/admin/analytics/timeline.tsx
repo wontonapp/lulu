@@ -30,9 +30,9 @@ export function AnalyticsTimeline() {
           <ul className="max-w-sm divide-y rounded-lg border bg-card">
             {hits.map((user) => (
               <li key={user.id}>
-                <button type="button" className="flex w-full items-baseline justify-between px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => setPicked({ id: user.id, name: user.displayName || user.username })}>
-                  <span>{user.displayName || user.username}</span>
-                  <span className="font-mono text-xs text-muted-foreground">{user.username}</span>
+                <button type="button" className="flex w-full items-baseline justify-between gap-3 px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => setPicked({ id: user.id, name: user.displayName || user.username })}>
+                  <span className="min-w-0">{user.displayName || user.username}</span>
+                  <span className="max-w-[50%] min-w-0 truncate font-mono text-xs text-muted-foreground">{user.username}</span>
                 </button>
               </li>
             ))}

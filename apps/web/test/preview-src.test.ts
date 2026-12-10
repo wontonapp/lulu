@@ -19,9 +19,9 @@ describe('previewSrc', () => {
 
   it('uses the preview name over TLS on the atelier.test names', () => {
     const on = at(new URL('https://z.atelier.test/'))
-    expect(on('http://192.0.2.10:3020/p/t1/a.html?exp=1&sig=x')).toBe('https://page.atelier.test/p/t1/a.html?exp=1&sig=x')
-    expect(on('https://page.atelier.test/p/t1/a.html?exp=1&sig=x')).toBe('https://page.atelier.test/p/t1/a.html?exp=1&sig=x')
-    expect(at(new URL('https://lan.zing.atelier.test/'))('/p/t1/a.html?exp=1&sig=x')).toBe('https://page.atelier.test/p/t1/a.html?exp=1&sig=x')
+    expect(on('http://192.0.2.10:3020/p/t1/a.html?exp=1&sig=x')).toBe('https://page.atelier.test:8889/p/t1/a.html?exp=1&sig=x')
+    expect(on('https://page.atelier.test:8889/p/t1/a.html?exp=1&sig=x')).toBe('https://page.atelier.test:8889/p/t1/a.html?exp=1&sig=x')
+    expect(at(new URL('https://lan.zing.atelier.test/'))('/p/t1/a.html?exp=1&sig=x')).toBe('https://page.atelier.test:8889/p/t1/a.html?exp=1&sig=x')
   })
 
   it('keeps the TLS preview port when the app was opened by IP', () => {
@@ -37,6 +37,15 @@ describe('previewSrc', () => {
   it('moves the funnel app to its page node', () => {
     expect(at(funnelUrl)('/p/t1/a.html?exp=1&sig=x')).toBe(`${funnel.preview}/p/t1/a.html?exp=1&sig=x`)
     expect(at(funnelUrl, false)('/p/t1/a.html?exp=1&sig=x')).toBe(`${funnel.preview}/p/t1/a.html?exp=1&sig=x`)
+  })
+
+  it('keeps a 443 preview exact when the app is on a non-443 port', () => {
+    const here = new URL('https://port.atelier.test:8888/')
+    const list = {
+      parents: [...sources.parents, { parent: 'https://port.atelier.test:8888', preview: 'https://port.atelier.test', public: true }],
+      patterns: sources.patterns,
+    }
+    expect(previewSrc('/p/t1/a.html?exp=1&sig=x', null, here, true, list)).toBe('https://port.atelier.test/p/t1/a.html?exp=1&sig=x')
   })
 
   it('drops the public preview name in local-only builds', () => {

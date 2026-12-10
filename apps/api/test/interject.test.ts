@@ -10,6 +10,7 @@ const state = { calls: 0, take: false, release: [] as (() => void)[], pending: [
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async ({ hooks }: { hooks: { setFinished(summary: string): void; takePending(): Promise<unknown[]> } }) => {
     state.calls += 1
@@ -105,5 +106,7 @@ describe('a message that lands while the runner ends', () => {
     const body = JSON.stringify(state.pending)
     expect(body).toContain('uploads/pack.zip')
     expect(body).toContain('看图')
+    expect(body).not.toContain('<G-')
+    expect(body).not.toContain('别人')
   })
 })
