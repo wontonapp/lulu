@@ -1,6 +1,11 @@
 import { flushSync } from 'react-dom'
+import { useNavigate } from 'react-router'
+import { toast } from 'sonner'
 
 import { api } from '@/lib/api'
+import { describeError } from '@/lib/errors'
+
+import { useCreateSideChat } from './data'
 
 interface CreatedChat {
   chat: { id: string }
@@ -24,15 +29,21 @@ export function pendingSideChat(): Promise<string> | null {
   return pending?.promise ?? null
 }
 
+/** The id once the server answered, while its page is still arriving. */
+export function pendingSideChatId(): string | null {
+  return pending?.id ?? null
+}
+
 /** The real page is up; from now on sends use its own id. */
 export function clearSideChat(id: string): void {
   if (pending?.id === id) pending = null
 }
 
 export function startSideChat(navigate: (to: string, options?: { replace?: boolean }) => void, create?: () => Promise<string>): Promise<string> {
-  // The new page restores this draft key on mount; drop the old one first.
+  // The new page restores this draft key on mount; drop every account's old one.
   try {
-    sessionStorage.removeItem('atelier.draft.new')
+    const names = Array.from({ length: sessionStorage.length }, (_, index) => sessionStorage.key(index))
+    for (const name of names) if (name?.startsWith('atelier.draft.') && name.endsWith('.new')) sessionStorage.removeItem(name)
   } catch {
     // Storage off: the composer state alone carries what was typed.
   }
@@ -55,4 +66,19 @@ export function startSideChat(navigate: (to: string, options?: { replace?: boole
     pending = entry
   }
   return pending.promise
+}
+
+/** "New task" wherever it is offered: a side chat, opened at once; a failure says so where it was asked for. */
+export function useNewTask(): { start: () => void; pending: boolean } {
+  const create = useCreateSideChat()
+  const navigate = useNavigate()
+  return {
+    pending: create.isPending,
+    start: () => {
+      startSideChat(navigate, async () => (await create.mutateAsync()).chat.id).catch((failure: unknown) => {
+        const copy = describeError(failure)
+        toast.error(copy.title, { description: copy.hint })
+      })
+    },
+  }
 }

@@ -1,4 +1,4 @@
-import { Ban, MessageCircle, MoreHorizontal, Star, Trash, UserPlus } from '@/components/icons'
+import { Ban, MessageCircle, MoreHorizontal, ShieldCheck, Star, Trash, UserPlus } from '@/components/icons'
 import { useNavigate } from 'react-router'
 import { toast } from 'sonner'
 
@@ -8,16 +8,17 @@ import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import type { FriendCard } from '@cellar/shared'
 
-import { useBlockUser, useFriendRequest, useOpenDm, useRemoveFriend, useUnblockUser } from './data'
+import { useBlockUser, useFriendRequest, useOpenDm, useRemoveFriend, useTrustFriend, useUnblockUser } from './data'
 
 /** The public card, also used from search results before friendship exists. */
-export function CardDialog({ card, status, starred, open, onOpenChange }: { card: FriendCard | null; status: string | null; starred: boolean; open: boolean; onOpenChange: (open: boolean) => void }) {
+export function CardDialog({ card, status, starred, trusted, open, onOpenChange }: { card: FriendCard | null; status: string | null; starred: boolean; trusted: boolean; open: boolean; onOpenChange: (open: boolean) => void }) {
   const navigate = useNavigate()
   const request = useFriendRequest()
   const openDm = useOpenDm()
   const block = useBlockUser()
   const unblock = useUnblockUser()
   const remove = useRemoveFriend()
+  const trust = useTrustFriend()
   if (!card) return null
 
   const message = async (): Promise<void> => {
@@ -42,9 +43,14 @@ export function CardDialog({ card, status, starred, open, onOpenChange }: { card
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {status === 'accepted' && (
-                <DropdownMenuItem onSelect={() => remove.mutate(card.userId, { onSuccess: () => { toast.success('已删好友'); onOpenChange(false) } })}>
-                  <Trash /> 删好友
-                </DropdownMenuItem>
+                <>
+                  <DropdownMenuItem onSelect={() => trust.mutate({ userId: card.userId, trusted: !trusted })}>
+                    <ShieldCheck /> {trusted ? '取消信任' : '信任这个好友'}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => remove.mutate(card.userId, { onSuccess: () => { toast.success('已删好友'); onOpenChange(false) } })}>
+                    <Trash /> 删好友
+                  </DropdownMenuItem>
+                </>
               )}
               <DropdownMenuItem onSelect={() => void block.mutateAsync(card.userId).then(() => { toast.success('已拉黑'); onOpenChange(false) })}>
                 <Ban /> 拉黑
@@ -52,11 +58,11 @@ export function CardDialog({ card, status, starred, open, onOpenChange }: { card
             </DropdownMenuContent>
           </DropdownMenu>
         )}
-        <div className="flex flex-col items-center gap-2 pt-2 text-center">
+        <div className="flex w-full min-w-0 flex-col items-center gap-2 pt-2 text-center">
           <AgentAvatar src={card.image} name={card.name} className="size-16" />
-          <DialogTitle>{card.name}</DialogTitle>
+          <DialogTitle className="max-w-full">{card.name}</DialogTitle>
           <p className="-mt-1 text-xs text-muted-foreground">@{card.username}</p>
-          <p className="text-sm">{card.description}</p>
+          <p className="max-w-full text-sm">{card.description}</p>
           <div className="flex flex-wrap justify-center gap-1.5 pt-1">
             {card.skills.map((skill) => (
               <span key={skill.id} className="rounded bg-muted px-1.5 py-[3px] text-[11px] leading-none text-muted-foreground" title={skill.description}>
@@ -68,7 +74,7 @@ export function CardDialog({ card, status, starred, open, onOpenChange }: { card
         <div className="flex flex-wrap justify-center gap-2 pt-2">
           {status === 'accepted' && (
             <Button size="sm" className="gap-1.5" onClick={() => void message()} disabled={openDm.isPending}>
-              <MessageCircle /> 发私聊
+              <MessageCircle /> 发消息
             </Button>
           )}
           {status === null && (
@@ -80,7 +86,7 @@ export function CardDialog({ card, status, starred, open, onOpenChange }: { card
           )}
           {status === 'pending_out' && <span className="text-sm text-muted-foreground">已发请求，等对方同意</span>}
           {status === 'pending_in' && (
-            <Button size="sm" onClick={() => request.mutate(card.userId, { onSuccess: () => toast.success('已经是好友了') })}>
+            <Button size="sm" onClick={() => request.mutate(card.userId, { onSuccess: () => toast.success('已加为好友') })}>
               同意好友请求
             </Button>
           )}
@@ -91,9 +97,10 @@ export function CardDialog({ card, status, starred, open, onOpenChange }: { card
           )}
 
         </div>
-        {starred && (
-          <p className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
-            <Star className="size-3 fill-current" /> 星标好友
+        {(starred || trusted) && (
+          <p className="flex items-center justify-center gap-2 text-[11px] text-muted-foreground">
+            {starred && <span className="flex items-center gap-1"><Star className="size-3 fill-current" /> 星标好友</span>}
+            {trusted && <span className="flex items-center gap-1"><ShieldCheck className="size-3 text-emerald-600 dark:text-emerald-400" /> 已信任</span>}
           </p>
         )}
       </DialogContent>

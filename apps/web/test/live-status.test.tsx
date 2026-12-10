@@ -8,6 +8,7 @@ import { TooltipProvider } from '../src/components/ui/tooltip'
 import { ThemeProvider } from '../src/lib/theme'
 import { AgentPage } from '../src/features/agents/agent-page'
 import { WorkspacePage } from '../src/pages/workspace'
+import { setCacheOwner } from '../src/lib/query-cache'
 
 const TASK = 'task-1'
 const calls: string[] = []
@@ -35,14 +36,14 @@ function stub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     return Promise.resolve(json({ agent: { mainChatId: 'main-1', name: '三花', state: 'idle', pet: { id: 'p1', name: '三花', portrait: '/p.png', portraitSmall: '/p.png' }, activePetId: 'p1', unread: 0 }, chats: [], tasks: [] }))
   }
   if (url.endsWith('/api/agent/activity')) {
-    const steps = status === 'running' ? [{ kind: 'file', target: { kind: 'file', name: 'index.html' }, at: new Date().toISOString() }] : []
+    const steps = status === 'running' ? [{ id: 's1', title: '在写 index.html', status: 'running', kind: 'file-write', target: { kind: 'file', name: 'index.html' }, durationMs: null, error: null }] : []
     return Promise.resolve(json({ roundId: 'r1', state: status === 'running' ? 'working' : 'idle', steps, tasks: [], batch: null, quota: null, updatedAt: new Date().toISOString() }))
   }
   if (url.endsWith('/api/mint/pets')) return Promise.resolve(json({ pets: [{ id: 'p1', name: '三花', portrait: '/p.png', clips: [] }] }))
   if (url.endsWith('/api/profile')) return Promise.resolve(json({ profile: {} }))
   if (url.endsWith('/api/notifications?limit=50')) return Promise.resolve(json({ unread: 0, notifications: [] }))
-  if (url.endsWith('/api/memories')) return Promise.resolve(json({ enabled: true, memories: [] }))
-  if (url.includes('/api/tasks/') && url.includes('/history?limit')) return Promise.resolve(json({ rounds: [] }))
+  if (url.includes('/api/memories')) return Promise.resolve(json({ enabled: true, memories: [] }))
+  if (url.includes('/api/tasks/') && url.includes('/history?limit')) return Promise.resolve(json({ rounds: [], liveFrom: 0, lastSeq: 0, nextBefore: null }))
   if (url.includes('/api/tasks/') && url.includes('/events/history')) return Promise.resolve(json({ events: history.map((row) => JSON.parse(row)), lastSeq: history.length }))
   if (url.includes('/api/tasks/') && url.includes('/events?')) {
     const body = new ReadableStream<Uint8Array>({
@@ -55,7 +56,7 @@ function stub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     return Promise.resolve(new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
   }
   if (url.endsWith('/healthz')) return Promise.resolve(json({ draining: false }))
-  if (/\/api\/tasks\/(task-1|main-1)$/.test(url)) return Promise.resolve(json({ task: { id: url.split('/').at(-1), status, createdAt: new Date(updatedAt - 60_000).toISOString(), updatedAt: new Date(updatedAt).toISOString() }, canEdit: true }))
+  if (/\/api\/tasks\/(task-1|main-1)(\?|$)/.test(url) && !url.includes('/events')) return Promise.resolve(json({ task: { id: url.split('/').at(-1)?.split('?')[0], status, createdAt: new Date(updatedAt - 60_000).toISOString(), updatedAt: new Date(updatedAt).toISOString(), finishedAt: status === 'done' ? new Date(updatedAt).toISOString() : null }, canEdit: true, messages: [], liveFrom: 0, lastSeq: 0 }))
   return Promise.resolve(json({}))
 }
 
@@ -73,10 +74,11 @@ const runningEvents = (): string[] => [
   event(1, 'round.started', { taskId: TASK, roundId: 'r1' }),
   event(2, 'message.user', { taskId: TASK, messageId: 'm1', text: '做个网页' }),
   event(3, 'task.status', { taskId: TASK, status: 'running' }),
-  event(4, 'tool.call', { taskId: TASK, callId: 'c1', name: 'file.write', args: { path: 'public/index.html' } }),
+  event(4, 'tool.call', { taskId: TASK, callId: 'c1', name: 'file_write', args: { path: 'public/index.html' } }),
 ]
 
 beforeEach(() => {
+  setCacheOwner('u1')
   calls.length = 0
   status = 'running'
   updatedAt = Date.now()
@@ -156,6 +158,9 @@ const busyShown = (): boolean => document.querySelector('[data-busy="1"]') !== n
 describe('live status follows the task row, not the stream', () => {
   it('clears the activity when the task ends while the stream is down', async () => {
     mount()
+    await new Promise((r) => setTimeout(r, 1500))
+    console.log('BODY', document.body.textContent?.includes('停止'), document.body.innerHTML.includes('停止'), document.body.textContent?.slice(-200))
+    console.log('CALLS', calls.join(' | '))
     await waitFor(() => expect(stopShown()).toBe(true))
     expect(busyShown()).toBe(true)
     await waitFor(() => expect(screen.getByText(/在(写|看) index\.html/)).toBeTruthy())
@@ -192,7 +197,7 @@ describe('live status follows the task row, not the stream', () => {
       frame(5, 'task.status', { taskId: TASK, status: 'done' })
     })
     await waitFor(() => expect(screen.getByText('已完成')).toBeTruthy())
-    act(() => frame(6, 'tool.call', { taskId: TASK, callId: 'c2', name: 'file.read', args: { path: 'public/index.html' } }))
+    act(() => frame(6, 'tool.call', { taskId: TASK, callId: 'c2', name: 'file_read', args: { path: 'public/index.html' } }))
     expect(stopShown()).toBe(false)
     expect(busyShown()).toBe(false)
     expect(screen.getByText('已完成')).toBeTruthy()

@@ -19,7 +19,7 @@ import {
   userIdOf,
 } from './mint-helpers.js'
 
-vi.setConfig({ testTimeout: 90_000 })
+vi.setConfig({ testTimeout: 90_000, hookTimeout: 180_000 })
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR4nGO8IyLCQApgIkn1qIZRDUNKAwBPPQEk9Gy6AQAAAABJRU5ErkJggg==',
@@ -95,6 +95,22 @@ describe('offline gate', () => {
     expect(body.error.message).toContain('b0：拒连')
     expect(body.error.message).toContain('b1：拒连')
     expect(await balance(w.built, w.aliceId)).toBe(before)
+  })
+
+  it('probes once for callers that arrive together', async () => {
+    const w = await world(1)
+    const gate = Promise.withResolvers<void>()
+    let calls = 0
+    w.backends[0]!.probe = async () => {
+      calls += 1
+      await gate.promise
+      return { ok: true }
+    }
+    const first = w.built.genScheduler.probeNow()
+    const second = w.built.genScheduler.probeNow()
+    gate.resolve()
+    await Promise.all([first, second])
+    expect(calls).toBe(1)
   })
 
   it('lets the order through once the reconnect probe succeeds', async () => {
@@ -269,12 +285,27 @@ describe('public queue', () => {
     expect(response.headers.get('content-type')).toContain('text/event-stream')
     const reader = response.body!.getReader()
     const chunk = await reader.read()
-    controller.abort()
     const text = new TextDecoder().decode(chunk.value)
     expect(text).toContain('"type":"queue"')
     expect(text).toContain('"backends"')
     expect(text).toContain('"online":true')
-  })
+    const adminId = w.built.db.userByUsername('admin')!.id
+    w.built.db.deleteUserSessions(adminId)
+    const closed = await Promise.race([
+      (async () => {
+        for (;;) {
+          try {
+            const next = await reader.read()
+            if (next.done) return true
+          } catch {
+            return true
+          }
+        }
+      })(),
+      new Promise((resolve) => setTimeout(() => resolve(false), 60_000)),
+    ])
+    expect(closed).toBe(true)
+  }, 90_000)
 
   it('lists offline backends for everyone', async () => {
     const w = await world(1)

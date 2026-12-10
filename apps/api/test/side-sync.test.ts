@@ -18,17 +18,19 @@ const state: { reply: string; runs: Turn[]; onRun?: (taskId: string) => Promise<
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async (input: {
     taskId: string
-    systemExtra?: string
-    hooks: { assistantStart(): Promise<string>; assistantToken(text: string): Promise<void>; assistantEnd(id: string): Promise<void>; setFinished(summary: string): void; signal: AbortSignal }
+    prompt?: unknown
+    prelude?: { content: string | { type: string; text?: string }[] }[]
+    hooks: { assistantStart(): Promise<string>; assistantToken(text: string): Promise<void>; assistantEnd(id?: string): Promise<void>; setFinished(summary: string): void; signal: AbortSignal }
   }) => {
-    state.runs.push({ taskId: input.taskId, system: input.systemExtra ?? '' })
+    state.runs.push({ taskId: input.taskId, system: (input.prelude?.map((m) => (typeof m.content === 'string' ? m.content : m.content.map((p) => p.text ?? '').join(''))).join('\n') ?? '') + '\n' + (typeof input.prompt === 'string' ? input.prompt : '') })
     await state.onRun?.(input.taskId)
-    const messageId = await input.hooks.assistantStart()
+    await input.hooks.assistantStart()
     await input.hooks.assistantToken(state.reply)
-    await input.hooks.assistantEnd(messageId)
+    await input.hooks.assistantEnd()
     input.hooks.setFinished('done')
     return { status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }
   },
@@ -123,10 +125,31 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const built of apps.splice(0)) await built.app.close().catch(() => undefined)
-  await rm(dir, { recursive: true, force: true })
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
 describe('side chats and the main chat', () => {
+
+  it('names a new side chat from the first sentence', async () => {
+    const built = await harness()
+    const alice = await user(built, await admin(built), 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/agent/chats', headers: { cookie: alice } })
+    const id = created.json().chat.id as string
+    const sent = await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: '  第一句\n第二句  ' } })
+    expect(sent.statusCode, sent.body).toBe(202)
+    expect(built.db.task(id)?.title).toBe('第一句')
+  })
+
+  it('waits for real words before naming a side chat', async () => {
+    const built = await harness()
+    const alice = await user(built, await admin(built), 'alice')
+    const created = await built.app.inject({ method: 'POST', url: '/api/agent/chats', headers: { cookie: alice } })
+    const id = created.json().chat.id as string
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: '  \n  ' } })
+    expect(built.db.task(id)?.title).toBe('')
+    await built.app.inject({ method: 'POST', url: `/api/tasks/${id}/messages`, headers: { cookie: alice }, payload: { text: '后来这句' } })
+    expect(built.db.task(id)?.title).toBe('后来这句')
+  })
   it('gives the main Agent a recent side-chat directory with only the last 10, 7 days, alive and own', async () => {
     const built = await harness()
     const adminCookie = await admin(built)
@@ -134,14 +157,14 @@ describe('side chats and the main chat', () => {
     const aliceId = userId(built, 'alice')
     const main = built.db.ensureMainTask(aliceId)
 
-    const old = sideChat(built, aliceId, '八天前的旁聊', main.id, '交付了「旧网页」', Date.now() - 8 * 86_400_000)
-    const gone = sideChat(built, aliceId, '删掉的旁聊', main.id)
+    const old = sideChat(built, aliceId, '八天前的临时会话', main.id, '交付了「旧网页」', Date.now() - 8 * 86_400_000)
+    const gone = sideChat(built, aliceId, '删掉的临时会话', main.id)
     built.db.raw.prepare('UPDATE tasks SET deleted_at = ? WHERE id = ?').run(Date.now(), gone)
     const made: string[] = []
-    for (let i = 1; i <= 12; i += 1) made.push(sideChat(built, aliceId, `旁聊 ${i}`, main.id, `交付了「第${i}件」`, Date.now() - 12_000 + i))
+    for (let i = 1; i <= 12; i += 1) made.push(sideChat(built, aliceId, `临时会话 ${i}`, main.id, `交付了「第${i}件」`, Date.now() - 12_000 + i))
     await user(built, adminCookie, 'bob')
     const bobId = userId(built, 'bob')
-    const foreign = sideChat(built, bobId, '别人的旁聊', built.db.ensureMainTask(bobId).id)
+    const foreign = sideChat(built, bobId, '别人的临时会话', built.db.ensureMainTask(bobId).id)
     const card = crypto.randomUUID()
     built.db.createTask({ id: card, userId: aliceId, kind: 'task', parentId: main.id, title: '任务卡', prompt: '任务卡', status: 'done' })
 
@@ -149,7 +172,7 @@ describe('side chats and the main chat', () => {
     await waitFor(() => state.runs.length >= 1, 'main run')
     const system = state.runs[0]!.system
 
-    expect(system).toContain('旁聊目录')
+    expect(system).toContain('临时会话目录')
     for (const id of made.slice(-10)) expect(system).toContain(id)
     expect(system).not.toContain(made[0])
     expect(system).not.toContain(made[1])
@@ -158,7 +181,7 @@ describe('side chats and the main chat', () => {
     expect(system).not.toContain(foreign)
     expect(system).not.toContain(card)
     expect(system).toContain('交付了「第12件」')
-    expect(system).toContain('旁聊 12')
+    expect(system).toContain('临时会话 12')
     expect(system.length).toBeLessThan(1_200)
   })
 
@@ -180,13 +203,15 @@ describe('side chats and the main chat', () => {
     expect([201, 202]).toContain(created.statusCode)
     const sideId = created.json().task.id as string
     await waitFor(() => built.db.task(sideId)?.status === 'done', 'side done')
-    await waitFor(() => built.db.messages(main.id).some((row) => row.role === 'assistant' && row.text.includes('做好了')), 'notice')
-
-    const notice = built.db.messages(main.id).find((row) => row.role === 'assistant' && row.text.includes('做好了'))!
-    expect(notice.text).toContain('旁聊「做一张周末海报」做好了：海报网页')
-    const round = built.db.round(notice.round_id!)!
-    expect(round.ref_task_id).toBe(sideId)
-    expect(built.db.bubbles(round.id).some((bubble) => bubble.type === 'deliverable' && bubble.text === '海报网页')).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    built.notifier.flush()
+    const noticeRound = built.db.rounds(main.id).at(-1)!
+    const notice = built.db.bubbles(noticeRound.id).find((row) => row.type === 'text')!
+    expect(notice.text).toContain('海报网页')
+    expect(notice.text).not.toContain('做好了')
+    expect(noticeRound.ref_task_id).toBe(sideId)
+    expect(built.db.rounds(sideId).map((row) => row.id)).not.toContain(noticeRound.id)
+    expect(built.db.bubbles(noticeRound.id).some((bubble) => bubble.type === 'deliverable' && bubble.text === '海报网页')).toBe(true)
     // Only the side run happened; the notice did not wake the main Agent.
     expect(state.runs.map((run) => run.taskId)).toEqual([sideId])
   })
@@ -203,6 +228,27 @@ describe('side chats and the main chat', () => {
     await waitFor(() => built.db.task(sideId)?.status === 'done', 'side done')
     await new Promise((resolve) => setTimeout(resolve, 150))
     expect(built.db.messages(main.id).filter((row) => row.role === 'assistant')).toEqual([])
+  })
+
+  it('sends the last assistant line when a tool split the round', async () => {
+    const built = await harness()
+    const adminCookie = await admin(built)
+    const alice = await user(built, adminCookie, 'alice')
+    const aliceId = userId(built, 'alice')
+    const main = built.db.ensureMainTask(aliceId)
+    state.reply = '我先查一下'
+
+    const created = await built.app.inject({ method: 'POST', url: '/api/tasks', headers: { cookie: alice }, payload: { prompt: '查完再说' } })
+    const sideId = created.json().task.id as string
+    await waitFor(() => built.db.task(sideId)?.status === 'done', 'side done')
+    const first = built.db.messages(sideId).find((row) => row.role === 'assistant')!
+    built.db.addMessage({ id: 'final', taskId: sideId, role: 'assistant', text: '查到了，是这个', roundId: first.round_id!, seq: built.db.nextMessageSeq(sideId) })
+
+    const sent = await built.app.inject({ method: 'POST', url: `/api/tasks/${sideId}/to-main`, headers: { cookie: alice }, payload: { roundId: first.round_id } })
+    expect(sent.statusCode, sent.body).toBe(200)
+    const notice = built.db.messages(main.id).filter((row) => row.role === 'assistant').at(-1)!
+    expect(notice.text).toContain('查到了，是这个')
+    expect(notice.text).not.toContain('我先查一下')
   })
 
   it('sends one reply to the main chat once, truncating long text', async () => {
@@ -229,8 +275,8 @@ describe('side chats and the main chat', () => {
 
     const notices = built.db.messages(main.id).filter((row) => row.role === 'assistant')
     expect(notices).toHaveLength(1)
-    expect(notices[0]!.text).toContain('从旁聊「写长一点」带回：')
-    expect(notices[0]!.text).toContain('去旁聊看全文')
+    expect(notices[0]!.text).toContain('从任务「写长一点」带回：')
+    expect(notices[0]!.text).toContain('去任务里看全文')
     expect(notices[0]!.text.length).toBeLessThan(900)
     expect(built.db.round(round)!.sent_to_main).toBe(1)
     expect(built.db.round(notices[0]!.round_id!)!.ref_task_id).toBe(sideId)
@@ -250,6 +296,8 @@ describe('side chats and the main chat', () => {
     const firstSystem = state.runs.find((run) => run.taskId === sideId)!.system
     expect(firstSystem).toContain('主对话最近在聊')
     expect(firstSystem).toContain('在挑周末去哪家咖啡馆')
+    expect(firstSystem).toContain('对外答应')
+    expect(firstSystem).not.toContain('不替主人答应')
 
     await mainMessage(built, alice, sideId, '再改一版')
     await waitFor(() => state.runs.filter((run) => run.taskId === sideId).length === 2, 'second side run')

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -41,13 +41,11 @@ describe('office text extraction', () => {
     expect(await sniffOffice(await temp('说明.md', Buffer.from('# hi')))).toBe('unknown')
   })
 
-  it('turns a spreadsheet into readable, tab-separated rows through sandboxd', async () => {
-    const key = process.env.TEST_EXEC_KEY ?? (await readFile(path.resolve(import.meta.dirname, '../../../secrets/exec.key'), 'utf8').catch(() => '')).trim()
-    const url = process.env.TEST_EXEC_URL ?? 'http://127.0.0.1:3022'
-    if (key === '') { console.warn('office text test skipped: no exec key in this checkout'); return }
-    const up = await fetch(`${url}/healthz`, { headers: { 'x-sandbox-key': key } }).then((r) => r.ok, () => false)
-    if (!up) { console.warn('office text test skipped: sandboxd not reachable'); return }
-    const text = await officeText(path.join(import.meta.dirname, 'fixtures', 'office.xlsx'), url, key)
+  it('turns a spreadsheet into readable rows through the converter', async () => {
+    const url = process.env.TEST_OFFICE_URL ?? 'http://10.203.0.2:3000'
+    const up = await fetch(`${url}/health`).then((r) => r.ok, () => false)
+    if (!up) { console.warn('office text test skipped: gotenberg not reachable'); return }
+    const text = await officeText(path.join(import.meta.dirname, 'fixtures', 'office.xlsx'), url)
     expect(text).toContain('云雀')
     expect(text).toContain('128k')
   }, 60_000)

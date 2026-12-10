@@ -1,5 +1,7 @@
-import { Archive, ArrowLeft, Bell, BellOff, BellRing, BrainTinted, ChartBar, Check, ChevronRight, Cpu, Download, IdCard, Monitor, Plug, Smartphone, Trash, type IconComponent } from '@/components/icons'
-import { useEffect, useState, useSyncExternalStore, type ComponentType } from 'react'
+import { Archive, ArrowLeft, Bell, BellOff, BellRing, BrainTinted, ChartBar, Check, ChevronRight, Cpu, Download, IdCard, Monitor, Plug, Smartphone, type IconComponent } from '@/components/icons'
+import { PlatformIcon } from '@/components/platform-icons'
+import { Link } from 'react-router'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { COMMON_TIMEZONES, isReservedName, RESERVED_NAME_HINT } from '@cellar/shared'
 import { toast } from 'sonner'
@@ -14,18 +16,20 @@ import { Textarea } from '@/components/ui/textarea'
 import { requestNotificationPermission } from '@/features/notifications/data'
 import { disablePush, enablePush, pushSupported, usePushState } from '@/features/notifications/push'
 import { setSoundEnabled, useSoundEnabled } from '@/features/notifications/sound'
-import { api, ApiError } from '@/lib/api'
-import { directLabel, directState, enableDirect, subscribeDirect } from '@/lib/direct'
+import { api } from '@/lib/api'
+import { disableDirect, directState, enableDirect, startDirect, subscribeDirect } from '@/lib/direct'
 import { describeError } from '@/lib/errors'
 import { Spinner } from '@/components/ui/spinner'
-import { cn } from '@/lib/utils'
 import { useMe } from '@/features/auth/session'
 
 import { useShowToolDetails, setShowToolDetails } from '@/lib/display-prefs'
 import { THEME_CHOICES } from '@/features/me/account'
+import { setMotionEnabled, useReducedMotion } from '@/lib/motion'
 import { useTheme, type ThemeChoice } from '@/lib/theme'
 
-import { useProfile, useSaveProfile } from './data'
+import { useDeleteMemory, useProfile, useSaveProfile } from './data'
+import { clearHistory } from '@/features/suggest/composer/history-store'
+import type { Profile } from '@/lib/types'
 
 function errorToast(failure: unknown): void {
   const copy = describeError(failure)
@@ -41,6 +45,7 @@ export function AboutMe() {
   const [name, setName] = useState('')
   const [occupation, setOccupation] = useState('')
   const [reply, setReply] = useState('')
+  const [glossary, setGlossary] = useState('')
   const [timezone, setTimezone] = useState('default')
   const [cardIntro, setCardIntro] = useState('')
   const [humanButton, setHumanButton] = useState<'all' | 'starred' | 'off'>('all')
@@ -56,6 +61,7 @@ export function AboutMe() {
     setHumanButton(profile.data.profile.humanButton)
     setOccupation(profile.data.profile.occupation)
     setReply(profile.data.profile.reply)
+    setGlossary(profile.data.profile.voiceGlossary ?? '')
     setTimezone(profile.data.profile.timezone || 'default')
   }, [profile.data])
 
@@ -70,8 +76,8 @@ export function AboutMe() {
         await api('/api/auth/me', { method: 'PATCH', body: { displayName: displayName.trim() } })
         await client.invalidateQueries({ queryKey: ['me'] })
       }
-      await save.mutateAsync({ name, occupation, reply, timezone: timezone === 'default' ? '' : timezone, cardIntro, humanButton })
-      toast.success('已保存，新任务会按这些偏好来')
+      await save.mutateAsync({ name, occupation, reply, timezone: timezone === 'default' ? '' : timezone, cardIntro, humanButton, voiceGlossary: glossary })
+      toast.success('已保存，新对话会按这些偏好来')
     } catch (failure) {
       errorToast(failure)
     }
@@ -80,11 +86,11 @@ export function AboutMe() {
   return (
     <div className="space-y-4">
       <div className="space-y-1.5">
-        <Label htmlFor="pref-display">显示名</Label>
-        <Input id="pref-display" value={displayName} maxLength={60} onChange={(event) => setDisplayName(event.target.value)} placeholder="侧栏和同事看到的名字" />
+        <Label htmlFor="pref-display">昵称 <span className="font-normal text-muted-foreground">别人能看到</span></Label>
+        <Input id="pref-display" value={displayName} maxLength={60} onChange={(event) => setDisplayName(event.target.value)} placeholder="侧栏和别人看到的名字" />
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor="pref-name">怎么称呼你</Label>
+        <Label htmlFor="pref-name">怎么称呼你 <span className="font-normal text-muted-foreground">只有噜噜用</span></Label>
         <Input id="pref-name" value={name} maxLength={40} onChange={(event) => setName(event.target.value)} placeholder="比如：花店老板" />
       </div>
       <div className="space-y-1.5">
@@ -103,8 +109,20 @@ export function AboutMe() {
         />
       </div>
       <div className="space-y-1.5">
+        <Label htmlFor="pref-glossary">常用词</Label>
+        <Textarea
+          id="pref-glossary"
+          value={glossary}
+          maxLength={2000}
+          rows={3}
+          onChange={(event) => setGlossary(event.target.value)}
+          placeholder={'每行一个，听错的写法用等号接在后面，比如：噜噜 = 路路 露露'}
+        />
+        <p className="text-right text-xs text-muted-foreground">{(glossary ?? '').split(/\r?\n/).length}/200 行 · {[...(glossary ?? '')].length}/2000 字</p>
+      </div>
+      <div className="space-y-1.5">
         <Label htmlFor="pref-intro">名片介绍</Label>
-        <Input id="pref-intro" value={cardIntro} maxLength={120} onChange={(event) => setCardIntro(event.target.value)} placeholder="一句话，同事都能看到" />
+        <Input id="pref-intro" value={cardIntro} maxLength={120} onChange={(event) => setCardIntro(event.target.value)} placeholder="一句话，别人都能看到" />
       </div>
       <div className="space-y-1.5">
         <Label htmlFor="pref-human">谁能点「找本人聊」</Label>
@@ -145,10 +163,6 @@ export function AboutMe() {
 }
 
 export function Notifications() {
-  const me = useMe()
-  const client = useQueryClient()
-  const [webhook, setWebhook] = useState('')
-  const [saving, setSaving] = useState(false)
   const [permission, setPermission] = useState<string>('default')
   const [pushBusy, setPushBusy] = useState(false)
   const push = usePushState()
@@ -157,27 +171,8 @@ export function Notifications() {
   const supported = pushSupported()
 
   useEffect(() => {
-    setWebhook(me.data?.notifyWebhook ?? '')
     if (typeof Notification !== 'undefined') setPermission(Notification.permission)
-  }, [me.data?.notifyWebhook])
-
-  const save = async (): Promise<void> => {
-    setSaving(true)
-    try {
-      await api('/api/auth/me', { method: 'PATCH', body: { notifyWebhook: webhook.trim() } })
-      await client.invalidateQueries({ queryKey: ['me'] })
-      toast.success('已保存')
-    } catch (failure) {
-      if (failure instanceof ApiError && failure.message) {
-        toast.error(failure.message)
-      } else {
-        const copy = describeError(failure)
-        toast.error(copy.title, { description: copy.hint })
-      }
-    } finally {
-      setSaving(false)
-    }
-  }
+  }, [])
 
   const togglePush = async (enable: boolean): Promise<void> => {
     setPushBusy(true)
@@ -218,21 +213,20 @@ export function Notifications() {
             <div>
               <p className="text-sm font-medium">浏览器通知</p>
               <p className="text-xs text-muted-foreground">
-                {permission === 'granted' ? '已允许，页面在后台时弹系统通知' : permission === 'denied' ? '被浏览器拒绝，需在站点设置里打开' : '点了才申请权限'}
+                {permission === 'granted' ? '已允许，页面在后台时弹系统通知' : permission === 'denied' ? '被浏览器拒绝，需在站点设置里打开' : '打开时申请权限'}
               </p>
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={permission === 'granted' || permission === 'denied'}
-              onClick={async () => {
+            <Switch
+              checked={permission === 'granted'}
+              disabled={permission !== 'default'}
+              onCheckedChange={async (on) => {
+                if (!on) return
                 const granted = await requestNotificationPermission()
                 setPermission(granted ? 'granted' : Notification.permission)
                 if (granted) toast.success('已开启浏览器通知')
               }}
-            >
-              <BellRing /> 开启
-            </Button>
+              aria-label="浏览器通知"
+            />
           </div>
           <div className="rounded-lg border p-3">
             <div className="flex items-center justify-between gap-3">
@@ -242,40 +236,27 @@ export function Notifications() {
                   {!supported
                     ? '这个浏览器不支持推送'
                     : push.data && !push.data.reachable
-                      ? '推送服务连不上（出网代理不通），任务仍会进铃铛'
+                      ? '推送服务连不上（出网代理不通），任务做完仍会在对话上亮未读'
                       : push.data?.subscribed
                         ? '已开启'
                         : '没开'}
                 </p>
               </div>
-              {push.data?.subscribed ? (
-                <Button variant="outline" size="sm" disabled={pushBusy} onClick={() => void togglePush(false)}>
-                  <BellOff /> 关闭
-                </Button>
-              ) : (
-                <Button variant="outline" size="sm" disabled={pushBusy || !supported} onClick={() => void togglePush(true)}>
-                  {pushBusy ? <Spinner /> : <BellRing />} 开启
-                </Button>
-              )}
+              <Switch
+                checked={Boolean(push.data?.subscribed)}
+                disabled={pushBusy || !supported}
+                onCheckedChange={(on) => void togglePush(on)}
+                aria-label="关掉页面也通知"
+              />
             </div>
           </div>
         </>
       )}
-      <div className="space-y-1.5">
-        <Label htmlFor="webhook">Webhook（可选）</Label>
-        <Input
-          id="webhook"
-          value={webhook}
-          onChange={(event) => setWebhook(event.target.value)}
-          placeholder="企业微信或飞书机器人地址"
-          inputMode="url"
-        />
-      </div>
-      <div className="flex justify-end">
-        <Button onClick={() => void save()} disabled={saving}>
-          {saving && <Spinner />} 保存 Webhook
-        </Button>
-      </div>
+      <Link to="/lulu" className="flex min-h-12 items-center gap-3 rounded-lg border px-3 text-sm hover:bg-muted">
+        <span className="flex shrink-0 items-center gap-1"><PlatformIcon id="feishu" className="size-5" /><PlatformIcon id="wecom" className="size-5" /></span>
+        <span className="flex-1">推到飞书、企业微信</span>
+        <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+      </Link>
     </div>
   )
 }
@@ -284,6 +265,28 @@ export function Display() {
   const show = useShowToolDetails()
   const direct = useSyncExternalStore(subscribeDirect, directState)
   const { theme, setTheme } = useTheme()
+  const reducedMotion = useReducedMotion()
+  useEffect(() => {
+    void startDirect()
+  }, [])
+  const profile = useProfile()
+  const save = useSaveProfile()
+  const me = useMe()
+  const [clearing, setClearing] = useState(false)
+  const flag = (key: 'suggestFollowups' | 'suggestHistory' | 'suggestAutocomplete'): boolean => profile.data?.profile?.[key] !== false
+  const toggle = (key: 'suggestFollowups' | 'suggestHistory' | 'suggestAutocomplete', value: boolean): void => {
+    save.mutate({ [key]: value } as Partial<Profile>)
+  }
+  const clear = async (): Promise<void> => {
+    if (!me.data) return
+    setClearing(true)
+    try {
+      await clearHistory(me.data.id)
+      toast.success('已经清空')
+    } finally {
+      setClearing(false)
+    }
+  }
   return (
     <div className="space-y-3">
       <div className="space-y-1.5">
@@ -297,36 +300,57 @@ export function Display() {
         </ToggleGroup>
       </div>
       <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
+        <p className="text-sm font-medium">动效</p>
+        <Switch checked={!reducedMotion} onCheckedChange={setMotionEnabled} aria-label="动效" />
+      </div>
+      <div className="border-t pt-3" />
+      <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
+        <p className="text-sm font-medium">回复后的建议</p>
+        <Switch checked={flag('suggestFollowups')} onCheckedChange={(value) => toggle('suggestFollowups', value)} aria-label="回复后的建议" />
+      </div>
+      <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
+        <p className="text-sm font-medium">按我说过的话提示</p>
+        <Switch checked={flag('suggestHistory')} onCheckedChange={(value) => toggle('suggestHistory', value)} aria-label="按我说过的话提示" />
+      </div>
+      <div className="flex justify-end">
+        <Button size="sm" variant="outline" onClick={() => void clear()} disabled={clearing}>
+          {clearing && <Spinner />} 清空输入历史
+        </Button>
+      </div>
+      <div className="border-t pt-3" />
+      <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
         <div>
           <p className="text-sm font-medium">显示每一步的细节</p>
         </div>
         <Switch checked={show} onCheckedChange={setShowToolDetails} aria-label="显示每一步的细节" />
       </div>
-      {direct.status === 'denied' && (
-        <div className="rounded-lg border p-3">
-          <p className="text-sm font-medium">局域网直连被浏览器禁用</p>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            在地址栏左边的网站设置里，把“本地网络访问”改回允许再刷新；改好后这里会自动接上。现在的画面和文件走中转，慢一些但不断。
-          </p>
-          <Button size="sm" variant="outline" className="mt-2" onClick={() => void enableDirect()}>
-            已改好，重试
-          </Button>
-        </div>
-      )}
-      {(direct.status === 'off' || direct.status === 'unavailable') && (
+      {direct.status !== 'idle' && direct.status !== 'unconfigured' && (
         <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
           <div>
-            <p className="text-sm font-medium">公司内直连</p>
+            <p className="text-sm font-medium">局域网直连</p>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              {direct.status === 'off' ? '已关掉；打开后画面和文件在公司网络里会更快。' : `现在直连不可用：${direct.reason ?? '探测失败'}。`}
+              {direct.status === 'probing'
+                ? '正在检测同一网络…'
+                : direct.status === 'ready'
+                  ? '已连上，画面和文件在同一网络里走直连。'
+                  : direct.status === 'denied'
+                    ? '浏览器禁用了局域网访问。在地址栏左边的网站设置里改回允许再试。'
+                    : direct.status === 'off'
+                      ? '已关掉；打开后画面和文件在同一网络里会更快。'
+                      : direct.status === 'ask'
+                        ? '打开后画面和文件在同一网络里会更快。'
+                        : `连接检测没通过：${direct.reason ?? '对不上'}。`}
             </p>
           </div>
-          <Button size="sm" variant="outline" onClick={() => void enableDirect()}>
-            {direct.status === 'off' ? '开启' : '重试'}
-          </Button>
+          {direct.status === 'ready' ? (
+            <Button data-testid="direct-action" size="sm" variant="outline" onClick={() => disableDirect()}>关掉</Button>
+          ) : (
+            <Button data-testid="direct-action" size="sm" variant="outline" disabled={direct.status === 'probing'} onClick={() => void enableDirect()}>
+              {direct.status === 'probing' ? '检测中…' : direct.status === 'denied' ? '已改好，重试' : direct.status === 'unavailable' ? '重试' : '开启'}
+            </Button>
+          )}
         </div>
       )}
-      <p className="text-xs text-muted-foreground">{directLabel(direct)}</p>
     </div>
   )
 }
@@ -339,7 +363,6 @@ export function MyData() {
           <Download /> 导出我的数据
         </a>
       </Button>
-      <p className="text-xs text-muted-foreground">不会中断正在跑的任务；文件按原样放进压缩包。</p>
     </div>
   )
 }

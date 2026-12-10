@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Check, KeyRound, Plus, RotateCw, Trash } from '@/components/icons'
+import { useEffect, useState } from 'react'
+import { ArrowLeft, Check, KeyRound, Plus, RotateCw, Search, Trash } from '@/components/icons'
 import { Spinner } from '@/components/ui/spinner'
 import { toast } from 'sonner'
 
@@ -8,20 +8,19 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Textarea } from '@/components/ui/textarea'
 import { ApiError } from '@/lib/api'
 import { describeError } from '@/lib/errors'
-import { useMe } from '@/features/auth/session'
 
 import {
+  type PresetView,
   type ProviderView,
   useAddProvider,
-  useAllowNets,
   useChooseModel,
   useModels,
+  usePresets,
   useRemoveProvider,
-  useTestProvider,
   useSetModelLimits,
+  useTestProvider,
 } from './models-data'
 
 function errorToast(failure: unknown): void {
@@ -31,14 +30,18 @@ function errorToast(failure: unknown): void {
 
 export function Models() {
   const models = useModels()
-  const me = useMe()
   const add = useAddProvider()
   const test = useTestProvider()
   const limits = useSetModelLimits()
   const remove = useRemoveProvider()
   const choose = useChooseModel()
-  const allow = useAllowNets()
   const [adding, setAdding] = useState(false)
+  const serviceOff = models.data?.enabled === false
+  const presets = usePresets(adding && !serviceOff)
+  const [stage, setStage] = useState<'list' | 'key' | 'custom'>('list')
+  const [preset, setPreset] = useState<PresetView | null>(null)
+  const [zone, setZone] = useState('')
+  const [filter, setFilter] = useState('')
   const [name, setName] = useState('')
   const [baseUrl, setBaseUrl] = useState('')
   const [key, setKey] = useState('')
@@ -47,7 +50,7 @@ export function Models() {
   const [pickedWindow, setPickedWindow] = useState('32768')
   const [pickedOutput, setPickedOutput] = useState('4096')
   const [customModel, setCustomModel] = useState('')
-  const [nets, setNets] = useState('')
+  const [checks, setChecks] = useState<Record<string, { state: 'testing' | 'ok' | 'bad'; text?: string }>>({})
 
   const choice = models.data?.choice ?? null
 
@@ -66,13 +69,47 @@ export function Models() {
     }
   }
 
+  const check = async (provider: ProviderView) => {
+    setChecks((rows) => ({ ...rows, [provider.id]: { state: 'testing' } }))
+    try {
+      const result = await test.mutateAsync(provider.id)
+      setChecks((rows) => ({ ...rows, [provider.id]: { state: 'ok', text: `${result.models.length} 个模型` } }))
+    } catch (failure) {
+      const copy = describeError(failure)
+      setChecks((rows) => ({ ...rows, [provider.id]: { state: 'bad', text: copy.title } }))
+    }
+  }
+
+  useEffect(() => {
+    for (const provider of models.data?.providers ?? []) {
+      if (!checks[provider.id]) void check(provider)
+    }
+  }, [models.data?.providers])
+
+  const resetAdd = () => {
+    setStage('list')
+    setPreset(null)
+    setZone('')
+    setFilter('')
+    setName('')
+    setBaseUrl('')
+    setKey('')
+  }
+
+  const choosePreset = (row: PresetView) => {
+    setPreset(row)
+    setZone(row.defaultZone)
+    setKey('')
+    setStage('key')
+  }
+
   const submitAdd = async () => {
     try {
-      const result = await add.mutateAsync({ name: name.trim(), baseUrl: baseUrl.trim(), key: key.trim() })
+      const result = preset
+        ? await add.mutateAsync({ preset: preset.id, zone, key: key.trim() })
+        : await add.mutateAsync({ name: name.trim(), baseUrl: baseUrl.trim(), key: key.trim() })
       setAdding(false)
-      setName('')
-      setBaseUrl('')
-      setKey('')
+      resetAdd()
       setPicking({ provider: result.provider, models: result.models })
       setPickedModel(result.models[0]?.id ?? '')
       setPickedWindow(String(result.models[0]?.contextWindow ?? 32768))
@@ -89,6 +126,11 @@ export function Models() {
     return `${provider?.name ?? '已删的服务商'} · ${choice.model}`
   })()
 
+  const shown = (presets.data?.presets ?? []).filter((row) => {
+    const needle = filter.trim().toLowerCase()
+    return needle === '' || row.name.toLowerCase().includes(needle) || row.id.includes(needle)
+  })
+
   return (
     <div className="space-y-5">
       <div className="rounded-lg border p-3">
@@ -104,93 +146,144 @@ export function Models() {
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs font-medium text-muted-foreground">我的服务商</p>
-          <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setAdding(true)}>
-            <Plus /> 添加
-          </Button>
+          {models.data?.enabled === true && (
+            <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => { resetAdd(); setAdding(true) }}>
+              <Plus /> 添加
+            </Button>
+          )}
         </div>
-        {(models.data?.providers ?? []).length === 0 && !models.isPending && (
+        {serviceOff && <p className="text-xs text-muted-foreground">这个站点没开自备服务商，噜噜用平台模型。</p>}
+        {!serviceOff && (models.data?.providers ?? []).length === 0 && !models.isPending && (
           <p className="rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground">还没有。</p>
         )}
-        {(models.data?.providers ?? []).map((provider) => (
-          <div key={provider.id} className="flex min-w-0 items-start gap-2 rounded-lg border p-3">
-            <KeyRound className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium">{provider.name}</p>
-              <p className="break-all text-xs text-muted-foreground">{provider.baseUrl} · {provider.hint || '没有 key'}</p>
-              {choice?.providerId === provider.id && <p className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground"><Check className="size-3" /> {choice.model}</p>}
+        {(models.data?.providers ?? []).map((provider) => {
+          const result = checks[provider.id]
+          return (
+            <div key={provider.id} className="flex min-w-0 items-start gap-2 rounded-lg border p-3">
+              <KeyRound className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 items-center gap-2">
+                  <p className="truncate text-sm font-medium">{provider.name}</p>
+                  <button
+                    type="button"
+                    className={`flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs ${result?.state === 'ok' ? 'text-ok' : result?.state === 'bad' ? 'text-destructive' : 'text-muted-foreground'}`}
+                    title={result?.text}
+                    onClick={() => void check(provider)}
+                  >
+                    {result?.state === 'testing' ? <Spinner /> : result?.state === 'ok' ? <Check className="size-3" /> : <RotateCw className="size-3" />}
+                    {result?.state === 'testing' ? '测着' : result?.state === 'ok' ? '可以' : result?.state === 'bad' ? '连不上' : '测一下'}
+                  </button>
+                </div>
+                <p className="break-all text-xs text-muted-foreground">
+                  {provider.name !== provider.baseUrl ? `${provider.baseUrl} · ` : ''}{provider.hint || '未填写密钥'}
+                  {provider.zone && provider.zone !== 'public' ? ` · ${provider.zone}` : ''}
+                </p>
+                {choice?.providerId === provider.id && <p className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground"><Check className="size-3" /> {choice.model}</p>}
+              </div>
+              <div className="flex shrink-0 gap-1">
+                <Button size="sm" variant="outline" className="h-7 text-xs" disabled={test.isPending} onClick={() => void openPicker(provider)}>
+                  选模型
+                </Button>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  aria-label="删除服务商"
+                  onClick={() => remove.mutate(provider.id, { onError: errorToast, onSuccess: () => toast.success('已删除') })}
+                >
+                  <Trash />
+                </Button>
+              </div>
             </div>
-            <div className="flex shrink-0 gap-1">
-              <Button size="sm" variant="outline" className="h-7 text-xs" disabled={test.isPending} onClick={() => void openPicker(provider)}>
-                {test.isPending ? <Spinner /> : <RotateCw />} 选模型
-              </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-7"
-                aria-label="删除服务商"
-                onClick={() => remove.mutate(provider.id, { onError: errorToast, onSuccess: () => toast.success('已删除') })}
-              >
-                <Trash />
-              </Button>
-            </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
 
-      {me.data?.role === 'admin' && (
-        <div className="space-y-1.5 rounded-lg border p-3">
-          <p className="text-sm font-medium">允许内网地址（管理员）</p>
-          <Textarea
-            rows={2}
-            value={nets || (models.data?.allowNets ?? []).join('\n')}
-            onChange={(event) => setNets(event.target.value)}
-            placeholder="192.168.0.0/16、127.0.0.1/32"
-          />
-          <div className="flex items-center justify-between">
-            <p className="text-xs text-muted-foreground">默认只收公网 https；本地 Ollama 这类要放行。</p>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={allow.isPending}
-              onClick={() => allow.mutate(nets, {
-                onError: errorToast,
-                onSuccess: (result) => {
-                  setNets('')
-                  toast.success(result.bad.length > 0 ? `已保存，没认出的：${result.bad.join('、')}` : '已保存')
-                },
-              })}
-            >
-              保存
-            </Button>
-          </div>
-        </div>
-      )}
-
-      <Dialog open={adding} onOpenChange={setAdding}>
+      <Dialog open={adding} onOpenChange={(open) => { setAdding(open); if (!open) resetAdd() }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>添加服务商</DialogTitle>
-            <DialogDescription>加的时候会调一次 `/models`。</DialogDescription>
+            <DialogTitle>{stage === 'list' ? '添加服务商' : stage === 'custom' ? '自定义服务商' : preset?.name}</DialogTitle>
+            <DialogDescription>添加时会自动检查是否能连通。</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="provider-name">名字</Label>
-              <Input id="provider-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="可留空，用域名" />
+
+          {stage === 'list' && (
+            <div className="space-y-3">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="搜服务商" className="pl-8" />
+              </div>
+              <div className="-mx-1 max-h-[46vh] space-y-1 overflow-y-auto px-1">
+                {presets.isPending && <p className="p-4 text-center text-xs text-muted-foreground"><Spinner /></p>}
+                {presets.isError && <p className="p-4 text-center text-xs text-destructive">{describeError(presets.error).title}，只能用下面的自定义地址</p>}
+                {shown.map((row) => (
+                  <button key={row.id} type="button" className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted" onClick={() => choosePreset(row)}>
+                    <span className="truncate">{row.name}</span>
+                    {row.added && <span className="shrink-0 text-xs text-muted-foreground">已添加</span>}
+                  </button>
+                ))}
+                {!presets.isPending && !presets.isError && shown.length === 0 && (
+                  <p className="p-4 text-center text-xs text-muted-foreground">{filter.trim() === '' ? '还没有能加的服务商' : '没有这个服务商'}</p>
+                )}
+              </div>
+              <Button variant="outline" className="w-full" onClick={() => { setStage('custom'); setKey('') }}>
+                <Plus /> 自定义地址
+              </Button>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="provider-url">地址</Label>
-              <Input id="provider-url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" inputMode="url" />
+          )}
+
+          {stage === 'key' && preset && (
+            <div className="space-y-3">
+              {preset.zones.length > 1 && (
+                <div className="space-y-1.5">
+                  <Label>地区</Label>
+                  <Select value={zone} onValueChange={setZone}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {preset.zones.map((row) => <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <Label htmlFor="provider-key">密钥</Label>
+                <Input id="provider-key" value={key} onChange={(event) => setKey(event.target.value)} type="password" autoComplete="off" autoFocus />
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="provider-key">API key</Label>
-              <Input id="provider-key" value={key} onChange={(event) => setKey(event.target.value)} type="password" autoComplete="off" />
+          )}
+
+          {stage === 'custom' && (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="provider-url">地址</Label>
+                <Input id="provider-url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" inputMode="url" autoFocus />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="provider-name">名字</Label>
+                <Input id="provider-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="可留空，用域名" />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="provider-key">密钥</Label>
+                <Input id="provider-key" value={key} onChange={(event) => setKey(event.target.value)} type="password" autoComplete="off" />
+              </div>
             </div>
-          </div>
+          )}
+
           <DialogFooter>
-            <Button variant="outline" onClick={() => setAdding(false)}>取消</Button>
-            <Button onClick={() => void submitAdd()} disabled={add.isPending || baseUrl.trim() === '' || key.trim() === ''}>
-              {add.isPending && <Spinner />} 连接
-            </Button>
+            {stage !== 'list' && !serviceOff && (
+              <Button variant="ghost" className="mr-auto" onClick={() => { resetAdd() }}>
+                <ArrowLeft /> 返回
+              </Button>
+            )}
+            {stage === 'key' && (
+              <Button onClick={() => void submitAdd()} disabled={add.isPending || key.trim() === ''}>
+                {add.isPending && <Spinner />} 连接
+              </Button>
+            )}
+            {stage === 'custom' && (
+              <Button onClick={() => void submitAdd()} disabled={add.isPending || baseUrl.trim() === '' || key.trim() === ''}>
+                {add.isPending && <Spinner />} 连接
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -199,7 +292,6 @@ export function Models() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>选模型</DialogTitle>
-            <DialogDescription>{picking?.provider.name}</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <Select value={pickedModel} onValueChange={(value) => {
@@ -214,11 +306,11 @@ export function Models() {
             </Select>
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1.5">
-                <Label htmlFor="model-window">上下文窗口（token）</Label>
+                <Label htmlFor="model-window">单次对话记忆长度</Label>
                 <Input id="model-window" type="number" min={2000} value={pickedWindow} onChange={(event) => setPickedWindow(event.target.value)} />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="model-output">最大输出（token）</Label>
+                <Label htmlFor="model-output">单次最多回复长度</Label>
                 <Input id="model-output" type="number" min={256} value={pickedOutput} onChange={(event) => setPickedOutput(event.target.value)} />
               </div>
             </div>

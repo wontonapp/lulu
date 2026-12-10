@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 
-import { resumeDraft } from '../src/features/settings/connectors-oauth-resume'
+import { resumeDraft } from '../src/features/connect/oauth-resume'
 
 it('keeps secret fields out of the stored resume draft', () => {
   const raw = resumeDraft({ url: 'https://mcp.example/x' }, { token: 'secret', region: 'cn' }, [{ key: 'token', label: '令牌', secret: true }], 'p1')

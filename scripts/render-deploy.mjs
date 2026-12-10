@@ -20,6 +20,7 @@ const TEMPLATES = [
   'edge/locations.conf',
   'edge/preview.conf',
   'edge/direct.conf',
+  'edge/sse.conf',
   'preview-sources.json',
   'egress/squid.conf',
   'frp/frpc.toml',
@@ -28,7 +29,7 @@ const TEMPLATES = [
 ]
 // edge/preview.conf and edge/direct.conf have no tokens but still go through
 // the renderer so every runtime file comes from one place.
-const PLAIN = new Set(['edge/preview.conf', 'edge/direct.conf'])
+const PLAIN = new Set(['edge/preview.conf', 'edge/direct.conf', 'edge/sse.conf'])
 
 const TOKENS = {
   DOMAIN: 'ATELIER_DOMAIN',
@@ -41,6 +42,16 @@ const TOKENS = {
   LAN_PREVIEW_HOST: 'ATELIER_LAN_PREVIEW_HOST',
   FUNNEL_APP_HOST: 'ATELIER_FUNNEL_APP_HOST',
   FUNNEL_PREVIEW_HOST: 'ATELIER_FUNNEL_PREVIEW_HOST',
+  FRP_TLS_REMOTE_PORT: null, // optional, 8888
+  FRP_PREVIEW_REMOTE_PORT: null, // optional, 8889
+
+  APP_PUBLIC_ORIGIN: null,
+  APP_SHORT_PUBLIC_ORIGIN: null,
+  APP_SERVER_NAMES: null,
+  PREVIEW_PUBLIC_ORIGIN: null,
+  PREVIEW_SERVER_NAME: null,
+  PUBLIC_PORT_SUFFIX: null,
+  PREVIEW_PORT_SUFFIX: null,
   HOST_IP: 'ATELIER_HOST_IP',
   ROOT: null, // derived from the checkout and the mode
 }
@@ -107,6 +118,31 @@ function render(kind, template) {
   values.set('DOMAIN_PATTERN', `*.${domain}`)
   values.set('DOMAIN_SUFFIX', `.${domain}`)
   values.set('ROOT', kind === 'example' ? '%h/atelier' : ROOT.replace(os.homedir(), '%h'))
+  const port = (key, fallback) => {
+    const raw = vars.get(key) || String(fallback)
+    const value = Number(raw)
+    if (!Number.isInteger(value) || value < 1 || value > 65_535) {
+      console.error(`${envFile(mode)} 的 ${key} 不是端口：${raw}`)
+      process.exit(1)
+    }
+    return value
+  }
+  const appPort = port('ATELIER_FRP_REMOTE_PORT', 8888)
+  const previewPort = port('ATELIER_FRP_PREVIEW_REMOTE_PORT', 8889)
+  if (appPort === previewPort) {
+    console.error('主站和预览的公网端口不能相同')
+    process.exit(1)
+  }
+  const suffix = (value) => (value === 443 ? '' : `:${value}`)
+  values.set('FRP_TLS_REMOTE_PORT', String(appPort))
+  values.set('FRP_PREVIEW_REMOTE_PORT', String(previewPort))
+  values.set('PUBLIC_PORT_SUFFIX', suffix(appPort))
+  values.set('PREVIEW_PORT_SUFFIX', suffix(previewPort))
+  values.set('APP_PUBLIC_ORIGIN', `https://${values.get('APP_HOST')}${suffix(appPort)}`)
+  values.set('APP_SERVER_NAMES', [...new Set([values.get('APP_HOST'), values.get('APP_SHORT_HOST')])].join(' '))
+  values.set('APP_SHORT_PUBLIC_ORIGIN', values.get('APP_SHORT_HOST') === values.get('APP_HOST') ? 'https://short.invalid' : `https://${values.get('APP_SHORT_HOST')}${suffix(appPort)}`)
+  values.set('PREVIEW_PUBLIC_ORIGIN', `https://${values.get('PREVIEW_HOST')}${suffix(previewPort)}`)
+  values.set('PREVIEW_SERVER_NAME', values.get('PREVIEW_HOST') === values.get('APP_HOST') ? 'preview.invalid' : values.get('PREVIEW_HOST'))
 
   const text = readFileSync(path.join(ROOT, 'deploy/template', template), 'utf8')
   if (PLAIN.has(template)) return text

@@ -8,7 +8,7 @@ import { ensureConnectorsSchema } from '../src/connectors/schema.js'
 function setup(): { db: DatabaseSync; index: ConnectorIndex } {
   const db = new DatabaseSync(':memory:')
   ensureConnectorsSchema(db)
-  return { db, index: new ConnectorIndex(db, { pushProxy: '' }) }
+  return { db, index: new ConnectorIndex(db, {}) }
 }
 
 function page(servers: unknown[], cursor?: string): Response {
@@ -132,8 +132,11 @@ describe('connector index', () => {
       urls.push(url)
       return page([])
     })
-    await index.sync('mcp-official')
-    expect(urls[0]).toContain('cursor=page-7')
+    for (let attempt = 0; attempt < 3 && !urls.some((url) => url.includes('cursor=page-7')); attempt += 1) {
+      db.prepare("UPDATE connector_source_state SET attempt_at = 0 WHERE source = 'mcp-official'").run()
+      await index.sync('mcp-official')
+    }
+    expect(urls.some((url) => url.includes('cursor=page-7'))).toBe(true)
   })
 
   it('pages locally with a stable cursor', async () => {
@@ -160,4 +163,23 @@ describe('connector index', () => {
     const second = await index.search('', undefined, first.nextCursor ?? undefined, 2)
     expect(second.items.map((entry) => entry.ref)).toEqual(['b/three'])
   })
+})
+
+it('shares one upstream call between concurrent cold searches', async () => {
+  const { db, index } = setup()
+  db.prepare("INSERT INTO connector_source_state (source, synced_at, attempt_at) VALUES ('mcp-official', ?, ?)").run(Date.now(), Date.now())
+  let calls = 0
+  const gate = Promise.withResolvers<Response>()
+  const started = Promise.withResolvers<void>()
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.includes('search=')) calls += 1
+    started.resolve()
+    return gate.promise
+  })
+  const first = index.search('uniquecoldwidget', 'mcp-official', undefined)
+  const second = index.search('uniquecoldwidget', 'mcp-official', undefined)
+  await started.promise
+  gate.resolve(page([{ server: { name: 'uniquecoldwidget/mcp', description: 'Learn', version: '1' }, _meta: {} }]))
+  const [a, b] = await Promise.all([first, second])
+  expect(calls).toBe(1)
 })

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS blind_entries (
   machine_id TEXT NOT NULL REFERENCES blind_machines(id) ON DELETE CASCADE,
   item_id TEXT NOT NULL REFERENCES item_definitions(id),
   tier TEXT NOT NULL CHECK (tier IN ('common', 'rare', 'hidden')),
+  manual INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (machine_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS blind_entries_machine ON blind_entries(machine_id, tier);
@@ -231,12 +232,17 @@ export function ensureBlindSchema(raw: DatabaseSync): void {
     (SELECT MIN(rowid) FROM trades WHERE status = 'open' GROUP BY give_id)`)
   raw.exec("CREATE UNIQUE INDEX IF NOT EXISTS trades_open_give ON trades(give_id) WHERE status = 'open'")
   // Columns added with the gacha rework.
-  for (const [column, ddl] of [
-    ['category', "ALTER TABLE blind_machines ADD COLUMN category TEXT NOT NULL DEFAULT 'basic'"],
-    ['color', "ALTER TABLE blind_machines ADD COLUMN color TEXT NOT NULL DEFAULT '#d98e54'"],
+  for (const [table, columns] of [
+    ['blind_machines', [
+      ['category', "ALTER TABLE blind_machines ADD COLUMN category TEXT NOT NULL DEFAULT 'basic'"],
+      ['color', "ALTER TABLE blind_machines ADD COLUMN color TEXT NOT NULL DEFAULT '#d98e54'"],
+    ]],
+    ['blind_entries', [
+      ['manual', 'ALTER TABLE blind_entries ADD COLUMN manual INTEGER NOT NULL DEFAULT 0'],
+    ]],
   ] as const) {
-    const cols = raw.prepare("PRAGMA table_info('blind_machines')").all() as unknown as { name: string }[]
-    if (!cols.some((col) => col.name === column)) raw.exec(ddl)
+    const cols = raw.prepare(`PRAGMA table_info('${table}')`).all() as unknown as { name: string }[]
+    for (const [column, ddl] of columns) if (!cols.some((col) => col.name === column)) raw.exec(ddl)
   }
   // Removed 12-06; old databases still carry it.
   raw.exec('DROP TABLE IF EXISTS shard_entries')

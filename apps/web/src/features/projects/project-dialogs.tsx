@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { useCreateProject } from '@/features/tasks/queries'
@@ -10,6 +10,9 @@ import { describeError } from '@/lib/errors'
 import { cn } from '@/lib/utils'
 
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon, TONE_DOTS } from './project-icon'
+
+const ICON_NAME: Record<string, string> = { folder: '文件夹', briefcase: '公文包', flask: '烧瓶', pen: '笔', megaphone: '喇叭', code: '代码', chart: '图表', book: '书', rocket: '火箭', star: '星标' }
+const COLOR_NAME: Record<string, string> = { seal: '朱红', blue: '蓝色', green: '绿色', amber: '琥珀色', rose: '玫红', violet: '紫色', slate: '灰色' }
 
 export function NewProjectDialog({
   open,
@@ -64,7 +67,7 @@ export function NewProjectDialog({
                   type="button"
                   onClick={() => setIcon(key)}
                   className={cn('rounded-lg border p-1', icon === key ? 'border-primary ring-2 ring-primary/15' : 'border-transparent')}
-                  aria-label={key}
+                  aria-label={ICON_NAME[key] ?? key}
                 >
                   <ProjectIcon icon={key} color={color} />
                 </button>
@@ -80,7 +83,7 @@ export function NewProjectDialog({
                   type="button"
                   onClick={() => setColor(key)}
                   className={cn('size-5 rounded-full ring-offset-2 ring-offset-background', TONE_DOTS[key], color === key && 'ring-2 ring-foreground')}
-                  aria-label={key}
+                  aria-label={COLOR_NAME[key] ?? key}
                 />
               ))}
             </div>

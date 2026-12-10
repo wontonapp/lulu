@@ -11,6 +11,7 @@ vi.setConfig({ testTimeout: 60_000 })
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
   runTurn: async () => ({ status: 'done', hitLimit: false, usage: { inputTokens: 1, outputTokens: 1 } }),
 }))

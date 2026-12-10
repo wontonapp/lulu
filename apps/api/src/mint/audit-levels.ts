@@ -86,21 +86,24 @@ export function findingOf(detail: string): AuditFinding {
   return { code: LEGACY.find((entry) => entry.pattern.test(detail))?.code ?? 'other', severity: '', detail }
 }
 
-/** One finding becomes a report. Tail and nose only warn when designed in. */
-export function toReport(finding: AuditFinding, hasTail: boolean, hasNose = false): AuditReport {
+/** One finding becomes a report. User designs may carry a body, mouth, nose and tail. */
+export function toReport(finding: AuditFinding, hasTail: boolean, hasNose = false, allowBody = false): AuditReport {
   const known = (AUDIT_CODES as readonly string[]).includes(finding.code)
   const code = (known ? finding.code : 'other') as AuditCode
   const fallback: AuditLevel = code === 'consistency' || code === 'background' ? 'warn' : 'block'
   const severity = finding.severity === 'warn' || finding.severity === 'block' ? finding.severity : fallback
-  const level: AuditLevel = code === 'tail' ? (hasTail ? 'warn' : 'block') : code === 'nose' ? (hasNose ? 'warn' : 'block') : severity
+  const level: AuditLevel = allowBody && (code === 'mouth' || code === 'limbs' || code === 'tail' || code === 'nose')
+    ? 'warn'
+    : code === 'tail' ? (hasTail ? 'warn' : 'block') : code === 'nose' ? (hasNose ? 'warn' : 'block') : severity
   const place = placeOf(finding.detail)
   const where = place.cell !== undefined ? `第 ${place.cell} 格：` : place.angle !== undefined ? `${place.angle}：` : ''
-  const text = `${where}${code === 'tail' && !hasTail ? '多出了尾巴' : code === 'nose' && !hasNose ? '长出了鼻子' : LEVEL_TEXT[code]}`
+  const bodyText: Partial<Record<AuditCode, string>> = { mouth: '嘴部和定妆图有差异', limbs: '身体或爪子和定妆图有差异', tail: '尾巴和定妆图有差异', nose: '鼻子和定妆图有差异' }
+  const text = `${where}${allowBody && bodyText[code] ? bodyText[code] : code === 'tail' && !hasTail ? '多出了尾巴' : code === 'nose' && !hasNose ? '长出了鼻子' : LEVEL_TEXT[code]}`
   return { code, level, text, raw: finding.detail, ...place }
 }
 
-export function reportAll(findings: (AuditFinding | string)[], hasTail: boolean, hasNose = false): AuditReport[] {
-  return findings.map((finding) => toReport(typeof finding === 'string' ? findingOf(finding) : finding, hasTail, hasNose))
+export function reportAll(findings: (AuditFinding | string)[], hasTail: boolean, hasNose = false, allowBody = false): AuditReport[] {
+  return findings.map((finding) => toReport(typeof finding === 'string' ? findingOf(finding) : finding, hasTail, hasNose, allowBody))
 }
 
 export function splitReports(reports: AuditReport[]): { issues: string[]; warnings: string[]; reports: AuditReport[] } {

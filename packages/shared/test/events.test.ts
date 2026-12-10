@@ -53,6 +53,11 @@ describe('parseEvent', () => {
     })
   })
 
+  it('round-trips a status note with null detail and expiry', () => {
+    const event = createEvent('task.status_note', { taskId: 't1', agentId: 'a1', kind: 'restart', text: '继续', detail: null, expiresAt: null }, { seq: 2 })
+    expect(parseEvent(serializeEvent(event))).toEqual({ ok: true, event })
+  })
+
   it('validates a plan only with complete steps', () => {
     expect(validatePayload('plan.updated', {
       taskId: 't1',
@@ -110,10 +115,18 @@ describe('round and agent payloads', () => {
   const parse = (kind: Parameters<typeof createEvent>[0], payload: Record<string, unknown>) =>
     parseEvent(createEvent(kind, payload as never, { seq: 4 }))
 
+  const cardView = { id: 'c1', kind: 'site_action', status: 'pending', title: '存一下', body: '说明', actions: [], expiresAt: 1, createdAt: 2, decidedAt: null, result: null }
+
   it('accepts round, bubble and agent state events', () => {
     expect(parse('round.started', { taskId: 't1', roundId: 'r1' }).ok).toBe(true)
     expect(parse('round.finished', { taskId: 't1', roundId: 'r1', status: 'done', tools: 2, durationMs: 30, ok: true }).ok).toBe(true)
     expect(parse('message.bubble', { taskId: 't1', roundId: 'r1', messageId: 'm1', type: 'text', text: 'hi' }).ok).toBe(true)
+    expect(parse('message.bubble', { taskId: 't1', roundId: 'r1', messageId: 'c1', type: 'card', cardView }).ok).toBe(true)
+    expect(parse('message.bubble', { taskId: 't1', roundId: 'r1', messageId: 'c1', type: 'card' }).ok).toBe(false)
+    expect(parse('card.updated', { taskId: 't1', cardId: 'c1', card: cardView }).ok).toBe(true)
+    expect(summarizeEvent(createEvent('card.updated', { taskId: 't1', cardId: 'c1', card: cardView }, { seq: 5 }))).toBe('card c1 updated')
+    expect(parse('message.bubble.removed', { taskId: 't1', roundId: 'r1', messageId: 'm1' }).ok).toBe(true)
+    expect(summarizeEvent(createEvent('message.bubble.removed', { taskId: 't1', roundId: 'r1', messageId: 'm1' }, { seq: 6 }))).toBe('removed bubble m1')
     expect(parse('agent.state', { state: 'working', tool: 'browser', since: new Date().toISOString() }).ok).toBe(true)
     expect(parse('agent.reaction', { reaction: 'happy', since: new Date().toISOString() }).ok).toBe(true)
     expect(parse('pet.clip', { petId: 'p1', clip: 'idle', mode: 'loop', since: new Date().toISOString() }).ok).toBe(true)
@@ -123,6 +136,22 @@ describe('round and agent payloads', () => {
     expect(parse('message.bubble', { taskId: 't1', roundId: 'r1', messageId: 'm1', type: 'video' }).ok).toBe(false)
     expect(parse('agent.state', { state: 'dancing', since: new Date().toISOString() }).ok).toBe(false)
     expect(parse('round.finished', { taskId: 't1', roundId: 'r1', tools: 1, durationMs: 2 }).ok).toBe(false)
+  })
+})
+
+describe('card feed payloads', () => {
+  const parse = (payload: Record<string, unknown>) => parseEvent(createEvent('task.card', payload as never, { seq: 8 }))
+
+  it('accepts a card status and progress', () => {
+    expect(parse({ taskId: 'main', roundId: 'r1', cardId: 'c1', title: '做网页', status: 'running', done: 2, total: 3 }).ok).toBe(true)
+    expect(parse({ taskId: 'main', roundId: 'r1', cardId: 'c1', title: '做网页', status: 'done' }).ok).toBe(true)
+  })
+
+  it('rejects a foreign status or bad progress', () => {
+    expect(parse({ taskId: 'main', roundId: 'r1', cardId: 'c1', title: 'x', status: 'approved' }).ok).toBe(false)
+    expect(parse({ taskId: 'main', roundId: 'r1', cardId: 'c1', title: 'x', status: 'running', done: -1, total: 3 }).ok).toBe(false)
+    expect(parse({ taskId: 'main', roundId: 'r1', cardId: 'c1', title: 'x', status: 'running', done: 1.5, total: 3 }).ok).toBe(false)
+    expect(parse({ taskId: 'main', roundId: 'r1', title: 'x', status: 'running' }).ok).toBe(false)
   })
 })
 

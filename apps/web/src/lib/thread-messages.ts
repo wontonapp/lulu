@@ -1,7 +1,7 @@
-import { humanizePreviewLinks } from '@cellar/shared'
+import { humanizePreviewLinks, type MessageReactionView } from '@cellar/shared'
 import type { ThreadMessageLike } from '@assistant-ui/react'
 
-import type { TaskView, TurnPart } from './task-view'
+import type { DeliveryView, TaskView, TurnPart } from './task-view'
 
 type Part = Exclude<ThreadMessageLike['content'], string>[number]
 
@@ -23,6 +23,9 @@ function toPart(part: TurnPart, view: TaskView): Part {
       return { type: 'data-reasoning', data: part }
     case 'summary':
       return { type: 'data-summary', data: { ...part, text: humanizePreviewLinks(part.text) } }
+    case 'deliverable':
+      if (part.deliverable.mime.startsWith('image/')) return { type: 'data-image', data: { imageId: part.deliverable.id, prompt: '', count: 1, status: 'running', done: 1, images: [part.deliverable] } }
+      return { type: 'data-deliverable', data: part }
     case 'tool': {
       const tool = view.tools[part.callId]
       return {
@@ -38,48 +41,10 @@ function toPart(part: TurnPart, view: TaskView): Part {
   }
 }
 
-/**
- * A live turn keeps one process group: thinking and tool calls in time order.
- * Text, step headings, questions and cards still break it and render normally.
- */
-function toContent(parts: TurnPart[], view: TaskView, running: boolean): (Part | ProcessPart)[] {
-  const out: (Part | ProcessPart)[] = []
-  let run: TurnPart[] = []
-  const at = (part: TurnPart): number => ('at' in part && part.at) || Date.now()
-  const flush = (): void => {
-    if (run.length === 0) return
-    out.push({
-      type: 'data-process',
-      data: {
-        parts: run,
-        steps: run.filter((part) => part.kind === 'tool').length,
-        durationMs: Math.max(0, Date.now() - at(run[0]!)),
-        failed: 0,
-        warn: false,
-        live: running,
-      },
-    })
-    run = []
-  }
-  parts.forEach((part, index) => {
-    if (part.kind === 'tool' || part.kind === 'reasoning') {
-      run.push(part)
-      return
-    }
-    if (part.kind === 'summary' && parts.slice(index + 1).some((next) => next.kind === 'text' && next.text.trim() !== '')) {
-      run.push({ kind: 'notice', tone: 'muted', text: '完成' })
-      return
-    }
-    flush()
-    out.push(toPart(part, view))
-  })
-  flush()
-  return out
-}
-
 /** Parts that still show once a turn is over; everything else is process. */
 const RESULT_PARTS: Partial<Record<TurnPart['kind'], true>> = {
   deliverable: true,
+  image: true,
   summary: true,
   ask: true,
   preview: true,
@@ -87,11 +52,61 @@ const RESULT_PARTS: Partial<Record<TurnPart['kind'], true>> = {
   notice: true,
 }
 
+/** Parts that represent work beyond plain text or reasoning-only streaming. */
+const WORK_PARTS: Partial<Record<TurnPart['kind'], true>> = {
+  tool: true,
+  plan: true,
+  step: true,
+  sandbox: true,
+}
+
+/**
+ * A live turn keeps one main process block: thinking, plan, steps, tool calls
+ * and intermediate prose stay inside in time order; only already-produced
+ * result cards render below it. Pure-text streaming with no work stays plain.
+ */
+function liveContent(parts: TurnPart[], view: TaskView, turnId: string): (Part | ProcessPart)[] {
+  if (!parts.some((part) => WORK_PARTS[part.kind])) {
+    return parts.map((part) => toPart(part, view))
+  }
+  const hasText = parts.some((part) => part.kind === 'text' && part.text.trim() !== '')
+  const process: TurnPart[] = []
+  const tail: TurnPart[] = []
+  for (const part of parts) {
+    if (part.kind === 'text' && part.text.trim() === '') continue
+    if (part.kind === 'summary' && hasText) {
+      process.push({ kind: 'notice', tone: 'muted', text: '完成' })
+      continue
+    }
+    if (RESULT_PARTS[part.kind]) tail.push(part)
+    else process.push(part)
+  }
+  const out: (Part | ProcessPart)[] = []
+  if (process.length > 0) {
+    const tools = process.filter((part) => part.kind === 'tool')
+    const failed = tools.filter((part) => view.tools[part.callId]?.ok === false).length
+    out.push({
+      type: 'data-process',
+      data: {
+        turnId,
+        parts: process,
+        steps: tools.length,
+        failed,
+        warn: false,
+        live: true,
+      },
+    })
+  }
+  for (const part of tail) out.push(toPart(part, view))
+  return out
+}
+
 /**
  * A turn that merely hit a failed step and moved on is still a success; only a
  * turn that ended there (or a failed/stopped task) deserves the warning colour.
  */
 function endsOnFailure(parts: TurnPart[], view: TaskView, isLast: boolean): boolean {
+  if (view.failure?.category === 'step_limit') return false
   if (isLast) return ['failed', 'cancelled', 'interrupted'].includes(view.status ?? '')
   const last = parts.findLast((part) => !(part.kind === 'text' && part.text.trim() === ''))
   return last?.kind === 'error' || (last?.kind === 'notice' && last.tone === 'warn')
@@ -102,11 +117,11 @@ function endsOnFailure(parts: TurnPart[], view: TaskView, isLast: boolean): bool
  * every earlier explanation, step and tool call folds into one process block
  * above them. The last non-empty text is the answer; earlier text is process.
  */
-function finishedContent(parts: TurnPart[], view: TaskView, durationMs: number, warn: boolean): (Part | ProcessPart)[] {
+function finishedContent(parts: TurnPart[], view: TaskView, warn: boolean, turnId: string): (Part | ProcessPart)[] {
   let answerAt = parts.findLastIndex((part) => part.kind === 'text' && part.text.trim() !== '')
   const summaryAt = parts.findLastIndex((part) => part.kind === 'summary')
   const lastText = parts[answerAt]
-  // Models sometimes append a one-line "done, waiting" after task.finish; the
+  // Models sometimes append a one-line "done, waiting" after task_finish; the
   // answer they wrote before it is the one the user needs to read.
   if (summaryAt >= 0 && answerAt > summaryAt && lastText?.kind === 'text' && lastText.text.trim().length < 24) {
     for (let index = summaryAt - 1; index >= 0; index--) {
@@ -142,7 +157,7 @@ function finishedContent(parts: TurnPart[], view: TaskView, durationMs: number, 
   if (process.length > 0 && tools.length === 0 && process.every((part) => part.kind === 'reasoning')) {
     for (const part of process) out.push(toPart(part, view))
   } else if (process.length > 0) {
-    out.push({ type: 'data-process', data: { parts: process, steps: tools.length, durationMs, failed, warn } })
+    out.push({ type: 'data-process', data: { turnId, parts: process, steps: tools.length, failed, warn } })
   }
   for (const part of tail) out.push(toPart(part, view))
   return out
@@ -229,6 +244,50 @@ export function stripSourceTail(text: string): string {
   return text
 }
 
+/**
+ * Chat has no source list; a bare `[1]` there reads like a typo. Keep code
+ * spans/fences untouched and keep index syntax after ASCII identifiers or
+ * brackets (`arr[0]`, `[[1]]`); every other bare marker is dropped.
+ */
+export function stripCitations(text: string): string {
+  let out = ''
+  let index = 0
+  while (index < text.length) {
+    if (text.startsWith('```', index)) {
+      const close = text.indexOf('\n```', index + 3)
+      const lineEnd = close < 0 ? -1 : text.indexOf('\n', close + 1)
+      const stop = close < 0 ? text.length : lineEnd < 0 ? text.length : lineEnd + 1
+      out += text.slice(index, stop)
+      index = stop
+      continue
+    }
+    if (text[index] === '`') {
+      let ticks = 0
+      while (text[index + ticks] === '`') ticks += 1
+      const fence = '`'.repeat(ticks)
+      const close = text.indexOf(fence, index + ticks)
+      const lineEnd = text.indexOf('\n', index + ticks)
+      const stop = close >= 0 && (lineEnd < 0 || close < lineEnd) ? close + ticks : lineEnd < 0 ? text.length : lineEnd
+      out += text.slice(index, stop)
+      index = stop
+      continue
+    }
+    if (text[index] === '[') {
+      const marker = /^\[\d{1,2}\](?!\()/.exec(text.slice(index, index + 5))
+      const previous = out.at(-1)
+      if (marker && !(previous && /[A-Za-z0-9_\[\]]/.test(previous))) {
+        if (out.endsWith(' ')) out = out.slice(0, -1)
+        index += marker[0].length
+        if (text[index] === ' ' && (out === '' || out.endsWith('\n'))) index += 1
+        continue
+      }
+    }
+    out += text[index]
+    index += 1
+  }
+  return out.trimStart().trimEnd()
+}
+
 function host(url: string): string {
   try {
     return new URL(url).host
@@ -257,10 +316,10 @@ function citedSources(parts: TurnPart[], view: TaskView, answer: string): Answer
     if (part.kind !== 'tool') continue
     const tool = view.tools[part.callId]
     if (!tool || tool.ok !== true) continue
-    if (tool.name === 'web.search') {
+    if (tool.name === 'web_search') {
       const results = (tool.result as { results?: { title?: unknown; url?: unknown }[] } | undefined)?.results ?? []
       for (const hit of results) add(hit.url, hit.title)
-    } else if (tool.name === 'web.fetch') {
+    } else if (tool.name === 'web_fetch') {
       add(tool.args.url, undefined)
     }
   }
@@ -286,7 +345,7 @@ export function dedupePreviews(parts: TurnPart[]): TurnPart[] {
 }
 
 /** Turns become one user + one assistant message each (Manus-style blocks). */
-export function toThreadMessages(view: TaskView, running: boolean, showDetails = false, turnDurations: readonly number[] = []): ThreadMessageLike[] {
+export function toThreadMessages(view: TaskView, running: boolean, showDetails = false, seqOf: Map<string, number> = new Map()): ThreadMessageLike[] {
   const out: ThreadMessageLike[] = []
   view.turns.forEach((turn, index) => {
     const isLast = index === view.turns.length - 1
@@ -296,10 +355,21 @@ export function toThreadMessages(view: TaskView, running: boolean, showDetails =
         role: 'user',
         content: [{ type: 'text', text: turn.user.text || ' ' }],
         createdAt: new Date(turn.user.ts),
-        metadata: { custom: { attachments: turn.user.attachments, picks: turn.user.picks ?? [] } },
+        metadata: {
+          custom: {
+            attachments: turn.user.attachments,
+            picks: turn.user.picks ?? [],
+            reactions: turn.user.reactions,
+            messageIds: [turn.user.messageId],
+            clientId: turn.user.clientId,
+            read: turn.user.read === true,
+            seq: seqOf.get(turn.user.messageId),
+            originChannel: turn.user.originChannel,
+          },
+        },
       })
     }
-    // task.finish's summary is often streamed again as plain text, before or
+    // task_finish's summary is often streamed again as plain text, before or
     // after the reply; show it once, in the summary card.
     const summaries = turn.parts.flatMap((p) => (p.kind === 'summary' && p.text.trim() ? [p.text.trim()] : []))
     const stripped = summaries.length
@@ -327,19 +397,18 @@ export function toThreadMessages(view: TaskView, running: boolean, showDetails =
     const parts = dedupePreviews(stripped)
       .map((p): TurnPart => (p.kind === 'text' && summaries.length === 0 ? { ...p, text: stripSourceTail(dropRestatedTail(p.text)) } : p))
       .filter((p) => !(p.kind === 'text' && p.text.trim() === ''))
+    const answer = parts.flatMap((part) => (part.kind === 'text' ? [part.text] : [])).join('\n')
+    const sources = citedSources(parts, view, answer)
+    const shown = sources ? parts : parts.map((part): TurnPart => (part.kind === 'text' ? { ...part, text: stripCitations(part.text) } : part))
     let base: (Part | ProcessPart)[]
     if (isLast && running) {
-      base = toContent(parts, view, true)
+      base = liveContent(shown, view, turn.id)
     } else if (showDetails) {
-      base = parts.filter((part) => !(part.kind === 'text' && part.text.trim() === '')).map((part) => toPart(part, view))
+      base = shown.filter((part) => !(part.kind === 'text' && part.text.trim() === '')).map((part) => toPart(part, view))
     } else {
-      const started = Date.parse(turn.ts)
-      const ended = Date.parse(view.turns[index + 1]?.ts ?? view.lastTs ?? turn.ts)
-      const durationMs = Number.isFinite(started) && Number.isFinite(ended) ? Math.max(0, ended - started) : 0
-      base = finishedContent(parts, view, turnDurations[index] ?? durationMs, endsOnFailure(parts, view, isLast))
+      base = finishedContent(shown, view, endsOnFailure(shown, view, isLast), turn.id)
     }
-    const answer = stripped.flatMap((part) => (part.kind === 'text' ? [part.text] : [])).join('\n')
-    const content = withSources(base, citedSources(parts, view, answer))
+    const content = isLast && running ? base : withSources(base, sources)
     if (content.length > 0 || (isLast && running)) {
       out.push({
         id: `a-${turn.id}`,
@@ -353,11 +422,62 @@ export function toThreadMessages(view: TaskView, running: boolean, showDetails =
           custom: {
             busy: isLast && running && parts.length === 0 && Object.values(view.tools).some((tool) => !tool.done),
             roundId: turn.user?.roundId,
+            // Text folded into the summary card or dropped as a restated tail is
+            // still a message the reader can have unread; the row keeps its id.
+            messageIds: turn.parts.flatMap((part) => ('messageId' in part && part.messageId ? [part.messageId] : [])),
+            seq: Math.max(0, ...turn.parts.map((part) => ('messageId' in part && part.messageId ? seqOf.get(part.messageId) ?? 0 : 0)), seqOf.get(turn.user?.messageId ?? '') ?? 0),
             sentToMain: turn.user?.roundId !== undefined && view.sentRounds[turn.user.roundId] === true,
+            delivery: ([...parts].reverse().find((part) => 'delivery' in part && part.delivery !== undefined) as { delivery?: DeliveryView } | undefined)?.delivery ?? turn.delivery,
+            channel: ([...parts].reverse().find((part) => 'channel' in part && part.channel) as { channel?: string } | undefined)?.channel ?? turn.delivery?.channel,
           },
         },
       })
     }
   })
   return out
+}
+
+export interface StoredMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  channel?: string
+  originChannel?: string | null
+  delivery?: { status: 'queued' | 'sending' | 'sent' | 'failed'; sent: number; total: number; channel: string; category?: string }
+  deliverable?: { id?: string; name: string; path?: string; size: number; mime: string }
+  attachments: string[]
+  reactions: MessageReactionView[]
+  clientId?: string | null
+  read?: boolean
+  createdAt: string
+  seq: number
+  roundId?: string | null
+}
+
+/**
+ * Older turns come from the message table; the live tail comes from events.
+ * Skip rows the fold already has so a message arriving in both shows once.
+ */
+export function toStoredMessages(rows: readonly StoredMessage[], view: TaskView): ThreadMessageLike[] {
+  const seen = new Set<string>()
+  for (const turn of view.turns) {
+    if (turn.user) seen.add(turn.user.messageId)
+    for (const part of turn.parts) if ('messageId' in part) seen.add(part.messageId)
+  }
+  return rows
+    .filter((row) => !view.removedBubbleIds[row.id] && !(row.deliverable?.id && view.removedBubbleIds[row.deliverable.id]))
+    .filter((row) => !seen.has(row.id))
+    .filter((row) => row.role !== 'assistant' || row.text.trim() !== '')
+    .map((row) => ({
+      id: row.id,
+      role: row.role,
+      content: row.deliverable && row.deliverable.mime.startsWith('image/')
+        ? [{ type: 'data' as const, name: 'image', data: { imageId: row.id, prompt: '', count: 1, status: 'running', done: 1, images: [{ id: row.deliverable.id ?? row.id, ...row.deliverable, path: row.deliverable.path ?? '' }] } }]
+        : row.deliverable
+          ? [{ type: 'data' as const, name: 'deliverable', data: { deliverable: { id: row.deliverable.id ?? row.id, ...row.deliverable, path: row.deliverable.path ?? '' } } }]
+          : [{ type: 'text' as const, text: row.text || ' ' }],
+      createdAt: new Date(row.createdAt),
+      ...(row.role === 'assistant' ? { status: { type: 'complete' as const, reason: 'stop' as const } } : {}),
+      metadata: { custom: { attachments: row.attachments, picks: [], reactions: row.reactions, messageIds: [row.id], clientId: row.clientId ?? undefined, read: row.read === true, seq: row.seq, roundId: row.roundId, channel: row.channel, originChannel: row.originChannel, delivery: row.delivery } },
+    }))
 }

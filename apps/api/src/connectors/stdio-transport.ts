@@ -60,7 +60,7 @@ export class SandboxStdioTransport implements Transport {
   }
 
   async start(): Promise<void> {
-    process.stderr.write(`[connector-mcp] start ${mask(this.#spec.command, this.#spec.env)} env=${Object.keys(this.#spec.env).join(',')}\n`)
+    process.stderr.write(`[connector-mcp] start env=${Object.keys(this.#spec.env).join(',')}\n`)
     const response = await fetch(`${this.#base}/mcp/open`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...this.#headers() },

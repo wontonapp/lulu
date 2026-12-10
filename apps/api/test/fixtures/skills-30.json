@@ -1,0 +1,166 @@
+{
+ "positive": [
+  {
+   "q": "帮我把这份 Word 报告转成 PDF，排版别乱",
+   "accept": [
+    "docx",
+    "pdf"
+   ]
+  },
+  {
+   "q": "做一个介绍我们咖啡店的幻灯片，八页左右",
+   "accept": [
+    "baoyu-slide-deck",
+    "pptx",
+    "scientific-slides"
+   ]
+  },
+  {
+   "q": "把这张海报改成 A4 尺寸，要能拿去打印",
+   "accept": [
+    "canvas-design",
+    "pptx-posters"
+   ]
+  },
+  {
+   "q": "这份季度表把重复行删掉，再加一列环比",
+   "accept": [
+    "xlsx"
+   ]
+  },
+  {
+   "q": "给这篇文章配一张封面图，暖色调",
+   "accept": [
+    "baoyu-cover-image"
+   ]
+  },
+  {
+   "q": "把这段中文翻成日语，格式别动",
+   "accept": [
+    "baoyu-translate"
+   ]
+  },
+  {
+   "q": "写一篇公众号文章，讲周末去露营",
+   "accept": [
+    "article-writing"
+   ]
+  },
+  {
+   "q": "帮我弄个能在会上放的演示",
+   "accept": [
+    "baoyu-slide-deck",
+    "frontend-slides",
+    "pptx",
+    "scientific-slides"
+   ]
+  },
+  {
+   "q": "调研一下国内家用咖啡机市场，出份带出处的报告",
+   "accept": [
+    "deep-research",
+    "market-research"
+   ]
+  },
+  {
+   "q": "给新品写几句投放用的短句",
+   "accept": [
+    "ad-creative",
+    "copywriting",
+    "copywriting-zh"
+   ]
+  },
+  {
+   "q": "怎么让 ChatGPT 回答时引用我们官网",
+   "accept": [
+    "ai-seo"
+   ]
+  },
+  {
+   "q": "把这篇论文总结成三句话，带上引用",
+   "accept": [
+    "research-summarizer"
+   ]
+  },
+  {
+   "q": "做一套注册成功的邮件模板",
+   "accept": [
+    "email-template-builder"
+   ]
+  },
+  {
+   "q": "给陌生客户写一封开发信",
+   "accept": [
+    "cold-email"
+   ]
+  },
+  {
+   "q": "用 fal 生成一段空镜",
+   "accept": [
+    "fal-video-generation"
+   ]
+  }
+ ],
+ "negative": [
+  {
+   "q": "你好",
+   "pure": true
+  },
+  {
+   "q": "谢谢，辛苦了",
+   "pure": true
+  },
+  {
+   "q": "今天几号",
+   "pure": true
+  },
+  {
+   "q": "1 加 1 等于几",
+   "pure": true
+  },
+  {
+   "q": "北京明天天气怎么样",
+   "pure": true
+  },
+  {
+   "q": "讲个笑话",
+   "pure": true
+  },
+  {
+   "q": "我们公司叫什么来着",
+   "pure": true
+  },
+  {
+   "q": "查一下这周的科技新闻",
+   "pure": true
+  },
+  {
+   "q": "帮我记一下 Wi-Fi 密码",
+   "pure": false
+  },
+  {
+   "q": "用 Python 算一下 12345 乘 6789",
+   "pure": false
+  },
+  {
+   "q": "明天下午三点提醒我开会",
+   "pure": false
+  },
+  {
+   "q": "介绍下你自己",
+   "pure": true
+  },
+  {
+   "q": "晚安",
+   "pure": true
+  },
+  {
+   "q": "把昨天说的那件事再说一遍",
+   "pure": true
+  },
+  {
+   "q": "把 0x10 转成十进制",
+   "pure": false
+  }
+ ]
+}

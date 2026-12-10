@@ -5,9 +5,9 @@ import { loadConfig } from '../src/config.js'
 describe('generation backend config', () => {
   it('reads an image backend with standard fields, extra and a device default', () => {
     const config = loadConfig({
-      ZING_IMAGE_BACKENDS: JSON.stringify([{ id: 'img', type: 'openai-images', baseUrl: 'http://127.0.0.1:18190/', model: 'm', size: '2048x2048', extra: { steps: 6, quality: 'high' } }]),
+      ZING_IMAGE_BACKENDS: JSON.stringify([{ id: 'img', type: 'openai-images', baseUrl: 'http://127.0.0.1:18190/', model: 'm', size: '2048x2048', healthUrl: 'http://127.0.0.1:18190/', apiKeyFile: '/run/k', extra: { steps: 6, quality: 'high' } }]),
     })
-    expect(config.imageBackends).toEqual([{ id: 'img', type: 'openai-images', baseUrl: 'http://127.0.0.1:18190', model: 'm', size: '2048x2048', extra: { steps: 6, quality: 'high' }, label: 'img', device: 'img', maxConcurrent: 1 }])
+    expect(config.imageBackends).toEqual([{ id: 'img', type: 'openai-images', baseUrl: 'http://127.0.0.1:18190', model: 'm', size: '2048x2048', healthUrl: 'http://127.0.0.1:18190/', apiKeyFile: '/run/k', extra: { steps: 6, quality: 'high' }, label: 'img', device: 'img', maxConcurrent: 1 }])
   })
 
   it('shares one device name across image and video backends', () => {

@@ -53,5 +53,8 @@ describe('H3 input', () => {
     expect(pngSize(uploaded)).toEqual({ width: 768, height: 768 })
     expect(field(uploaded, 'duration')).toBe('8')
     expect(field(uploaded, 'num_frames')).toBe('192')
+    await backend.submit({ prompt: 'x', durationSec: 3, seed: '1', portrait })
+    expect(field(uploaded, 'duration')).toBe('3')
+    expect(field(uploaded, 'num_frames')).toBe('72')
   })
 })

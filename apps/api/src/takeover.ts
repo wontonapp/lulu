@@ -33,7 +33,7 @@ export class Takeovers {
     const held = this.#held.get(taskId)
     if (held) {
       if (held.state.userId === userId) return held.state
-      throw new HttpError(409, 'conflict', `${held.state.username} 正在操作这个任务的浏览器`)
+      throw new HttpError(409, 'conflict', `${held.state.username} 正在操作这个对话的浏览器`)
     }
     const state: TakeoverState = { userId, username, since: Date.now() }
     const timer = setTimeout(() => {

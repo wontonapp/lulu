@@ -18,9 +18,9 @@ import { Mono, Tag } from './ui'
 function Card({ item }: { item: Item }) {
   return (
     <Link to={`/pets/shop/${item.id}`} className="block">
-      <Cover clip={item.clips[0] ?? undefined} portrait={item.portraitSmall ?? item.portrait} alt={item.manifest.name} />
+      <Cover clip={item.clips[0] ?? undefined} portrait={item.portraitSmall ?? item.portrait} portraitFallback={item.portraitFallback} transparent={item.transparentPortrait} alt={item.manifest.name} />
       <p className="mt-1.5 truncate text-sm font-medium">{item.manifest.name}</p>
-      <Mono className="text-sm text-muted-foreground">{item.price} 点</Mono>
+      <Mono className="text-sm text-muted-foreground">{item.price} 点数</Mono>
     </Link>
   )
 }
@@ -48,7 +48,7 @@ export function ShopPage() {
   const themes = all.filter((machine) => machine.category === 'theme')
 
   return (
-    <div className="mx-auto max-w-6xl space-y-7 px-4 py-4">
+    <div className="mx-auto max-w-6xl space-y-7 px-4 py-4 pb-24 md:pb-8">
       <section className="space-y-2">
         <h1 className="text-base font-semibold">扭蛋机</h1>
         {machines.isPending && <div className="grid gap-3 sm:grid-cols-2">{[0, 1].map((i) => <Skeleton key={i} className="h-56" />)}</div>}
@@ -67,7 +67,7 @@ export function ShopPage() {
       </section>
 
       <section className="space-y-2">
-        <h1 className="text-base font-semibold">同事在卖</h1>
+        <h1 className="text-base font-semibold">别人在卖</h1>
         {resale.isSuccess && resale.data.listings.length === 0 && <p className="rounded-lg border border-dashed px-3 py-5 text-center text-sm text-muted-foreground">还没有人挂单。</p>}
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
           {(resale.data?.listings ?? []).map((row) => {
@@ -78,12 +78,12 @@ export function ShopPage() {
                 <Cover clip={undefined} portrait={portrait} alt={name} className="rounded-none after:rounded-none" />
                 <div className="space-y-0.5 p-2.5">
                   <p className="truncate text-sm font-medium">{name}</p>
-                  <p className="flex items-center gap-1.5 truncate text-xs text-muted-foreground">
+                  <p className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
                     {row.mine ? <Tag tone="ok">我的</Tag> : null}
-                    <span className="truncate">{row.mine ? '在卖' : `${row.seller} 卖`}</span>
+                    <span className="min-w-0 truncate">{row.mine ? '在卖' : `${row.seller} 卖`}</span>
                   </p>
                   <div className="flex items-center justify-between gap-2 pt-1.5">
-                    <Mono className="text-sm">{row.price} 点</Mono>
+                    <Mono className="text-sm">{row.price} 点数</Mono>
                     {row.mine ? (
                       <Button
                         size="sm"
@@ -115,14 +115,14 @@ export function ShopPage() {
       </section>
 
       <section className="space-y-2">
-        <h1 className="text-base font-semibold">同事的设计</h1>
+        <h1 className="text-base font-semibold">别人的设计</h1>
         <ToggleGroup type="single" value={kind} onValueChange={(value) => value && setKind(value as Kind)} size="sm">
           <ToggleGroupItem value="character">角色</ToggleGroupItem>
           <ToggleGroupItem value="transform">药水</ToggleGroupItem>
         </ToggleGroup>
         {shop.isPending && <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="aspect-[4/5]" />)}</div>}
         {shop.isError && <ErrorState error={shop.error} onRetry={() => void shop.refetch()} />}
-        {shop.isSuccess && shop.data.length === 0 && <p className="rounded-lg border border-dashed px-3 py-5 text-center text-sm text-muted-foreground">{kind === 'character' ? '还没有角色上架' : '还没有变身上架'}</p>}
+        {shop.isSuccess && shop.data.length === 0 && <p className="rounded-lg border border-dashed px-3 py-5 text-center text-sm text-muted-foreground">{kind === 'character' ? '还没有角色上架。' : '还没有药水上架。'}</p>}
         {shop.isSuccess && shop.data.length > 0 && (
           <div className="grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 lg:grid-cols-4">
             {shop.data.map((item) => <Card key={item.id} item={item} />)}

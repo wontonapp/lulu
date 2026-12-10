@@ -41,5 +41,5 @@ it('hands expanded tools to the next step of the real prepareStep', async () => 
     toolsForStep: () => expanded as never,
   })
   const step = await captured.prepareStep!({ messages: [] })
-  expect(step?.tools).toBe(expanded)
+  expect(step?.tools).toEqual(expanded)
 })

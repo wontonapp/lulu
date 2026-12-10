@@ -11,10 +11,14 @@ function bubbleKey(bubble: Bubble): string {
       return `p:${bubble.page.id}`
     case 'ask':
       return `a:${bubble.questionId}`
+    case 'owner_ask':
+      return `o:${bubble.requestId}`
     case 'file':
       return `f:${bubble.path}`
     case 'deliverable':
       return `d:${bubble.deliverable.id}`
+    case 'image':
+      return `i:${bubble.imageId}`
   }
 }
 

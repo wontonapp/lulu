@@ -12,7 +12,7 @@ import { insertItem } from '../src/mint/items.js'
 import { listItem, freezeItem, unfreezeItem } from '../src/mint/shop.js'
 import { attachReuse, petById } from '../src/mint/pets.js'
 import { itemById } from '../src/mint/items.js'
-import { createBounty, takeBounty, deliverBounty, acceptBounty, cancelBounty, expireBounties } from '../src/mint/bounties.js'
+import { createBounty, takeBounty, settleBounty, cancelBounty, expireBountiesForMint } from '../src/bounties/service.js'
 import { buyResale, cancelResale, decideTrade, giftAsset, offerTrade, openMachine, sellAsset } from '../src/mint/blind.js'
 import { Mint } from '../src/mint/service.js'
 import type { MintMedia } from '../src/gen/media.js'
@@ -27,7 +27,7 @@ const dataDir = mkdtempSync(path.join(os.tmpdir(), 'r35-model-'))
 const FC_RUNS = Number(process.env.FC_RUNS ?? 12)
 const terminal: Record<string, Set<string>> = {
   order: new Set(['minted', 'abandoned']),
-  bounty: new Set(['paid', 'cancelled']),
+  bounty: new Set(['settled', 'cancelled', 'expired', 'part_settled']),
   listing: new Set(['sold', 'cancelled']),
   trade: new Set(['accepted', 'declined', 'cancelled', 'void']),
   potion: new Set(['revoked']),
@@ -215,7 +215,7 @@ class PostBounty extends Base {
   }
 
   override run(model: Model, real: World): void {
-    refused(() => createBounty(real.mint, user(real, this.slot), 'job', this.amount))
+    refused(() => createBounty(real.mint, user(real, this.slot), { title: 'job', description: 'x', reward: this.amount }))
     this.finish(real, model)
   }
 }
@@ -240,12 +240,18 @@ class TakeBounty extends Base {
 class DeliverBounty extends Base {
   override check(model: Model): boolean {
     const real = model.world
-    return ids(real, "SELECT id FROM bounties WHERE status = 'taken'").length > 0
+    return ids(real, `SELECT b.id FROM bounties b JOIN bounty_takers t ON t.bounty_id = b.id
+      WHERE b.status = 'open' AND NOT EXISTS (SELECT 1 FROM bounty_deliveries d WHERE d.bounty_id = b.id AND d.taker_id = t.user_id)`).length > 0
   }
 
   override run(model: Model, real: World): void {
-    const row = real.db.raw.prepare("SELECT id, taker_id FROM bounties WHERE status = 'taken' LIMIT 1").get() as { id: string; taker_id: string } | undefined
-    refused(() => deliverBounty(real.mint, row!.taker_id, row!.id, 'ref'))
+    const row = real.db.raw.prepare(`SELECT b.id, t.user_id FROM bounties b JOIN bounty_takers t ON t.bounty_id = b.id
+      WHERE b.status = 'open' AND NOT EXISTS (SELECT 1 FROM bounty_deliveries d WHERE d.bounty_id = b.id AND d.taker_id = t.user_id) LIMIT 1`)
+      .get() as { id: string; user_id: string } | undefined
+    refused(() => {
+      const at = real.mint.now()
+      real.db.raw.prepare("INSERT INTO bounty_deliveries (id, bounty_id, taker_id, note, rejected, delivered_at, created_at) VALUES (?, ?, ?, 'ref', 0, ?, ?)").run(`d-${real.db.raw.prepare('SELECT COUNT(*) AS n FROM bounty_deliveries').get()!.n}`, row!.id, row!.user_id, at, at)
+    })
     this.finish(real, model)
   }
 }
@@ -253,12 +259,14 @@ class DeliverBounty extends Base {
 class AcceptBounty extends Base {
   override check(model: Model): boolean {
     const real = model.world
-    return ids(real, "SELECT id FROM bounties WHERE status = 'delivered'").length > 0
+    return ids(real, `SELECT d.id FROM bounty_deliveries d JOIN bounties b ON b.id = d.bounty_id
+      WHERE b.status = 'open' AND d.rejected = 0`).length > 0
   }
 
   override run(model: Model, real: World): void {
-    const row = real.db.raw.prepare("SELECT id, poster_id FROM bounties WHERE status = 'delivered' LIMIT 1").get() as { id: string; poster_id: string }
-    refused(() => acceptBounty(real.mint, row.poster_id, row.id))
+    const row = real.db.raw.prepare(`SELECT d.id AS delivery_id, b.id, b.poster_id FROM bounty_deliveries d JOIN bounties b ON b.id = d.bounty_id
+      WHERE b.status = 'open' AND d.rejected = 0 LIMIT 1`).get() as { delivery_id: string; id: string; poster_id: string }
+    refused(() => settleBounty(real.mint, row.poster_id, row.id, row.delivery_id))
     this.finish(real, model)
   }
 }
@@ -284,7 +292,7 @@ class Expire extends Base {
   override run(model: Model, real: World): void {
     real.mint.now // keep the shape stable
     model.clock.now += this.days * 86_400_000
-    expireBounties(real.mint, model.clock.now)
+    expireBountiesForMint(real.mint, model.clock.now)
     this.finish(real, model)
   }
 }
@@ -354,7 +362,7 @@ class Gift extends Base {
   override run(model: Model, real: World): void {
     const owned = ids(real, "SELECT id FROM potions WHERE status = 'unused' AND holder_id = ?", user(real, this.slot))
     const to = user(real, this.slot + 1)
-    refused(() => giftAsset(real.mint, user(real, this.slot), 'potion', owned[0]!, to, false))
+    refused(() => giftAsset(real.mint, user(real, this.slot), 'potion', owned[0]!, to))
     this.finish(real, model)
   }
 }

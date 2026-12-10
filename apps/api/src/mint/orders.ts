@@ -6,12 +6,10 @@ import { assertNameAllowed } from '../names.js'
 import {
   CHARACTER_STATES,
   DAILY_ORDER_LIMIT,
-  FREE_ATTEMPTS,
   MAX_ACTION_MOTION,
   MAX_ACTION_SEC,
   MAX_REQUEST_BYTES,
   MIN_ACTION_SEC,
-  MINT_EXTRA_CREDITS,
   MINT_HOLD_CHARACTER,
   MINT_HOLD_TRANSFORM,
   ORDER_TTL_MS,
@@ -21,24 +19,22 @@ import type { MintContext } from './context.js'
 import { catOrDog } from './animal.js'
 import { forgetOrderPhoto, ingestOrderPhoto } from './order-photo.js'
 import type { MintPipeline } from './pipeline.js'
-import { draftFileIds, filesOfDraft, forgetDrafts } from './draft-files.js'
+import { draftFileIds, forgetDrafts } from './draft-files.js'
 import { insertItem, itemById, nextDefinitionId, parseManifest, viewItem, type ItemView } from './items.js'
 import { settleReuse } from './pets.js'
 import { viewClips } from './media.js'
 import type { GenFile } from '../gen/media.js'
 import { shanghaiDayStart } from '../activity/day.js'
-import { bannedWord, stripTail } from '../gen/prompt.js'
+import { bannedUserWord, stripTail } from '../gen/prompt.js'
 import { throwUpstream } from './upstream.js'
 import type { DraftRow, ItemRow, MintFile, MintKind, MintManifest, OrderRow, PetRow } from './types.js'
 
-const KINDS: MintKind[] = ['character', 'transform']
 
 export interface OpenOrderInput {
   kind?: unknown
   request?: unknown
   slots?: unknown
   basePetId?: unknown
-  /** Staged upload path (`staging/<userId>/…`) or an already stored file id. */
   photo?: unknown
 }
 
@@ -77,40 +73,35 @@ export function contentHash(files: MintFile[]): string {
   return createHash('sha256').update(lines.join('\n')).digest('hex')
 }
 
-/** The confirmed signature action; characters must carry one. */
 function signatureOf(request: Record<string, unknown>): { name: string; durationSec: number; motion: string } {
   const raw = request.signature
-  if (raw === null || typeof raw !== 'object') throw new HttpError(409, 'conflict', '这一单没有特色动作，重新开一单')
+  if (raw === null || typeof raw !== 'object') throw new HttpError(409, 'conflict', '这一单没有专属动作，重新开一单')
   const entry = raw as Record<string, unknown>
   const name = typeof entry.name === 'string' ? entry.name.trim() : ''
   const duration = entry.durationSec
   const motion = typeof entry.motion === 'string' ? entry.motion.trim() : ''
-  if (name === '' || name.length > 20) throw new HttpError(409, 'conflict', '特色动作的名字不合法')
-  if (!Number.isInteger(duration) || (duration as number) < MIN_ACTION_SEC || (duration as number) > MAX_ACTION_SEC) throw new HttpError(409, 'conflict', `特色动作要是 ${MIN_ACTION_SEC}–${MAX_ACTION_SEC} 秒的整数`)
-  if (motion === '' || motion.length > MAX_ACTION_MOTION) throw new HttpError(409, 'conflict', '特色动作的 motion 不合法')
+  if (name === '' || name.length > 20) throw new HttpError(409, 'conflict', '专属动作的名字不合法')
+  if (!Number.isInteger(duration) || (duration as number) < MIN_ACTION_SEC || (duration as number) > MAX_ACTION_SEC) throw new HttpError(409, 'conflict', `专属动作要是 ${MIN_ACTION_SEC}–${MAX_ACTION_SEC} 秒的整数`)
+  if (motion === '' || motion.length > MAX_ACTION_MOTION) throw new HttpError(409, 'conflict', '专属动作的 motion 不合法')
   return { name, durationSec: duration as number, motion }
 }
 
-
-/** 409 body shared by both duplicate gates. */
 function similarError(db: Db, kind: MintKind, rows: ItemRow[]): HttpError {
   const similar = rows.map((row) => {
     const view = viewItem(db, row)
     return { id: row.id, name: view.manifest.name, portrait: view.portrait, portraitSmall: view.portraitSmall, clips: view.clips.slice(0, 1) }
   })
-  const tips = kind === 'character' ? ['换个颜色或加个配饰', '换一种动物'] : ['换个动作', '改改时长']
+  const tips = kind === 'character' ? ['换个颜色或加个配饰', '换一种动物'] : ['换个动作', '改改时长', '换不换外观也要一致']
   const names = similar.map((one) => `「${one.name}」`).join('')
   const what = kind === 'character' ? '角色' : '药水'
   return new HttpError(409, 'similar_exists', `和已有${what}${names}太像了，改一改再试`, { similar, tips })
 }
 
-/** Names are unique per design unless the design is a cat or a dog. */
 function nameTaken(db: Db, name: string): boolean {
   const rows = db.raw.prepare('SELECT manifest FROM item_definitions').all() as { manifest: string }[]
   return rows.some((row) => (JSON.parse(row.manifest) as { name?: unknown }).name === name)
 }
 
-/** Refusal text naming each unreachable backend, its reason and last contact. */
 export async function offlineMessage(pipeline: MintPipeline, kinds: Array<'video' | 'image'>, lead: string): Promise<string> {
   const reasons = (await pipeline.offlineReasons?.(kinds)) ?? []
   return reasons.length > 0 ? `${lead}：${reasons.join('；')}。` : `${lead}。`
@@ -134,18 +125,16 @@ function manifestOf(kind: MintKind, request: Record<string, unknown>): MintManif
     styleVersion: typeof request.styleVersion === 'string' ? request.styleVersion : null,
     model: typeof request.model === 'string' ? request.model : null,
     aiGenerated: true,
-    ...(kind === 'character' ? { taxDurations: [4, 4, signature?.durationSec ?? 4] } : {}),
+    ...(kind === 'character' ? { taxDurations: [CHARACTER_STATES[0].durationSec, CHARACTER_STATES[1].durationSec, signature?.durationSec ?? 3] } : {}),
     ...(signature ? { signature: { name: signature.name, durationSec: signature.durationSec }, states: { idle: '待机', working: '干活', signature: signature.name } } : {}),
   }
 }
 
-/** Give back whatever the order held, on the same accounts it came from. */
 function refundOrder(ctx: MintContext, order: OrderRow, at: number): void {
   const txId = randomUUID()
   ctx.credits.refundSplit(txId, order.user_id, order.bound_held, order.held_credits - order.bound_held, order.id, at)
 }
 
-/** Median of the last completed image jobs; 16 s until one has both stamps. */
 function imageSeconds(db: Db): number {
   const rows = db.raw
     .prepare("SELECT finished_at - started_at AS ms FROM gen_jobs WHERE kind = 'image' AND state = 'done' AND started_at IS NOT NULL ORDER BY finished_at DESC LIMIT 20")
@@ -182,7 +171,6 @@ export function viewOrder(db: Db, row: OrderRow, viewer: 'owner' | 'admin' = 'ow
     attempts: row.attempts,
     status: row.status,
     viewer,
-    // Newest steps only: a median over old work, never a fabricated guess.
     estimateSeconds: (() => {
       if (row.status !== 'drafting') return null
       const rows = db.raw
@@ -251,6 +239,15 @@ export async function openOrder(ctx: MintContext, userId: string, input: OpenOrd
   const kind = input.kind
   if (kind !== 'character' && kind !== 'transform') throw new HttpError(400, 'invalid_input', 'kind 只能是 character 或 transform')
   const request = input.request !== null && typeof input.request === 'object' ? (input.request as Record<string, unknown>) : {}
+  if (kind === 'character' && request.signatureNote !== undefined) {
+    const note = request.signatureNote
+    if (typeof note !== 'string') throw new HttpError(400, 'invalid_input', '专属动作要写成文字')
+    if (note.trim().length > 80) throw new HttpError(400, 'invalid_input', '专属动作最多 80 字')
+    if (note.trim() === '') delete request.signatureNote
+    else request.signatureNote = note.trim()
+  } else if (kind === 'transform') {
+    delete request.signatureNote
+  }
   if (Buffer.byteLength(JSON.stringify(request)) > MAX_REQUEST_BYTES) throw new HttpError(413, 'invalid_input', '开单描述太长')
   if (typeof request.name === 'string' && request.name.trim() !== '') assertNameAllowed(request.name.trim())
   const slots = Array.isArray(input.slots) ? input.slots.filter((item): item is string => typeof item === 'string') : []
@@ -269,7 +266,6 @@ export async function openOrder(ctx: MintContext, userId: string, input: OpenOrd
 
   const at = ctx.now()
   const held = holdFor(kind)
-  // Daily limit and balance before any model call burns time.
   const quota = (): void => {
     const placed = ctx.db.raw
       .prepare('SELECT COUNT(*) AS count FROM mint_orders WHERE user_id = ? AND created_at >= ?')
@@ -280,10 +276,8 @@ export async function openOrder(ctx: MintContext, userId: string, input: OpenOrd
     }
   }
   quota()
-  // No generator, or none of them answer: say so before any point moves.
   if (!ctx.pipeline) throw new HttpError(503, 'generator_not_connected', '生成器还没接上')
   if (!(await ctx.pipeline.anyBackendOnline())) throw new HttpError(502, 'backend_unavailable', await offlineMessage(ctx.pipeline, ['video'], '生成机器都连不上，现在开单也排不上'))
-  // Characters always need the image backend; say so before collating.
   if (kind === 'character' && !(await ctx.pipeline.imageBackendOnline())) {
     throw new HttpError(503, 'image_backend_not_connected', await offlineMessage(ctx.pipeline, ['image'], '生图机器连不上，新角色现在开不了'))
   }
@@ -366,6 +360,24 @@ export function getOrder(ctx: MintContext, userId: string, id: string, admin = f
   return viewOrder(ctx.db, row, row.user_id === userId ? 'owner' : 'admin')
 }
 
+/** The commit is final; make unscheduled clips retryable from the pet page. */
+function failPendingStates(db: Db, itemId: string, error: unknown): void {
+  const item = itemById(db, itemId)
+  if (!item) return
+  const clips = JSON.parse(item.clips) as { states?: Record<string, Record<string, unknown> & { pending?: boolean }> }[]
+  const states = clips[0]?.states
+  if (!states) return
+  let changed = false
+  for (const key of ['working', 'signature']) {
+    const state = states[key]
+    if (state?.pending !== true) continue
+    const { pending: _pending, ...rest } = state
+    states[key] = { ...rest, failed: true, error: error instanceof Error ? error.message : String(error) }
+    changed = true
+  }
+  if (changed) db.raw.prepare('UPDATE item_definitions SET clips = ? WHERE id = ?').run(JSON.stringify(clips), itemId)
+}
+
 export async function confirmOrder(ctx: MintContext, userId: string, id: string, draftId: unknown, nameRaw: unknown): Promise<{ order: Record<string, unknown>; item: ItemView }> {
   if (typeof draftId !== 'string') throw new HttpError(400, 'invalid_input', '选一个草稿')
   const name = typeof nameRaw === 'string' ? nameRaw.trim() : ''
@@ -434,7 +446,6 @@ export async function confirmOrder(ctx: MintContext, userId: string, id: string,
             ...(idle.coverFileId ? { poster: `/api/mint/media/${idle.coverFileId}` } : {}),
             label: '待机',
           },
-          // Motion and length ride along so a failed state can be reshot as-is.
           working: { pending: true, label: '干活', motion: CHARACTER_STATES[1].motion, durationSec: CHARACTER_STATES[1].durationSec, tail: 'loop' },
           signature: { pending: true, label: signature.name, motion: signature.motion, durationSec: signature.durationSec, tail: 'once' },
         },
@@ -462,8 +473,6 @@ export async function confirmOrder(ctx: MintContext, userId: string, id: string,
       showcasePet: null,
       at,
     })
-    // Preview and cover belong to the item too; the watermarked copy is what
-    // the shop and the pet pages play.
     for (const fileId of draftFileIds(files)) ctx.db.raw.prepare('UPDATE gen_files SET item_id = ? WHERE id = ?').run(itemId, fileId)
     if (order.voucher_held === 0) {
       const settleTx = randomUUID()
@@ -491,7 +500,6 @@ export async function confirmOrder(ctx: MintContext, userId: string, id: string,
           .prepare("INSERT INTO clip_reuse (id, character_id, transform_id, status, source, clips, created_at) VALUES (?, ?, ?, 'ready', 'showcase', ?, ?)")
           .run(randomUUID(), pet.character_id, itemId, JSON.stringify(videoClips), at)
       } else if (reuse.status === 'generating') {
-        // Riders settle through the shared path, ledger included.
         settleReuse(ctx, reuse.id, videoClips)
         ctx.db.raw.prepare("UPDATE clip_reuse SET source = 'showcase' WHERE id = ?").run(reuse.id)
       }
@@ -499,8 +507,7 @@ export async function confirmOrder(ctx: MintContext, userId: string, id: string,
       ctx.ledger.append(at, { definitionId: itemId, petId: pet.id, type: 'mint', to: userId, credits: order.held_credits })
     }
 
-    // The continue route already logged the portrait release; here only a newly
-    // confirmed blocked clip is news.
+    // The continue route already logged the portrait release; here only a newly confirmed blocked clip is news.
     const stage = checked !== null && !checked.ok ? 'video' : null
     if (stage !== null) {
       const ordinal = draft.attempt_id === null ? null : ((ctx.db.raw.prepare('SELECT ordinal FROM mint_attempts WHERE id = ?').get(draft.attempt_id) as { ordinal: number } | undefined)?.ordinal ?? null)
@@ -508,19 +515,28 @@ export async function confirmOrder(ctx: MintContext, userId: string, id: string,
         .prepare('INSERT INTO mint_releases (order_id, draft_id, user_id, ordinal, stage, issues, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(order.id, draft.id, userId, ordinal, stage, JSON.stringify({ issues: checked?.issues ?? [], reports: checked?.reports ?? [] }), at)
     }
-    // Losing versions stay on the order, with their reasons, as a record.
     ctx.db.raw.prepare('UPDATE mint_orders SET definition_id = ?, request = ? WHERE id = ?').run(itemId, JSON.stringify(request), order.id)
     return { order: viewOrder(ctx.db, ownedOrder(ctx.db, userId, id)), item: viewItem(ctx.db, item) }
   })
   if (order.kind === 'character') {
     const signature = signatureOf(request)
     const portraitFile = portrait?.fileId
-    if (portraitFile) await ctx.pipeline?.backgroundStates?.({ itemId: result.item.id, userId, signature })
+    if (portraitFile) {
+      let statesQueued = true
+      await ctx.pipeline?.backgroundStates?.({ itemId: result.item.id, userId, signature }).catch((error: unknown) => {
+        statesQueued = false
+        console.error('[mint] background states failed', error)
+        failPendingStates(ctx.db, result.item.id, error)
+      })
+      if (!statesQueued) {
+        const item = itemById(ctx.db, result.item.id)
+        if (item) return { order: viewOrder(ctx.db, ownedOrder(ctx.db, userId, id)), item: viewItem(ctx.db, item) }
+      }
+    }
   }
   return result
 }
 
-/** Re-runs only the output audit of an upstream-failed draft; no new clips, no charge. */
 export async function recheckDraft(ctx: MintContext, userId: string, id: string, draftId: string): Promise<Record<string, unknown>> {
   const order = ownedOrder(ctx.db, userId, id)
   if (order.status !== 'review') throw new HttpError(409, 'conflict', '这张单现在不能重试审核')
@@ -534,30 +550,30 @@ export async function recheckDraft(ctx: MintContext, userId: string, id: string,
   return viewOrder(ctx.db, ownedOrder(ctx.db, userId, id))
 }
 
-/** The user may reword the signature before generating; it is moderated again. */
 export async function updateSignature(ctx: MintContext, userId: string, id: string, raw: unknown): Promise<Record<string, unknown>> {
   const order = ownedOrder(ctx.db, userId, id)
-  if (order.status !== 'review') throw new HttpError(409, 'conflict', '这张单现在不能改特色动作')
-  if (raw === null || typeof raw !== 'object') throw new HttpError(400, 'invalid_input', '特色动作要写成对象')
+  if (order.kind !== 'character') throw new HttpError(409, 'conflict', '只有新角色有专属动作')
+  if (order.status !== 'review') throw new HttpError(409, 'conflict', '这张单现在不能改专属动作')
+  if (raw === null || typeof raw !== 'object') throw new HttpError(400, 'invalid_input', '专属动作要写成对象')
   const entry = raw as Record<string, unknown>
   const name = typeof entry.name === 'string' ? entry.name.trim() : ''
   const duration = entry.durationSec
   const motion = stripTail(typeof entry.motion === 'string' ? entry.motion.trim().replace(/\s+/g, ' ') : '')
   if (name === '' || name.length > 20) throw new HttpError(400, 'invalid_input', '动作名要不空且不超过二十字')
-  if (!Number.isInteger(duration) || (duration as number) < MIN_ACTION_SEC || (duration as number) > MAX_ACTION_SEC) throw new HttpError(400, 'invalid_input', `特色动作要是 ${MIN_ACTION_SEC}–${MAX_ACTION_SEC} 秒的整数`)
+  if (!Number.isInteger(duration) || (duration as number) < MIN_ACTION_SEC || (duration as number) > MAX_ACTION_SEC) throw new HttpError(400, 'invalid_input', `专属动作要是 ${MIN_ACTION_SEC}–${MAX_ACTION_SEC} 秒的整数`)
   if (motion === '' || motion.length > MAX_ACTION_MOTION) throw new HttpError(400, 'invalid_input', `motion 要 1–${MAX_ACTION_MOTION} 字符`)
   if (!/^[A-Za-z0-9 ,.'\-:;!/()]+$/.test(motion)) throw new HttpError(400, 'invalid_input', 'motion 只许英文、数字和常见标点')
   if (!/^The character\b/.test(motion)) throw new HttpError(400, 'invalid_input', 'motion 要以 The character 开头')
   if (!/[.!?]$/.test(motion)) throw new HttpError(400, 'invalid_input', 'motion 要以句号结尾')
-  const hit = bannedWord(motion)
+  const hit = bannedUserWord(motion)
   if (hit !== undefined) throw new HttpError(400, 'invalid_input', `motion 里不要写 ${hit} 这个词（写了画面里会长出来）`)
   const signature = { name, durationSec: duration as number, motion }
   const request = JSON.parse(order.request) as Record<string, unknown>
   request.signature = signature
   const check = await ctx.pipeline!.checkText(request, request, { userId })
   if (!check.ok) throw new HttpError(400, 'invalid_input', check.issues.join('；') || '文字审核没过')
-  const base = (order.summary ?? '照这个做。').replace(/[；;]?\s*(?:特有|特色)动作：[^；;]*?（\d+ 秒）/g, '').replace(/[。；;]\s*$/, '').trim() || '照这个做。'
-  ctx.db.raw.prepare('UPDATE mint_orders SET request = ?, summary = ? WHERE id = ?').run(JSON.stringify(request), `${base}；特色动作：${name}（${duration} 秒）`, id)
+  const base = (order.summary ?? '照这个做。').replace(/[；;]?\s*(?:特有|特色|专属)动作：[^；;]*?（\d+ 秒）/g, '').replace(/[。；;]\s*$/, '').trim() || '照这个做。'
+  ctx.db.raw.prepare('UPDATE mint_orders SET request = ?, summary = ? WHERE id = ?').run(JSON.stringify(request), `${base}；专属动作：${name}（${duration} 秒）`, id)
   return viewOrder(ctx.db, ownedOrder(ctx.db, userId, id))
 }
 
@@ -578,7 +594,6 @@ export function abandonOrder(ctx: MintContext, userId: string, id: string): Reco
   })
 }
 
-/** Expired drafts become abandoned orders; the hold returns, extras do not. */
 export function expireStale(ctx: MintContext, at: number): number {
   const rows = ctx.db.raw
     .prepare("SELECT * FROM mint_orders WHERE status IN ('drafting', 'review') AND deadline_at <= ?")

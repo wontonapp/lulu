@@ -2,6 +2,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { setCacheOwner } from '../src/lib/query-cache'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 
 import { TooltipProvider } from '../src/components/ui/tooltip'
@@ -63,8 +65,8 @@ async function stub(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (url.endsWith('/api/auth/me?optional=1')) return json({ user: { id: 'u1', username: 'u1', role: 'member', displayName: 'u1' } })
   if (url.endsWith('/api/profile')) return json({ profile: {} })
   if (url.endsWith('/api/notifications?limit=50')) return json({ unread: 0, notifications: [] })
-  if (url.endsWith('/api/memories')) return json({ enabled: true, memories: [] })
-  if (url.includes('/api/tasks/') && url.includes('/history?limit')) return json({ rounds: [] })
+  if (url.includes('/api/memories')) return json({ enabled: true, memories: [] })
+  if (url.includes('/api/tasks/') && url.includes('/history?limit')) return json({ rounds: [], liveFrom: 0, lastSeq: 0, nextBefore: null })
   if (url.includes('/api/tasks/') && url.includes('/events/history')) return json({ events: [], lastSeq: 0 })
   if (url.includes('/api/tasks/') && url.includes('/events?')) {
     const body = new ReadableStream<Uint8Array>({
@@ -86,6 +88,7 @@ function Path(): React.JSX.Element {
 }
 
 beforeEach(() => {
+  setCacheOwner('u1')
   picked = false
   vi.stubGlobal('fetch', vi.fn(stub))
   window.matchMedia = ((query: string) => ({

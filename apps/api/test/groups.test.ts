@@ -9,17 +9,24 @@ import type { ToolContext } from '../src/tools.js'
 import { executeTool } from '../src/tools.js'
 import { buildApp, type BuiltApp } from '../src/app.js'
 
-const state = { calls: 0, groupTasks: new Set<string>(), lastSystem: '', lastTools: [] as string[], reply: '收到', hold: false, blocks: [] as (() => void)[] }
+const state = {
+  spoken: new Set<string>(), calls: 0, groupTasks: new Set<string>(), lastSystem: '', lastTools: [] as string[], prompts: [] as string[], reply: '收到', hold: false, blocks: [] as (() => void)[] }
+
+vi.mock('ai', async (orig) => ({
+  ...(await orig<typeof import('ai')>()),
+  generateText: async (input: { system?: string }) => ({ text: input.system?.includes('检查员') ? JSON.stringify({ level: 'pass', reason: 'x', hit: false }) : JSON.stringify({ has_new_info: { reason: 'x', value: true }, is_pleasantry_or_waiting: { reason: 'x', value: false }, is_looping: { reason: 'x', value: false } }), totalUsage: { inputTokens: 10, outputTokens: 5 } }),
+}))
 
 vi.mock('../src/agent.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/agent.js')>()
   return {
     ...actual,
-    runTurn: async (input: { taskId: string; hooks: TurnHooks; systemExtra?: string; tools: Record<string, unknown> }) => {
-      // The agent-check timer also runs turns on its own tasks; only groups count.
+    runTurn: async (input: { taskId: string; hooks: TurnHooks; prelude?: { content: string | { type: string; text?: string }[] }[]; tools: Record<string, unknown>; prompt?: unknown }) => {
+      // The heartbeat timer also runs turns on its own tasks; only groups count.
       if (state.groupTasks.has(input.taskId)) {
         state.calls += 1
-        state.lastSystem = input.systemExtra ?? ''
+        state.prompts.push(JSON.stringify(input.prompt))
+      state.lastSystem = (input.prelude ?? []).map((m) => (typeof m.content === 'string' ? m.content : m.content.map((p) => p.text ?? '').join(''))).join('\n')
         state.lastTools = Object.keys(input.tools)
       }
       if (input.hooks.signal.aborted) throw new Error('aborted')
@@ -31,7 +38,11 @@ vi.mock('../src/agent.js', async (importOriginal) => {
       }
       if (input.hooks.signal.aborted) throw new Error('aborted')
       input.hooks.setFinished('done')
-      await input.hooks.assistantToken(state.reply)
+      const said = state.reply
+      const codes = [...said.matchAll(/@\[(?:user|lulu):([^\]]+)\]/g)].map((hit) => hit[1])
+      const first = !state.spoken.has(said)
+      state.spoken.add(said)
+      await input.hooks.assistantToken(codes.length > 0 && first ? `${said} [[wake:${codes.map((id) => `lulu:${id}`).join(',')}]]` : said)
       return { status: 'done', hitLimit: false, usage: { inputTokens: 120, outputTokens: 30 } }
     },
   }
@@ -126,7 +137,10 @@ async function idle(built: BuiltApp, groupId: string): Promise<void> {
   } catch {
     return
   }
-  await until(() => !built.tasks.busy(taskId) && !built.tasks.holding(taskId))
+  await until(() => {
+    release()
+    return !built.tasks.busy(taskId) && !built.tasks.holding(taskId)
+  })
 }
 
 function release(): void {
@@ -139,8 +153,10 @@ function messages(built: BuiltApp, groupId: string) {
 }
 
 beforeEach(() => {
+  state.spoken = new Set()
   state.calls = 0
   state.lastSystem = ''
+  state.prompts = []
   state.lastTools = []
   state.reply = '收到'
   state.hold = false
@@ -153,6 +169,18 @@ afterEach(async () => {
 })
 
 describe('who answers', () => {
+  it('lets a member say 算了 without stopping the owner cards', async () => {
+    const { built, admin } = await harness()
+    const { a, b, groupId } = await trio(built, admin)
+    built.db.setTaskStatus(built.db.groupById(groupId)!.task_id, 'waiting_user')
+    const main = built.db.ensureMainTask(a.id)
+    built.db.createTask({ id: 'card-a', userId: a.id, kind: 'task', parentId: main.id, depth: 1, title: '私人活', prompt: 'x', status: 'running' })
+    await say(built, b.cookie, groupId, '算了')
+    await idle(built, groupId)
+    expect(built.db.task('card-a')?.status).toBe('running')
+    expect(built.db.task(built.db.groupById(groupId)!.task_id)?.status).not.toBe('cancelled')
+  })
+
   it('stays quiet without a mention and wakes only the mentioned Agents', async () => {
     const { built, admin } = await harness()
     const { a, b, c, groupId } = await trio(built, admin)
@@ -163,6 +191,7 @@ describe('who answers', () => {
     await say(built, a.cookie, groupId, '@bob 在吗')
     await idle(built, groupId)
     expect(state.calls).toBe(1)
+    expect(state.lastSystem).not.toContain('## 停卡')
     const first = messages(built, groupId)
     expect(first.at(-1)?.sender_id).toBe(b.id)
     const view = (await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })).json().group
@@ -179,6 +208,25 @@ describe('who answers', () => {
 
     await say(built, a.cookie, groupId, '@bob @carol @alice 都来', 400)
     expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: '@bob @carol @alice 都来' } })).json().error.message).toContain('一次最多叫 2 只噜噜')
+  })
+
+  it('accepts a file without text and refuses an empty one', async () => {
+    const { built, admin } = await harness()
+    const { a, groupId } = await trio(built, admin)
+    const empty = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: '', attachments: [] } })
+    expect(empty.statusCode).toBe(400)
+    expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: 'hi', attachments: ['../x.txt'] } })).json().error.code).toBe('path_outside')
+    expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: 'hi', attachments: ['uploads/a.txt', 1] } })).json().error.code).toBe('invalid_input')
+    const before = messages(built, groupId).length
+    const staging = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: '', attachments: ['staging/fake'] } })
+    expect(staging.statusCode).toBe(400)
+    expect(staging.json().error.code).toBe('path_outside')
+    expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: '', attachments: ['staging/../x'] } })).statusCode).toBe(400)
+    expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: 'hi', attachments: '../x' } })).json().error.code).toBe('invalid_input')
+    expect(messages(built, groupId)).toHaveLength(before)
+    const file = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: '', attachments: ['uploads/../photo.webp'] } })
+    expect(file.statusCode).toBe(202)
+    expect(JSON.parse(messages(built, groupId).at(-1)!.attachments)).toEqual(['uploads/photo.webp'])
   })
 
   it('does not let an Agent message with @ wake anyone', async () => {
@@ -240,30 +288,72 @@ describe('mute', () => {
 })
 
 describe('group visitor mode', () => {
-  it('drops personal data and private tools for every group turn, even the owner own Agent', async () => {
+  it('keeps pinned memory but drops private tools for every group turn, even the owner own Agent', async () => {
     const { built, admin } = await harness()
     const { a, b, groupId } = await trio(built, admin)
-    built.db.updateProfile(b.id, { occupation: '秘密职业' })
+    const taskId = built.db.groupById(groupId)!.task_id
+    built.db.setConversationBrief(taskId, b.id, '对外职业')
     built.db.addMemory({ id: 'm1', userId: b.id, text: '私密记忆', scope: 'about_me' })
+    built.db.pinNote(taskId, b.id, 'm1')
     await say(built, a.cookie, groupId, '@bob 你好')
     await idle(built, groupId)
     expect(state.lastSystem).toContain('访客模式')
-    expect(state.lastSystem).toContain('同事群聊')
     expect(state.lastSystem).toContain('不要再自报名字')
-    expect(state.lastSystem).not.toContain('私密记忆')
-    expect(state.lastTools.sort()).toEqual(['ask.user', 'plan.update', 'task.finish', 'web.fetch', 'web.search'])
+    expect(state.lastSystem).toContain('不替主人答应')
+    expect(state.lastSystem).toContain('对外职业')
+    expect(state.lastSystem).toContain('私密记忆')
+    expect(state.lastTools.sort()).toEqual(['ask_owner', 'remember', 'search_memory', 'task_finish', 'web_fetch', 'web_search'])
     const row = built.db.raw.prepare('SELECT scope, user_id FROM model_usage ORDER BY created_at DESC LIMIT 1').get() as { scope: string; user_id: string }
     expect(row.scope).toBe(`group:${groupId}`)
     expect(row.user_id).toBe(b.id)
 
     const ctx = { visitor: true, taskId: built.db.groupById(groupId)!.task_id, userId: b.id, config: { searxngUrl: 'http://127.0.0.1:1' }, signal: AbortSignal.timeout(1_000) } as ToolContext
-    await expect(executeTool('remember', { text: 'x' }, ctx)).rejects.toThrow('不能用')
-    await expect(executeTool('file.write', { path: 'a.txt', content: 'x' }, ctx)).rejects.toThrow('不能用')
+    await expect(executeTool('file_write', { path: 'a.txt', content: 'x' }, ctx)).rejects.toThrow('不能用')
 
     await say(built, a.cookie, groupId, '@alice 自己呢')
     await idle(built, groupId)
     expect(state.lastSystem).toContain('访客模式')
-    expect(state.lastTools.sort()).toEqual(['ask.user', 'plan.update', 'task.finish', 'web.fetch', 'web.search'])
+    expect(state.lastTools.sort()).toEqual(['ask_owner', 'remember', 'search_memory', 'task_finish', 'web_fetch', 'web_search'])
+  })
+
+  it('relays private chat without committing tools, while the owner WeChat still gets the main tools', async () => {
+    const { built, admin } = await harness()
+    const { a, b } = await trio(built, admin)
+
+    const quiet = async (taskId: string): Promise<void> => {
+      try {
+        await until(() => built.tasks.busy(taskId) || built.tasks.holding(taskId), 1_200)
+      } catch {
+        return
+      }
+      await until(() => !built.tasks.busy(taskId) && !built.tasks.holding(taskId))
+    }
+    const dm = await built.app.inject({ method: 'POST', url: `/api/contacts/${b.id}/dm`, headers: { cookie: a.cookie } })
+    const dmTask = (dm.json() as { taskId: string }).taskId
+    state.groupTasks.add(dmTask)
+    const before = state.calls
+    expect((await built.app.inject({ method: 'POST', url: `/api/dms/${dmTask}/messages`, headers: { cookie: a.cookie }, payload: { text: '明天 3 点见可以吧' } })).statusCode).toBe(202)
+    await quiet(dmTask)
+    expect(state.calls).toBe(before + 1)
+    expect(state.lastSystem).toContain('不替主人答应')
+    expect(state.lastTools.sort()).toEqual(['ask_owner', 'remember', 'search_memory', 'task_finish', 'web_fetch', 'web_search'])
+
+    // The owner themself in WeChat is not a visitor: full tools, no relay lecture.
+    const main = built.db.ensureMainTask(b.id)
+    state.groupTasks.add(main.id)
+    state.lastSystem = ''
+  state.prompts = []
+    state.lastTools = []
+    const ownBefore = state.calls
+    await built.tasks.message({ id: b.id, username: 'bob', displayName: 'bob', role: 'member' } as unknown as Parameters<typeof built.tasks.message>[0], main.id, '明天 3 点见可以吧', undefined, undefined, undefined, { channel: 'wechat', accountId: 'bot', target: 'wx' })
+    await quiet(main.id)
+    expect(state.calls).toBe(ownBefore + 1)
+    expect(state.prompts.at(-1)).toContain('你在微信私聊里回复')
+    expect(state.lastSystem).not.toContain('你在微信私聊里回复')
+    expect(state.lastSystem).not.toContain('不替主人答应')
+    expect(state.lastTools).toContain('schedule_create')
+    expect(state.lastTools).toContain('task_dispatch')
+    expect(state.lastTools).not.toContain('shell_run')
   })
 })
 
@@ -292,7 +382,7 @@ describe('group quota', () => {
     await say(built, a.cookie, groupId, '@bob 再试一次')
     await idle(built, groupId)
     expect(state.calls).toBe(0)
-    expect(messages(built, groupId).filter((row) => row.text.includes('额度用完了'))).toHaveLength(1)
+    expect(messages(built, groupId).filter((row) => row.text.includes('额度用完了'))).toHaveLength(2)
     expect(built.db.notifications(b.id, 20).filter((row) => row.kind === 'usage_paused')).toHaveLength(1)
 
     await say(built, a.cookie, otherId, '@bob 这里呢')
@@ -304,8 +394,19 @@ describe('group quota', () => {
     const dmTask = (dm.json() as { taskId: string }).taskId
     state.groupTasks.add(dmTask)
     expect((await built.app.inject({ method: 'POST', url: `/api/dms/${dmTask}/messages`, headers: { cookie: a.cookie }, payload: { text: '私聊还好吗' } })).statusCode).toBe(202)
-      await until(() => !built.tasks.busy(dmTask) && !built.tasks.holding(dmTask))
-      expect(state.calls).toBe(2)
+    await until(() => !built.tasks.busy(dmTask) && !built.tasks.holding(dmTask))
+    expect(state.calls).toBe(2)
+  })
+
+  it('keeps an all-account quota reminder on the notice page when hit in a group', async () => {
+    const { built, admin } = await harness()
+    const { a, b, groupId } = await trio(built, admin)
+    built.db.saveUsageRules(b.id, '全部: 1点/天 暂停')
+    built.db.addUsage({ id: 'u3', userId: b.id, scope: 'all', purpose: 'chat', source: 'platform', inputTokens: 2_000, cachedInputTokens: 0, outputTokens: 0 })
+    await say(built, a.cookie, groupId, '@bob 在吗')
+    await idle(built, groupId)
+    const page = (await built.app.inject({ method: 'GET', url: '/api/notifications?scope=system', headers: { cookie: b.cookie } })).json() as { notifications: { kind: string }[] }
+    expect(page.notifications.some((row) => row.kind === 'usage_paused')).toBe(true)
   })
 
   it('falls back to 所有群', async () => {
@@ -368,6 +469,21 @@ describe('membership', () => {
     expect(view.group.members.some((row) => row.userId === c.id)).toBe(false)
     expect(view.group.members.some((row) => row.userId === dave.id && !row.joined)).toBe(true)
     expect(view.group.members.find((row) => row.userId === b.id)!.agentName).toBe(`${built.db.user(b.id)!.username}的噜噜`)
+  })
+
+  it('invites a colleague while the friend request is still pending, but not a stranger', async () => {
+    const { built, admin } = await harness()
+    const { a, groupId } = await trio(built, admin)
+    const erin = await user(built, admin, 'erin')
+    expect((await built.app.inject({ method: 'POST', url: '/api/contacts/requests', headers: { cookie: a.cookie }, payload: { userId: erin.id } })).statusCode).toBe(201)
+    const created = await built.app.inject({ method: 'POST', url: '/api/groups', headers: { cookie: a.cookie }, payload: { name: '新群', memberIds: [erin.id] } })
+    expect(created.statusCode, created.body).toBe(201)
+    const invited = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/members`, headers: { cookie: a.cookie }, payload: { userId: erin.id } })
+    expect(invited.statusCode, invited.body).toBe(201)
+    expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/join`, headers: { cookie: erin.cookie } })).statusCode).toBe(200)
+
+    const stranger = await user(built, admin, 'stranger')
+    expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/members`, headers: { cookie: a.cookie }, payload: { userId: stranger.id } })).statusCode).toBe(403)
   })
 })
 
@@ -466,6 +582,74 @@ describe('per-group cap slider', () => {
     expect((await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}/limits`, headers: { cookie: b.cookie } })).json()).toMatchObject({ points: 25 })
     expect(await labels()).toContain('改过的名字')
     expect(await labels()).not.toContain('周五午饭')
+  })
+
+  it('refreshes an unjoined invitee and keeps the invite title current', async () => {
+    const { built, admin } = await harness()
+    const a = await user(built, admin, 'alice')
+    const b = await user(built, admin, 'bob')
+    await friend(built, a, b)
+    const created = await built.app.inject({ method: 'POST', url: '/api/groups', headers: { cookie: a.cookie }, payload: { name: '周五午饭', memberIds: [b.id] } })
+    const groupId = (created.json() as { groupId: string }).groupId
+    expect(built.db.groupMember(groupId, b.id)?.joined).toBe(0)
+    const seen: string[] = []
+    built.userEvents.subscribe(b.id, built.userEvents.seq, (events) => seen.push(...events.map((event) => event.kind)))
+    expect((await built.app.inject({ method: 'PATCH', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie }, payload: { name: '改过的名字' } })).statusCode).toBe(200)
+    expect(seen).toContain('notification')
+    const rows = (await built.app.inject({ method: 'GET', url: '/api/notifications', headers: { cookie: b.cookie } })).json().notifications as { kind: string; title: string }[]
+    expect(rows.find((row) => row.kind === 'group_invite')!.title).toContain('「改过的名字」')
+    expect(rows.some((row) => row.kind === 'group_rename')).toBe(false)
+  })
+
+  it('shows the current group name without rewriting quoted lines or older renames', async () => {
+    const { built, admin } = await harness()
+    const { a, b, groupId } = await trio(built, admin)
+    const group = built.db.groupById(groupId)!
+    built.db.addNotification({ id: 'line', userId: b.id, kind: 'group_message', target: { type: 'group', groupId }, title: '「小明」 在「周五午饭」里说话', body: '这里说的是「周五午饭」的菜单', taskId: group.task_id, groupId })
+    built.db.addNotification({ id: 'usage', userId: b.id, kind: 'usage_paused', target: { type: 'group_settings', groupId }, title: '「小明」 在这个群的额度用完了', body: '在「周五午饭」里，到了 60 点。', taskId: group.task_id, groupId })
+    built.db.addNotification({ id: 'mute', userId: b.id, kind: 'group_mute', target: { type: 'group_settings', groupId }, title: `「${group.name}」静音了`, body: '', taskId: group.task_id, groupId })
+    const seen: string[] = []
+    built.userEvents.subscribe(a.id, built.userEvents.seq, (events) => seen.push(...events.map((event) => event.kind)))
+    const notices = async (): Promise<{ kind: string; title: string; body: string }[]> => {
+      const json = (await built.app.inject({ method: 'GET', url: '/api/notifications', headers: { cookie: b.cookie } })).json() as { notifications: { kind: string; title: string; body: string }[] }
+      return json.notifications
+    }
+    const before = seen.filter((kind) => kind === 'notification').length
+    expect((await built.app.inject({ method: 'PATCH', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie }, payload: { name: '改过的名字' } })).statusCode).toBe(200)
+    expect(seen.filter((kind) => kind === 'notification').length).toBeGreaterThan(before)
+    const once = await notices()
+    expect(once.find((row) => row.kind === 'group_message')).toMatchObject({ title: '「小明」 在「改过的名字」里说话', body: '这里说的是「周五午饭」的菜单' })
+    expect(once.find((row) => row.kind === 'usage_paused')).toMatchObject({ title: '「小明」 在这个群的额度用完了', body: '在「改过的名字」里，到了 60 点。' })
+    expect(once.find((row) => row.kind === 'group_mute')).toMatchObject({ title: '「改过的名字」静音了' })
+    expect((await built.app.inject({ method: 'PATCH', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie }, payload: { name: '$& 名字' } })).statusCode).toBe(200)
+    const twice = (await notices()).map((row) => `${row.kind} ${row.title} ${row.body}`).join('\n')
+    expect(twice).toContain('群名改成了「改过的名字」')
+    expect(twice).toContain('群名改成了「$& 名字」')
+
+    expect((await built.app.inject({ method: 'DELETE', url: `/api/groups/${groupId}/members/${b.id}`, headers: { cookie: a.cookie } })).statusCode).toBe(200)
+    expect((await built.app.inject({ method: 'PATCH', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie }, payload: { name: '走后改的' } })).statusCode).toBe(200)
+    const gone = await notices()
+    expect(gone.find((row) => row.kind === 'group_removed')!.title).toContain('「$& 名字」')
+    expect(gone.find((row) => row.kind === 'group_removed')!.title).not.toContain('走后改的')
+  })
+
+  it('clears the brief reminder when the owner writes a purpose', async () => {
+    const { built, admin } = await harness()
+    const { a, groupId } = await trio(built, admin)
+    const group = built.db.groupById(groupId)!
+    expect((await built.app.inject({ method: 'POST', url: '/api/notifications/read', headers: { cookie: a.cookie }, payload: { scope: 'system' } })).statusCode).toBe(200)
+    built.db.addNotification({ id: 'brief', userId: a.id, kind: 'owner_brief', target: { type: 'group_settings', groupId }, title: `去写「${group.name}」是做什么的`, body: '去写用途', taskId: group.task_id, groupId })
+    const page = (await built.app.inject({ method: 'GET', url: '/api/notifications?scope=system', headers: { cookie: a.cookie } })).json() as { unread: number; notifications: { id: string; kind: string }[] }
+    expect(page.unread).toBe(1)
+    expect(page.notifications.some((row) => row.kind === 'owner_brief')).toBe(true)
+    const seen: string[] = []
+    built.userEvents.subscribe(a.id, built.userEvents.seq, (events) => seen.push(...events.map((event) => event.kind)))
+    const before = seen.filter((kind) => kind === 'notification').length
+    expect((await built.app.inject({ method: 'PUT', url: `/api/tasks/${group.task_id}/brief`, headers: { cookie: a.cookie }, payload: { text: '只聊午饭' } })).statusCode).toBe(200)
+    expect(seen.filter((kind) => kind === 'notification').length).toBeGreaterThan(before)
+    expect((await built.app.inject({ method: 'GET', url: '/api/notifications?scope=system', headers: { cookie: a.cookie } })).json().unread).toBe(0)
+    const json = (await built.app.inject({ method: 'GET', url: '/api/notifications', headers: { cookie: a.cookie } })).json() as { notifications: { kind: string; title: string; body: string; read: boolean }[] }
+    expect(json.notifications.find((row) => row.kind === 'owner_brief')).toMatchObject({ title: `群「${group.name}」的用途`, body: '只聊午饭', read: true })
   })
 })
 
@@ -575,5 +759,148 @@ describe('group retries', () => {
     expect(raced.every((row) => row.json().duplicate === true)).toBe(true)
     const taskId = built.db.groupById(groupId)!.task_id
     expect(built.db.messages(taskId).filter((row) => row.text === '都看到了吗')).toHaveLength(1)
+  })
+})
+
+describe('a group that is already answering', () => {
+  it('answers a second mention in a follow-up turn instead of twice at once', async () => {
+    const { built, admin } = await harness()
+    const { a, groupId } = await trio(built, admin)
+    state.hold = true
+    await say(built, a.cookie, groupId, '@bob 第一句')
+    await until(() => state.calls === 1)
+
+    await say(built, a.cookie, groupId, '@bob 第二句')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(state.calls).toBe(1)
+    release()
+    await until(() => state.calls === 2)
+    release()
+    await idle(built, groupId)
+    expect(messages(built, groupId).filter((row) => row.role === 'assistant')).toHaveLength(2)
+    expect(messages(built, groupId).filter((row) => row.role === 'user')).toHaveLength(2)
+  })
+
+  it('starts a newly mentioned idle Agent while another is still answering', async () => {
+    const { built, admin } = await harness()
+    const { a, groupId } = await trio(built, admin)
+    state.hold = true
+    await say(built, a.cookie, groupId, '@bob 第一句')
+    await until(() => state.calls === 1)
+
+    await say(built, a.cookie, groupId, '@carol 你也来')
+    await until(() => state.calls === 2)
+    release()
+    await idle(built, groupId)
+  })
+
+  it('keeps the group and its sandbox alive when one Agent runs out of quota', async () => {
+    const { built, admin } = await harness()
+    const { a, b, c, groupId } = await trio(built, admin)
+    const groupTask = built.db.groupById(groupId)!.task_id
+    built.db.saveUsageRules(b.id, `群:${groupId}: 1点/天 暂停`)
+    built.db.addUsage({ id: 'u9', userId: b.id, scope: `group:${groupId}`, purpose: 'chat', source: 'platform', inputTokens: 5_000, cachedInputTokens: 0, outputTokens: 0 })
+    expect(built.exec).toBe(built.tasks.deps.exec)
+    const destroyed = vi.spyOn(built.exec, 'destroy')
+    state.hold = true
+
+    await say(built, a.cookie, groupId, '@bob @carol 都来看看')
+    await until(() => messages(built, groupId).some((row) => row.text.includes('额度用完了')))
+    await until(() => state.calls === 1)
+    // bob's failure must not close the task while carol still answers.
+    expect(built.db.task(groupTask)?.status).toBe('running')
+    expect(destroyed).not.toHaveBeenCalled()
+
+    release()
+    await idle(built, groupId)
+    expect(messages(built, groupId).some((row) => row.role === 'assistant' && row.text.includes('收到'))).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(destroyed).toHaveBeenCalledTimes(1)
+    expect(built.db.task(groupTask)?.status).toBe('done')
+    destroyed.mockRestore()
+  })
+
+  it('stops on a bare 停, not only when someone is mentioned', async () => {
+    const { built, admin } = await harness()
+    const { a, groupId } = await trio(built, admin)
+    state.hold = true
+    await say(built, a.cookie, groupId, '@bob 跑个长的')
+    await until(() => state.calls === 1)
+
+    await say(built, a.cookie, groupId, '停')
+    await until(() => messages(built, groupId).some((row) => row.role === 'assistant' && row.text.includes('停')))
+    await idle(built, groupId)
+    expect(messages(built, groupId).filter((row) => row.role === 'user')).toHaveLength(2)
+  })
+  it('does not clear the mentionee unread when their Agent starts, and accepts their read', async () => {
+    const { built, admin } = await harness()
+    const { a, b, groupId } = await trio(built, admin)
+    const taskId = built.db.groupById(groupId)!.task_id
+    const noticePage = async (): Promise<{ unread: number; notifications: { id: string; kind: string }[] }> =>
+      (await built.app.inject({ method: 'GET', url: '/api/notifications?scope=system', headers: { cookie: b.cookie } })).json() as { unread: number; notifications: { id: string; kind: string }[] }
+    const pageBefore = await noticePage()
+    const sent = await built.app.inject({
+      method: 'POST',
+      url: `/api/groups/${groupId}/messages`,
+      headers: { cookie: a.cookie },
+      payload: { text: '@bob 在吗', clientId: 'group-unread' },
+    })
+    expect(sent.statusCode).toBe(202)
+    await idle(built, groupId)
+    const before = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: b.cookie } })
+    expect(before.json().group.unread).toBeGreaterThan(0)
+    const pageAfter = await noticePage()
+    expect(pageAfter.notifications.some((row) => row.kind === 'group_message')).toBe(false)
+    const beforeIds = new Set(pageBefore.notifications.map((row) => row.id))
+    const added = pageAfter.notifications.filter((row) => !beforeIds.has(row.id)).map((row) => row.kind)
+    expect(added.every((kind) => kind === 'owner_brief')).toBe(true)
+    const row = built.db.message(sent.json().messageId)!
+    expect(before.json().group.messages.find((message: { id: string }) => message.id === row.id).read).toBe(false)
+    const listMention = async (): Promise<string | null> => {
+      const list = (await built.app.inject({ method: 'GET', url: '/api/groups', headers: { cookie: b.cookie } })).json() as { groups: { id: string; mentionId: string | null }[] }
+      return list.groups.find((group) => group.id === groupId)!.mentionId
+    }
+    expect(await listMention()).toBe(row.id)
+
+    expect((await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/read`, headers: { cookie: b.cookie }, payload: { seq: row.seq } })).statusCode).toBe(200)
+    expect(await listMention()).toBeNull()
+    const other = await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/messages`, headers: { cookie: a.cookie }, payload: { text: '@carol 你看呢' } })
+    await idle(built, groupId)
+    const otherRow = built.db.message(other.json().messageId)!
+    const list = (await built.app.inject({ method: 'GET', url: '/api/groups', headers: { cookie: b.cookie } })).json() as { groups: { id: string; unread: number; mentionId: string | null }[] }
+    expect(list.groups.find((group) => group.id === groupId)!.unread).toBeGreaterThan(0)
+    expect(await listMention()).toBeNull()
+    await built.app.inject({ method: 'POST', url: `/api/groups/${groupId}/read`, headers: { cookie: b.cookie }, payload: { seq: otherRow.seq } })
+    expect(await listMention()).toBeNull()
+    const after = await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}`, headers: { cookie: a.cookie } })
+    expect(after.json().group.messages.find((message: { id: string }) => message.id === row.id).read).toBe(true)
+    const events = await built.tasks.deps.log.history(taskId, 0)
+    expect(events.some((event) => event.kind === 'message.read' && (event.payload as { readerId?: string }).readerId === b.id)).toBe(true)
+  })
+
+})
+
+describe('group list preview', () => {
+  it('uses the latest renderable line, including attachment-only lines', async () => {
+    const { built, admin } = await harness()
+    const { b, groupId } = await trio(built, admin)
+    const taskId = built.db.groupById(groupId)!.task_id
+    built.db.createRound('group-old', taskId)
+    built.db.addMessage({ id: 'group-old', taskId, role: 'user', text: '先说', roundId: 'group-old', seq: 1, senderId: b.id })
+    built.db.createRound('group-photo', taskId)
+    const photoAt = Date.now() + 10
+    built.db.raw.prepare("INSERT INTO messages (id, task_id, role, text, attachments, round_id, created_at, seq, sender_id, indexed) VALUES ('group-photo', ?, 'user', '', '[\"photo.png\"]', 'group-photo', ?, 2, ?, 0)").run(taskId, photoAt, b.id)
+    const list = (await built.app.inject({ method: 'GET', url: '/api/groups', headers: { cookie: b.cookie } })).json().groups as { id: string; lastMessage: string | null; updatedAt: string }[]
+    const row = list.find((one) => one.id === groupId)!
+    expect(row.lastMessage).toBeNull()
+    expect(row.updatedAt).toBe(new Date(photoAt).toISOString())
+
+    for (let n = 0; n < 3; n += 1) {
+      built.db.createRound(`group-empty-${n}`, taskId)
+      built.db.addMessage({ id: `group-empty-${n}`, taskId, role: 'assistant', text: ' ', roundId: `group-empty-${n}`, seq: 3 + n })
+    }
+    const page = (await built.app.inject({ method: 'GET', url: `/api/groups/${groupId}/messages?limit=2`, headers: { cookie: b.cookie } })).json().messages as { text: string }[]
+    expect(page).toHaveLength(2)
+    expect(page.map((one) => one.text)).toEqual(['先说', ''])
   })
 })

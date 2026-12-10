@@ -2,9 +2,11 @@ import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
 
 import type { SessionUser } from '../auth.js'
 import { HttpError } from '../tasks.js'
+import { MagpieError } from '../magpie.js'
 import type { ModelService } from './service.js'
 import type { ModelStore } from './store.js'
-import { ModelError } from './types.js'
+import { forgetVisionProbes } from '../vision.js'
+import { classifyModelError, ModelError } from './types.js'
 
 export interface ModelRouteOptions {
   models: ModelService
@@ -21,7 +23,15 @@ export const modelRoutes: FastifyPluginAsync<ModelRouteOptions> = async (app, op
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof ModelError) {
-      return reply.code(422).send({ error: { code: 'model_error', category: error.category, message: error.message } })
+      return reply.code(error.category === 'model_service_down' ? 503 : 422).send({ error: { code: 'model_error', category: error.category, message: error.message } })
+    }
+    if (error instanceof MagpieError) {
+      // A wrong admin key is the gateway being misconfigured, not the user's key.
+      if (error.status === 401 || error.status === 403 || error.code === 'admin_key_required' || error.code === 'gateway_key_not_admin') {
+        return reply.code(503).send({ error: { code: 'model_error', category: 'model_service_down', message: `模型网关没配对：${error.message}` } })
+      }
+      const category = classifyModelError(error.status, error.message)
+      return reply.code(422).send({ error: { code: 'model_error', category, message: error.message } })
     }
     const failure = error as Error & { statusCode?: number; code?: string }
     const status = error instanceof HttpError ? error.statusCode : failure.statusCode ?? 500
@@ -30,34 +40,35 @@ export const modelRoutes: FastifyPluginAsync<ModelRouteOptions> = async (app, op
 
   app.get('/models', async (request) => {
     const me = user(request)
-    return { providers: options.store.list(me.id), choice: options.store.choice(me.id), allowNets: options.store.allowNets() }
+    return { enabled: options.models.enabled, providers: await options.models.list(me.id), choice: options.models.choice(me.id) }
   })
 
-  app.post<{ Body: { name?: unknown; baseUrl?: unknown; key?: unknown } }>('/models/providers', async (request, reply) => {
+  app.get('/models/presets', async (request) => ({ presets: await options.models.presets(user(request).id) }))
+
+  app.post<{ Body: { preset?: unknown; name?: unknown; baseUrl?: unknown; zone?: unknown; key?: unknown } }>('/models/providers', async (request, reply) => {
     const me = user(request)
+    const preset = typeof request.body?.preset === 'string' ? request.body.preset.trim() : ''
     const baseUrl = typeof request.body?.baseUrl === 'string' ? request.body.baseUrl.trim() : ''
     const key = typeof request.body?.key === 'string' ? request.body.key.trim() : ''
-    if (!baseUrl || !key) throw new ModelError('connect_failed', '地址和 key 都要填')
-    const result = await options.models.add(me.id, { baseUrl, key, ...(typeof request.body?.name === 'string' ? { name: request.body.name } : {}) })
+    if (!key) throw new ModelError('connect_failed', '要填 key')
+    if (!preset && !baseUrl) throw new ModelError('connect_failed', '地址和 key 都要填')
+    const result = await options.models.add(me.id, { key, ...(preset ? { preset } : {}), ...(typeof request.body?.zone === 'string' ? { zone: request.body.zone } : {}), ...(baseUrl ? { baseUrl } : {}), ...(typeof request.body?.name === 'string' ? { name: request.body.name } : {}) })
     return reply.code(201).send(result)
   })
 
-  app.post<{ Params: { id: string } }>('/models/providers/:id/test', async (request) => ({ models: await options.models.test(user(request).id, request.params.id) }))
+  app.post<{ Params: { id: string } }>('/models/providers/:id/test', async (request) => options.models.test(user(request).id, request.params.id))
 
-  app.delete<{ Params: { id: string } }>('/models/providers/:id', async (request) => ({ removed: options.store.remove(user(request).id, request.params.id) }))
+  app.get<{ Params: { id: string } }>('/models/providers/:id/models', async (request) => ({ models: await options.models.models(user(request).id, request.params.id) }))
 
-  app.put<{ Body: { providerId?: unknown; model?: unknown; contextWindow?: unknown; maxOutput?: unknown } }>('/models/choice', async (request) => {
+  app.delete<{ Params: { id: string } }>('/models/providers/:id', async (request) => ({ removed: await options.models.remove(user(request).id, request.params.id) }))
+
+  app.put<{ Body: { providerId?: unknown; model?: unknown } }>('/models/choice', async (request) => {
     const me = user(request)
     const providerId = typeof request.body?.providerId === 'string' ? request.body.providerId : ''
     const model = typeof request.body?.model === 'string' ? request.body.model.trim() : ''
     if (!providerId || !model) throw new ModelError('upstream_error', '要选服务商和模型')
-    const contextWindow = Number(request.body?.contextWindow)
-    const maxOutput = Number(request.body?.maxOutput)
-    options.models.choose(me.id, providerId, model, {
-      ...(Number.isFinite(contextWindow) && contextWindow >= 2_000 ? { contextWindow: Math.round(contextWindow) } : {}),
-      ...(Number.isFinite(maxOutput) && maxOutput >= 256 ? { maxOutput: Math.round(maxOutput) } : {}),
-    })
-    return { choice: options.store.choice(me.id), limits: options.models.limits(me.id, providerId, model) }
+    await options.models.choose(me.id, providerId, model)
+    return { choice: options.store.choice(me.id) }
   })
 
   app.put<{ Body: { providerId?: unknown; model?: unknown; contextWindow?: unknown; maxOutput?: unknown } }>('/models/limits', async (request) => {
@@ -65,32 +76,20 @@ export const modelRoutes: FastifyPluginAsync<ModelRouteOptions> = async (app, op
     const providerId = typeof request.body?.providerId === 'string' ? request.body.providerId : ''
     const model = typeof request.body?.model === 'string' ? request.body.model.trim() : ''
     if (!providerId || !model) throw new ModelError('upstream_error', '要服务商和模型')
-    if (!options.store.raw(me.id, providerId)) throw new ModelError('upstream_error', '没这个服务商')
     const contextWindow = Number(request.body?.contextWindow)
     const maxOutput = Number(request.body?.maxOutput)
-    options.store.setLimits(me.id, providerId, model, {
+    options.models.setLimits(me.id, providerId, model, {
       ...(Number.isFinite(contextWindow) && contextWindow >= 2_000 ? { contextWindow: Math.round(contextWindow) } : {}),
       ...(Number.isFinite(maxOutput) && maxOutput >= 256 ? { maxOutput: Math.round(maxOutput) } : {}),
     })
-    return { limits: options.models.limits(me.id, providerId, model) }
+    return { limits: await options.models.limits(me.id, providerId, model) }
   })
 
   app.delete('/models/choice', async (request) => {
     const me = user(request)
-    options.store.choosePlatform(me.id)
+    options.store.clearChoice(me.id)
+    forgetVisionProbes()
     return { choice: null }
   })
 
-  app.get('/admin/model-nets', async (request) => {
-    const me = user(request)
-    if (me.role !== 'admin') throw new HttpError(403, 'forbidden', '管理员才行')
-    return { nets: options.store.allowNets() }
-  })
-
-  app.put<{ Body: { nets?: unknown } }>('/admin/model-nets', async (request) => {
-    const me = user(request)
-    if (me.role !== 'admin') throw new HttpError(403, 'forbidden', '管理员才行')
-    const raw = typeof request.body?.nets === 'string' ? request.body.nets : Array.isArray(request.body?.nets) ? request.body.nets.join('\n') : ''
-    return options.store.setAllowNets(raw)
-  })
 }

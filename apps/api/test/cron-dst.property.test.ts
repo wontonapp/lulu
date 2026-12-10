@@ -37,3 +37,15 @@ describe('cron across DST shifts', () => {
     }
   })
 })
+
+  it('keeps firing every 15 minutes inside the second repeated hour', () => {
+    // 06:10Z is 01:10 EST, the second pass through 01:00.
+    const next = nextCronRun(parseCron('*/15 * * * *'), NY, at('2026-11-01T06:10:00Z'))
+    expect(next).not.toBeNull()
+    expect(new Date(next!).toISOString()).toBe('2026-11-01T06:15:00.000Z')
+  })
+
+  it('still reaches the next day from the second repeated hour', () => {
+    const next = nextCronRun(parseCron('30 1 * * *'), NY, at('2026-11-01T06:10:00Z'))
+    expect(new Date(next!).toISOString()).toBe('2026-11-01T06:30:00.000Z')
+  })

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { agentStateFrom, agentStateOf } from '../src/features/agents/model'
+import { agentStateFrom, agentStateOf, stateWord } from '../src/features/agents/model'
 
 describe('agent state', () => {
   it('shows working while a side chat runs', () => {
@@ -22,8 +22,14 @@ describe('agent state', () => {
     expect(agentStateFrom('failed', 'idle')).toBe('idle')
   })
 
-  it('keeps the stream state when no task status is known yet', () => {
-    expect(agentStateFrom(null, 'thinking')).toBe('thinking')
-    expect(agentStateFrom(null, 'unknown')).toBe('unknown')
+  it('defaults to idle before any status is known', () => {
+    expect(agentStateFrom(null, undefined)).toBe('idle')
+    expect(agentStateFrom(null, 'waiting')).toBe('waiting')
   })
+})
+
+it('names only work and waiting, leaving idle blank', () => {
+  expect(stateWord('working')).toBe('在干活')
+  expect(stateWord('waiting')).toBe('等你回答')
+  expect(stateWord('idle')).toBe('')
 })

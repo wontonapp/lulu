@@ -8,6 +8,8 @@ describe('service worker navigation fallback', () => {
   it('leaves the preview links to the edge', () => {
     expect(bypassed('/p/abc')).toBe(true)
     expect(bypassed('/s/token')).toBe(true)
+    expect(bypassed('/star-pull/index.html')).toBe(true)
+    expect(bypassed('/pets/x')).toBe(false)
   })
 
   it('leaves the API and health checks alone', () => {

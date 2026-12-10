@@ -90,12 +90,12 @@ export function TemplateCards({ onPick }: { onPick: (template: Template) => void
               className="group flex items-center gap-2.5 rounded-xl border bg-card p-2.5 text-left transition-colors hover:border-foreground/25 hover:bg-muted/40 md:flex-col md:items-start md:gap-1 md:p-3"
             >
               <Icon className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground" />
-              <span className="min-w-0 flex-1 md:flex-none">
+              <span className="min-w-0 flex-1 md:w-full md:flex-none">
                 <span className="block truncate text-[13px] font-medium md:whitespace-normal">{template.title}</span>
                 <span className="block truncate text-[11px] leading-snug text-muted-foreground md:line-clamp-2 md:whitespace-normal">{template.description}</span>
                 {template.slot && (
-                  <span className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-muted-foreground">
-                    <Paperclip className="size-3 shrink-0" /> 要传{template.slot}
+                  <span className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Paperclip className="size-3 shrink-0" /> <span className="min-w-0 truncate">要传{template.slot}</span>
                   </span>
                 )}
               </span>

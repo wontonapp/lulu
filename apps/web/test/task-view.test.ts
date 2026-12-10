@@ -17,9 +17,9 @@ function run(): WireEvent[] {
     ev('task.created', { prompt: '算一下 2**10' }),
     ev('message.user', { messageId: 'm1', text: '算一下 2**10' }),
     ev('task.status', { status: 'running' }),
-    ev('tool.call', { callId: 'p', name: 'plan.update', args: { steps: ['算', '交付'] } }),
+    ev('tool.call', { callId: 'p', name: 'plan_update', args: { steps: ['算', '交付'] } }),
     ev('plan.updated', { steps: [{ id: 's1', title: '算', status: 'pending' }, { id: 's2', title: '交付', status: 'pending' }] }),
-    ev('tool.call', { callId: 'c1', name: 'python.run', args: { code: 'print(2**10)' } }),
+    ev('tool.call', { callId: 'c1', name: 'python_run', args: { code: 'print(2**10)' } }),
     ev('terminal.output', { callId: 'c1', stream: 'stdout', chunk: '1024\n' }),
     ev('tool.result', { callId: 'c1', ok: true, result: { exitCode: 0 } }),
     ev('step.finished', { stepId: 's1', status: 'done' }),
@@ -35,6 +35,41 @@ function run(): WireEvent[] {
 }
 
 describe('task event fold', () => {
+  it('clears the seen receipt and keeps the reset when quota ends the task', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('task.created', { prompt: '跑一下' }),
+      ev('message.user', { messageId: 'm1', text: '跑一下' }),
+      ev('message.seen', { messageId: 'm1', agentId: 'a1' }),
+      ev('task.failed', { message: '到了用量上限', category: 'quota_exceeded', resetsAt: '2026-12-08T00:00:00.000Z' }),
+    ])
+    expect(view.seen).toBeNull()
+    const error = view.turns.flatMap((turn) => turn.parts).find((part) => part.kind === 'error')
+    expect(error?.kind === 'error' ? error.resetsAt : null).toBe('2026-12-08T00:00:00.000Z')
+  })
+
+  it('clears the seen receipt when the round ends failed', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('task.created', { prompt: '跑一下' }),
+      ev('message.user', { messageId: 'm1', text: '跑一下' }),
+      ev('message.seen', { messageId: 'm1', agentId: 'a1' }),
+      ev('round.finished', { roundId: 'r1', status: 'failed', ok: false, category: 'quota_exceeded' }),
+    ])
+    expect(view.seen).toBeNull()
+  })
+
+  it('clears the seen receipt when the task stops without a failure event', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('task.created', { prompt: '跑一下' }),
+      ev('message.user', { messageId: 'm1', text: '跑一下' }),
+      ev('message.seen', { messageId: 'm1', agentId: 'a1' }),
+      ev('task.status', { status: 'failed' }),
+    ])
+    expect(view.seen).toBeNull()
+  })
+
   it('keeps the prompt once and groups work under the user turn', () => {
     const view = foldEvents(run())
     expect(view.turns.map((t) => t.user?.text)).toEqual(['算一下 2**10', '要'])
@@ -55,7 +90,7 @@ describe('task event fold', () => {
 
   it('replays any prefix: the timeline shows the task as it was', () => {
     const events = run()
-    const atTool = events.find((e) => e.kind === 'tool.call' && e.payload.name === 'python.run')!.seq
+    const atTool = events.find((e) => e.kind === 'tool.call' && e.payload.name === 'python_run')!.seq
     const view = foldEvents(events, atTool)
     expect(view.status).toBe('running')
     expect(view.tools.c1?.done).toBe(false)
@@ -79,26 +114,25 @@ describe('task event fold', () => {
     expect(first[0]!.data?.steps).toBe(1)
   })
 
-  it('folds consecutive tool calls into one group and lets text and cards break it', () => {
+  it('keeps all live work in one process block and leaves already-produced result cards below it', () => {
     seq = 0
     const events = [
       ev('task.created', { prompt: '做表' }),
       ev('message.user', { messageId: 'm1', text: '做表' }),
       ev('task.status', { status: 'running' }),
-      ev('tool.call', { callId: 'a', name: 'web.search', args: { query: '数据' } }),
+      ev('tool.call', { callId: 'a', name: 'web_search', args: { query: '数据' } }),
       ev('tool.result', { callId: 'a', ok: true }),
-      ev('tool.call', { callId: 'b', name: 'file.write', args: { path: 'out.md', content: 'x' } }),
+      ev('tool.call', { callId: 'b', name: 'file_write', args: { path: 'out.md', content: 'x' } }),
       ev('tool.result', { callId: 'b', ok: true }),
       ev('task.token', { messageId: 'a1', text: '写好了' }),
       ev('deliverable.created', { deliverableId: 'd1', name: 'out.md', path: 'out.md', size: 1, mime: 'text/markdown' }),
-      ev('tool.call', { callId: 'c', name: 'file.read', args: { path: 'out.md' } }),
+      ev('tool.call', { callId: 'c', name: 'file_read', args: { path: 'out.md' } }),
     ]
     const types = () =>
-      (toThreadMessages(foldEvents(events), true)[1]!.content as readonly { type: string; data?: { parts?: { kind: string }[]; live?: boolean } }[])
-    expect(types().map((p) => p.type)).toEqual(['data-process', 'text', 'data-deliverable', 'data-process'])
-    expect(types()[0]!.data?.parts?.filter((part) => part.kind === 'tool')).toHaveLength(2)
-    expect(types()[3]!.data).toMatchObject({ live: true })
-    expect(types()[3]!.data?.parts).toHaveLength(1)
+      (toThreadMessages(foldEvents(events), true)[1]!.content as readonly { type: string; data?: { parts?: { kind: string }[]; live?: boolean; steps?: number } }[])
+    expect(types().map((p) => p.type)).toEqual(['data-process', 'data-deliverable'])
+    expect(types()[0]!.data).toMatchObject({ live: true, steps: 3 })
+    expect(types()[0]!.data?.parts?.map((part) => part.kind)).toEqual(['tool', 'tool', 'text', 'tool'])
   })
 
   it('shows the finish summary once even when the reply repeats it at the end', () => {
@@ -106,7 +140,7 @@ describe('task event fold', () => {
     const events = [
       ev('task.created', { prompt: '算' }),
       ev('message.user', { messageId: 'm1', text: '算' }),
-      ev('tool.call', { callId: 'f', name: 'task.finish', args: { summary: '算完了，结果 1024。' } }),
+      ev('tool.call', { callId: 'f', name: 'task_finish', args: { summary: '算完了，结果 1024。' } }),
       ev('task.token', { messageId: 'a1', text: '结果在 out.txt。\n\n算完了，结果 1024。' }),
       ev('task.token', { messageId: 'a2', text: '算完了，结果 1024。' }),
     ]
@@ -120,7 +154,7 @@ describe('task event fold', () => {
     seq = 0
     const events = [
       ev('message.user', { messageId: 'm1', text: '看合同' }),
-      ev('tool.call', { callId: 'f', name: 'task.finish', args: { summary: '文件打不开，请重新导出。' } }),
+      ev('tool.call', { callId: 'f', name: 'task_finish', args: { summary: '文件打不开，请重新导出。' } }),
       ev('task.token', { messageId: 'a1', text: '文件打不开，请重新导出。\n\n正常导出的原件也行。\n\n文件打不开，请重新导出。' }),
     ]
     const content = toThreadMessages(foldEvents(events), false)[1]!.content as readonly { type: string; text?: string }[]
@@ -132,7 +166,7 @@ describe('task event fold', () => {
     seq = 0
     const events = [
       ev('message.user', { messageId: 'm1', text: '做 PPT' }),
-      ev('tool.call', { callId: 'f', name: 'task.finish', args: { summary: '生成了 3 页 Q3 销售复盘 PPT（封面、7–9 月柱状走势、一句结论），版式留白干净并检查过。' } }),
+      ev('tool.call', { callId: 'f', name: 'task_finish', args: { summary: '生成了 3 页 Q3 销售复盘 PPT（封面、7–9 月柱状走势、一句结论），版式留白干净并检查过。' } }),
       ev('task.token', { messageId: 'a1', text: [
         'PPT 做好了：封面、7–9 月柱状走势（另附季度合计和环比）、一页结论“三个月连续上升，9 月 34 万为季度最高”。整体是大留白，只用一个蓝色做重点，版式检查过了。',
         '季度合计 97 万和环比百分比是我按原数算出来的；“Q4 保持增长”那句建议是我加的。',
@@ -151,7 +185,7 @@ describe('task event fold', () => {
     seq = 0
     const events = [
       ev('message.user', { messageId: 'm1', text: '做周会汇报 PPT' }),
-      ev('tool.call', { callId: 'f', name: 'task.finish', args: { summary: '已做好周会汇报 PPT，共 8 页，数字和原表一致。' } }),
+      ev('tool.call', { callId: 'f', name: 'task_finish', args: { summary: '已做好周会汇报 PPT，共 8 页，数字和原表一致。' } }),
       ev('task.token', {
         messageId: 'a1',
         text: '周会汇报 PPT 共 8 页：第 1 页封面；第 2 页三季度总销售额 312 万，同比增长 18%；第 3 页分区域，华东占 41%；第 8 页需要的支持。数字和原表一致。',
@@ -168,7 +202,7 @@ describe('task event fold', () => {
     seq = 0
     const events = [
       ev('message.user', { messageId: 'm1', text: '做周会汇报 PPT' }),
-      ev('tool.call', { callId: 'f', name: 'task.finish', args: { summary: '已做好周会汇报 PPT，共 8 页，数字和原表一致。' } }),
+      ev('tool.call', { callId: 'f', name: 'task_finish', args: { summary: '已做好周会汇报 PPT，共 8 页，数字和原表一致。' } }),
       ev('task.token', {
         messageId: 'a1',
         text: '源表在附件里，没有改动。\n\n已经做好周会汇报 PPT，共 8 页，数字和原表一致。',
@@ -232,10 +266,10 @@ describe('task event fold', () => {
     const events = [
       at(0, 'message.user', { messageId: 'm1', text: '跑一下' }),
       at(300, 'task.token', { messageId: 'a1', text: '我先' }),
-      at(302, 'tool.call', { callId: 'p', name: 'plan.update', args: { steps: ['跑'] } }),
+      at(302, 'tool.call', { callId: 'p', name: 'plan_update', args: { steps: ['跑'] } }),
       at(302, 'plan.updated', { steps: [{ id: 's1', title: '跑', status: 'pending' }] }),
       at(303, 'task.token', { messageId: 'a1', text: '列个计划。' }),
-      at(310, 'tool.call', { callId: 'c1', name: 'shell.run', args: { command: 'ls' } }),
+      at(310, 'tool.call', { callId: 'c1', name: 'shell_run', args: { command: 'ls' } }),
       at(400, 'tool.result', { callId: 'c1', ok: true, result: { exitCode: 0 } }),
       at(700, 'task.token', { messageId: 'a1', text: '跑完了。' }),
     ]
@@ -252,14 +286,14 @@ describe('finished turn process block', () => {
       ev('message.user', { messageId: 'm1', text: '写通知' }),
       ev('task.status', { status: 'running' }),
       ev('task.token', { messageId: 'a1', text: '我先查一下资料。' }),
-      ev('tool.call', { callId: 'w1', name: 'web.search', args: { query: '电价' } }),
+      ev('tool.call', { callId: 'w1', name: 'web_search', args: { query: '电价' } }),
       ev('tool.result', { callId: 'w1', ok: true }),
       ev('task.token', { messageId: 'a1', text: '查到了，正在写。' }),
-      ev('tool.call', { callId: 'f1', name: 'file.write', args: { path: '通知.docx' } }),
+      ev('tool.call', { callId: 'f1', name: 'file_write', args: { path: '通知.docx' } }),
       ev('tool.result', { callId: 'f1', ok: true }),
       ev('deliverable.created', { deliverableId: 'd1', name: '通知.docx', path: '通知.docx', size: 20, mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }),
       ev('task.token', { messageId: 'a1', text: '写好了，请查收。' }),
-      ev('tool.call', { callId: 'fin', name: 'task.finish', args: { summary: '通知已交付。' } }),
+      ev('tool.call', { callId: 'fin', name: 'task_finish', args: { summary: '通知已交付。' } }),
       ev('task.token', { messageId: 'a2', text: '已回复。' }),
       ev('task.status', { status: 'done' }),
     ]
@@ -276,9 +310,11 @@ describe('finished turn process block', () => {
     expect(content[2]!.text).toBe('写好了，请查收。')
   })
 
-  it('leaves the running turn as before: process sentences visible, tools grouped', () => {
+  it('keeps the running turn in one live process block above already-produced cards', () => {
     const content = toThreadMessages(foldEvents(task()), true)[1]!.content as ProcessContent
-    expect(content.map((p) => p.type)).toEqual(['text', 'data-process', 'text', 'data-process', 'data-deliverable', 'text', 'data-process', 'text'])
+    expect(content.map((p) => p.type)).toEqual(['data-process', 'data-deliverable'])
+    expect(content[0]!.data?.steps).toBe(2)
+    expect(content[0]!.data?.parts?.map((p) => p.kind)).toEqual(['text', 'tool', 'text', 'tool', 'text', 'notice', 'text'])
   })
 
   it('shows the original layout when step details are on', () => {
@@ -291,12 +327,12 @@ describe('finished turn process block', () => {
     const events = [
       ev('message.user', { messageId: 'm1', text: '写通知' }),
       ev('task.status', { status: 'running' }),
-      ev('tool.call', { callId: 'x', name: 'shell.run', args: { command: 'render' } }),
+      ev('tool.call', { callId: 'x', name: 'shell_run', args: { command: 'render' } }),
       ev('tool.result', { callId: 'x', ok: false, error: 'boom' }),
-      ev('tool.call', { callId: 'y', name: 'file.write', args: { path: 'a.docx' } }),
+      ev('tool.call', { callId: 'y', name: 'file_write', args: { path: 'a.docx' } }),
       ev('tool.result', { callId: 'y', ok: true }),
       ev('task.token', { messageId: 'a1', text: '写好了。' }),
-      ev('tool.call', { callId: 'fin', name: 'task.finish', args: { summary: '已交付。' } }),
+      ev('tool.call', { callId: 'fin', name: 'task_finish', args: { summary: '已交付。' } }),
       ev('task.status', { status: 'done' }),
     ]
     const content = toThreadMessages(foldEvents(events), false)[1]!.content as ProcessContent
@@ -308,7 +344,7 @@ describe('finished turn process block', () => {
     const events = [
       ev('message.user', { messageId: 'm1', text: '写通知' }),
       ev('task.status', { status: 'running' }),
-      ev('tool.call', { callId: 'x', name: 'shell.run', args: { command: 'render' } }),
+      ev('tool.call', { callId: 'x', name: 'shell_run', args: { command: 'render' } }),
       ev('tool.result', { callId: 'x', ok: false, error: 'boom' }),
       ev('task.failed', { message: '渲染工具坏了', category: 'tool_failed' }),
     ]
@@ -321,13 +357,13 @@ describe('finished turn process block', () => {
     const events = [
       ev('message.user', { messageId: 'm1', text: '写通知' }),
       ev('task.status', { status: 'running' }),
-      ev('tool.call', { callId: 'x', name: 'shell.run', args: { command: 'render' } }),
+      ev('tool.call', { callId: 'x', name: 'shell_run', args: { command: 'render' } }),
       ev('tool.result', { callId: 'x', ok: false, error: 'boom' }),
       ev('task.token', { messageId: 'a1', text: '先试一下。' }),
       ev('task.failed', { message: '渲染工具坏了', category: 'tool_failed' }),
       ev('message.user', { messageId: 'm2', text: '再试一次' }),
       ev('task.status', { status: 'running' }),
-      ev('tool.call', { callId: 'y', name: 'file.write', args: { path: 'a.docx' } }),
+      ev('tool.call', { callId: 'y', name: 'file_write', args: { path: 'a.docx' } }),
       ev('tool.result', { callId: 'y', ok: true }),
       ev('task.token', { messageId: 'a2', text: '写好了。' }),
       ev('task.status', { status: 'done' }),
@@ -365,7 +401,7 @@ describe('finished turn process block', () => {
 })
 
 describe('reasoning stream', () => {
-  it('renders thinking-only turns as one collapsed row with a duration, answer outside', () => {
+  it('renders thinking-only turns as one collapsed row, answer outside', () => {
     seq = 0
     const view = foldEvents([
       ev('message.user', { messageId: 'm1', text: '算一下' }),
@@ -377,33 +413,32 @@ describe('reasoning stream', () => {
     const part = view.turns[0]!.parts.find((p) => p.kind === 'reasoning')
     expect(part).toMatchObject({ kind: 'reasoning', text: '先算 2 的 10 次方，等于 1024。', done: true })
 
-    const content = toThreadMessages(view, false)[1]!.content as readonly { type: string; data?: { text?: string; done?: boolean; durationMs?: number }; text?: string }[]
+    const content = toThreadMessages(view, false)[1]!.content as readonly { type: string; data?: { text?: string; done?: boolean }; text?: string }[]
     const reasoning = content.find((p) => p.type === 'data-reasoning')
     expect(reasoning?.data?.text).toBe('先算 2 的 10 次方，等于 1024。')
     expect(reasoning?.data?.done).toBe(true)
-    expect(reasoningDuration(content[0])).toBeGreaterThan(0)
     expect(content.at(-1)).toMatchObject({ type: 'text', text: '1024' })
   })
 
-  it('keeps thinking and tool calls in one live process group, in time order', () => {
+  it('keeps thinking, tool calls and intermediate text in one live process group, in time order', () => {
     seq = 0
     const view = foldEvents([
       ev('message.user', { messageId: 'm1', text: '查一下' }),
       ev('task.status', { status: 'running' }),
       ev('task.reasoning', { messageId: 'a1', text: '先搜' }),
       ev('task.reasoning_end', { messageId: 'a1', durationMs: 500 }),
-      ev('tool.call', { callId: 'c1', name: 'web.search', args: { query: '天气' } }),
+      ev('tool.call', { callId: 'c1', name: 'web_search', args: { query: '天气' } }),
       ev('tool.result', { callId: 'c1', ok: true, result: {} }),
       ev('task.reasoning', { messageId: 'a1', text: '再核对' }),
       ev('task.reasoning_end', { messageId: 'a1', durationMs: 300 }),
       ev('task.token', { messageId: 'a1', text: '查到了' }),
     ])
     const content = toThreadMessages(view, true)[1]!.content as readonly { type: string; data?: { parts: { kind: string }[]; steps: number; live?: boolean } }[]
-    const process = content.find((p) => p.type === 'data-process')
-    expect(process?.data?.parts.map((part) => part.kind)).toEqual(['reasoning', 'tool', 'reasoning'])
+    expect(content.map((p) => p.type)).toEqual(['data-process'])
+    const process = content[0]
+    expect(process?.data?.parts.map((part) => part.kind)).toEqual(['reasoning', 'tool', 'reasoning', 'text'])
     expect(process?.data?.steps).toBe(1)
     expect(process?.data?.live).toBe(true)
-    expect(content.at(-1)).toMatchObject({ type: 'text' })
     expect(view.markers.map((marker) => marker.kind)).toEqual(['user', 'tool'])
   })
 
@@ -437,9 +472,84 @@ describe('reasoning stream', () => {
     expect(answered.seen).toBeNull()
     expect(Object.keys(answered.typing)).toEqual([])
   })
+
+  it('marks a sentence read from a receipt and keeps the client id', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('task.created', { prompt: '在吗' }),
+      ev('message.user', { messageId: 'm1', seq: 4, clientId: 'c1', text: '在吗' }),
+      ev('message.read', { readerId: 'a1', seq: 4 }),
+    ])
+    expect(view.turns[0]?.user).toMatchObject({ clientId: 'c1', messageSeq: 4, read: true })
+    expect(JSON.stringify(toThreadMessages(view, true))).toContain('"read":true')
+  })
+
+  it('keeps one image card and swaps it from progress to the picture', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('task.created', { prompt: '画一只猫' }),
+      ev('message.user', { messageId: 'm1', text: '画一只猫' }),
+      ev('task.status', { status: 'running' }),
+      ev('image.pending', { imageId: 'i1', prompt: '画一只猫', count: 2 }),
+      ev('image.progress', { imageId: 'i1', position: 2, done: 0, count: 2 }),
+      ev('image.ready', { imageId: 'i1', deliverableId: 'd1', name: '猫.png', mime: 'image/png', size: 3, index: 0, count: 2, path: '/tmp/猫.png' }),
+      ev('task.status', { status: 'done' }),
+    ])
+    const image = view.turns.flatMap((turn) => turn.parts).find((part) => part.kind === 'image')
+    expect(image).toMatchObject({ imageId: 'i1', status: 'running', done: 1, images: [{ id: 'd1', name: '猫.png' }] })
+    expect(view.deliverables.map((row) => row.name)).toEqual(['猫.png'])
+    expect(JSON.stringify(toThreadMessages(view, false))).toContain('"data-image"')
+  })
 })
 
-function reasoningDuration(part: { data?: { durationMs?: number } } | undefined): number {
-  return part?.data?.durationMs ?? 0
-}
 
+
+
+describe('origin and delivery', () => {
+  it('keeps the incoming channel and updates delivery without a reload', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('message.user', { messageId: 'm1', roundId: 'r1', text: '发微信', originChannel: 'wechat' }),
+      ev('delivery.updated', { roundId: 'r1', channel: 'wechat', status: 'sending', sent: 0, total: 1, canRetry: false }),
+      ev('delivery.updated', { roundId: 'r1', channel: 'wechat', status: 'sent', sent: 1, total: 1, canRetry: false }),
+    ])
+    expect(view.turns[0]?.user?.originChannel).toBe('wechat')
+    expect(view.turns[0]?.delivery).toMatchObject({ status: 'sent', channel: 'wechat' })
+  })
+})
+
+describe('deliverable replaced by its page', () => {
+  it('removes both the bubble and the deliverable created row', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('message.user', { messageId: 'm1', roundId: 'r1', text: '做个页面' }),
+      ev('message.bubble', { roundId: 'r1', messageId: 'b1', type: 'deliverable', deliverableId: 'd1', text: 'index.html' }),
+      ev('deliverable.created', { deliverableId: 'd1', name: 'index.html', path: 'public/index.html', size: 1, mime: 'text/html' }),
+      ev('message.bubble', { roundId: 'r1', messageId: 'p1', type: 'page', pageId: 'page-1', text: '页面' }),
+      ev('message.bubble.removed', { roundId: 'r1', messageId: 'b1' }),
+      ev('preview.ready', { roundId: 'r1', url: '/p', path: '/index.html', expiresAt: 1, pageId: 'page-1' }),
+    ])
+    const kinds = view.turns.flatMap((turn) => turn.parts).map((part) => part.kind)
+    expect(kinds).not.toContain('deliverable')
+    expect(view.deliverables).toEqual([])
+    expect(view.removedBubbleIds).toMatchObject({ b1: true, d1: true })
+  })
+
+  it('remembers a removal that arrives before the bubble', () => {
+    seq = 0
+    const view = foldEvents([ev('message.bubble.removed', { roundId: 'r1', messageId: 'b1' })])
+    expect(view.removedBubbleIds).toMatchObject({ b1: true })
+  })
+
+  it('backfills path and media metadata when the created event follows the bubble', () => {
+    seq = 0
+    const view = foldEvents([
+      ev('message.user', { messageId: 'm1', roundId: 'r1', text: '交文件' }),
+      ev('message.bubble', { roundId: 'r1', messageId: 'b1', type: 'deliverable', deliverableId: 'd1', text: 'chart.png' }),
+      ev('deliverable.created', { deliverableId: 'd1', name: 'chart.png', path: 'chart.png', size: 2048, mime: 'image/png' }),
+    ])
+    const part = view.turns.flatMap((turn) => turn.parts).find((one) => one.kind === 'deliverable')
+    expect(part?.kind === 'deliverable' ? part.deliverable : null).toMatchObject({ id: 'd1', path: 'chart.png', size: 2048, mime: 'image/png' })
+    expect(view.turns.flatMap((turn) => turn.parts).filter((one) => one.kind === 'deliverable')).toHaveLength(1)
+  })
+})

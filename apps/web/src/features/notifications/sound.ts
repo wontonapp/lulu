@@ -39,7 +39,7 @@ export function useSoundEnabled(): boolean {
 /** Plays the notification chime; a blocked autoplay is not an error. */
 export function playNotify(): void {
   if (read() === 'off' || typeof Audio === 'undefined') return
-  audio ??= new Audio('/notify.mp3')
+  audio ??= new Audio('/task-complete.mp3')
   audio.currentTime = 0
   void audio.play().catch(() => undefined)
 }

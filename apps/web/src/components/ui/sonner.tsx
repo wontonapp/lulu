@@ -1,6 +1,6 @@
 "use client"
 
-import { CircleCheck, Info, OctagonX, TriangleAlert } from '@/components/icons'
+import { CircleCheck, Info, OctagonX, TriangleAlert } from '@/components/icons-core'
 import { Spinner } from '@/components/ui/spinner'
 import { useTheme } from "@/lib/theme"
 import { Toaster as Sonner, type ToasterProps } from "sonner"

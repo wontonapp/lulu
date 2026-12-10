@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -52,13 +52,14 @@ describe('event log', () => {
     expect(events.at(-1)?.payload).toEqual({ level: 'info', message: '9' })
   })
 
-  it('keeps screenshot frames on disk only', async () => {
+  it('streams screenshot frames without journaling them', async () => {
     const { log } = await build()
     for (let index = 0; index < 30; index += 1) await log.append('t', 'log', { level: 'info', message: String(index) })
     for (let index = 0; index < 200; index += 1) await log.append('t', 'browser.frame', { taskId: 't', mime: 'image/jpeg', data: frame(), url: 'http://x' })
     expect(log.resident('t')).toBe(30)
     const events = await log.history('t', 0, undefined, 1_000)
-    expect(events.filter((event) => event.kind === 'browser.frame')).toHaveLength(200)
+    expect(events.filter((event) => event.kind === 'browser.frame')).toHaveLength(0)
+    expect(events).toHaveLength(30)
   })
 
   it('bounds the heap tail and still replays older events', async () => {
@@ -90,3 +91,94 @@ describe('event log', () => {
     expect(await new EventLog(dir).startSeq('t', 'r1')).toBe(2)
   })
 })
+
+it('finds a round start after its index was evicted', async () => {
+  const { log } = await build()
+  await log.append('hot', 'round.started', { taskId: 'hot', roundId: 'r1' })
+  for (let index = 0; index < 101; index += 1) await log.seq(`cold-${index}`)
+  expect(await log.startSeq('hot', 'r1')).toBe(1)
+})
+
+describe('seq across rebuilds', () => {
+  it('keeps an unsaved frame seq when the index is rebuilt', async () => {
+    const { log } = await build()
+    await log.append('t', 'round.started', { taskId: 't', roundId: 'r1' })
+    await log.append('t', 'browser.frame', { taskId: 't', mime: 'image/jpeg', data: 'AA==' })
+    for (let index = 0; index < 101; index += 1) await log.seq(`cold-${index}`)
+    await log.history('t', 0)
+    expect(await log.seq('t')).toBe(2)
+    expect((await log.append('t', 'log', { level: 'info', message: 'after' })).seq).toBe(3)
+  })
+
+  it('survives two rebuilds racing without losing the trailing newline', async () => {
+    const { dir, log } = await build()
+    for (let index = 0; index < 3; index += 1) await log.append('t', 'log', { level: 'info', message: String(index) })
+    const file = path.join(dir, 'events', 't.jsonl')
+    await writeFile(file, (await readFile(file, 'utf8')).trimEnd(), 'utf8')
+    await Promise.all([log.history('t', 0), log.history('t', 0)])
+    await log.append('t', 'log', { level: 'info', message: 'after' })
+    const raw = await readFile(file, 'utf8')
+    expect(raw.endsWith('\n')).toBe(true)
+    expect(raw.endsWith('\n\n')).toBe(false)
+    expect((await new EventLog(dir).history('t', 0)).map((event) => event.seq)).toEqual([1, 2, 3, 4])
+  })
+})
+
+describe('stream readers', () => {
+  it('is not considered open just because the task was appended to', async () => {
+    const { log } = await build()
+    await log.append('t', 'log', { level: 'info', message: 'x' })
+    expect(log.streamOpen('t')).toBe(false)
+  })
+
+  it('counts readers and only closes at the last one', () => {
+    const log = new EventLog('/tmp/never-read')
+    log.streamOpened('t')
+    log.streamOpened('t')
+    log.streamClosed('t')
+    expect(log.streamOpen('t')).toBe(true)
+    log.streamClosed('t')
+    expect(log.streamOpen('t')).toBe(false)
+  })
+
+  it('forgets readers with the task', async () => {
+    const { log } = await build()
+    log.streamOpened('t')
+    await log.remove('t')
+    expect(log.streamOpen('t')).toBe(false)
+  })
+})
+
+describe('journal repairs', () => {
+  it('terminates a trailing partial line so the next append stays parseable', async () => {
+    const { dir, log } = await build()
+    for (let index = 0; index < 3; index += 1) await log.append('t', 'log', { level: 'info', message: String(index) })
+    const file = path.join(dir, 'events', 't.jsonl')
+    await writeFile(file, (await readFile(file, 'utf8')).trimEnd(), 'utf8')
+    const reader = new EventLog(dir)
+    expect((await reader.history('t', 0)).map((event) => event.seq)).toEqual([1, 2, 3])
+    await reader.append('t', 'log', { level: 'info', message: 'after' })
+    expect((await new EventLog(dir).history('t', 0)).map((event) => event.seq)).toEqual([1, 2, 3, 4])
+  })
+
+  it('rebuilds the index when the file size no longer matches', async () => {
+    const { dir, log } = await build()
+    for (let index = 0; index < 18; index += 1) await log.append('t', 'log', { level: 'info', message: `${index} ${'x'.repeat(30)}` })
+    const file = path.join(dir, 'events', 't.jsonl')
+    const raw = (await readFile(file, 'utf8')).split('\n').slice(0, 10).join('\n') + '\n'
+    await writeFile(file, raw, 'utf8')
+    const reader = new EventLog(dir)
+    expect((await reader.history('t', 9)).map((event) => event.seq)).toEqual([10])
+  })
+})
+
+  it('does not journal restart frames, so a fresh replay stays connected', async () => {
+    const { dir, log } = await build()
+    await log.append('t', 'log', { level: 'info', message: 'before' })
+    for (let index = 0; index < 3; index += 1) await log.append('t', 'server.restarting', { at: index })
+    await log.append('t', 'log', { level: 'info', message: 'after' })
+    const reader = new EventLog(dir)
+    const events = await reader.history('t', 0)
+    expect(events.filter((event) => event.kind === 'server.restarting')).toHaveLength(0)
+    expect(events.map((event) => event.kind)).toEqual(['log', 'log'])
+  })

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { chmod, chown, mkdir, readdir, rm, symlink } from 'node:fs/promises'
+import { chmod, mkdir, readdir, realpath, rm, symlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -15,13 +15,21 @@ import type {
   Tier,
 } from '@atelier/sandbox'
 import { DEFAULTS } from '@atelier/sandbox'
-import { Storage } from '@atelier/storage'
+import { cleanId, Storage } from '@atelier/storage'
 
 import type { SandboxdConfig } from './config.js'
 import { DockerBox } from './docker.js'
 import type { InstallEndpoint } from './install.js'
 import { ContainerExec, ExecCancelled, type ExecHandle, type ExecOptions } from './exec.js'
-import { L0Sandbox, classify, isLoopback } from './l0.js'
+import { L0Sandbox, classify } from './l0.js'
+
+function id(value: string, label: string): string {
+  try {
+    return cleanId(value, label)
+  } catch (error) {
+    throw new CapacityError((error as Error).message)
+  }
+}
 
 export class CapacityError extends Error {
   constructor(message: string) {
@@ -67,13 +75,6 @@ interface Waiter {
   resolve: (response: AcquireResponse) => void
   reject: (error: unknown) => void
   timer: NodeJS.Timeout
-}
-
-const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-
-function id(value: string, label: string): string {
-  if (!ID_RE.test(value)) throw new CapacityError(`${label} "${value}" is not a valid id`)
-  return value
 }
 
 /** Best-effort world-write for a bounded depth; the trees are task-sized. */
@@ -125,42 +126,24 @@ export class Pool {
 
   /** A3 owns the layout and the shared-grant decisions. */
   async mountsFor(userId: string, taskId: string, projectId?: string): Promise<MountView[]> {
-    id(userId, 'userId')
-    id(taskId, 'taskId')
-    if (projectId) id(projectId, 'projectId')
-    const cacheKey = `${userId}/${taskId}/${projectId ?? ''}`
+    const uid = id(userId, 'userId')
+    const tid = id(taskId, 'taskId')
+    const pid = projectId ? id(projectId, 'projectId') : undefined
+    const cacheKey = `${uid}/${tid}/${pid ?? ''}`
     const cached = this.#mountCache.get(cacheKey)
     if (cached && Date.now() - cached.at < 10_000) return cached.mounts
     this.#storageReady ??= this.#storage.init()
     await this.#storageReady
-    const userRoot = path.join(this.#cfg.storageRoot, 'users', userId)
-    const home = path.join(userRoot, 'home')
-    const task = path.join(userRoot, 'tasks', taskId)
-    for (const dir of [userRoot, home, task]) await mkdir(dir, { recursive: true, mode: 0o777 })
-    for (const dir of [userRoot, home, task]) await chmod(dir, 0o777).catch(() => undefined)
+    const mounts = await this.#storage.mounts(uid, tid, pid, { sharedRoot: true, fixModes: false, register: false })
+    const home = this.#storage.home(uid)
     // `agent` is the image's home dir in passwd; the real home is the tree
     // itself, so the link points at its own parent directory.
     await symlink('.', path.join(home, 'agent')).catch(() => undefined)
-    // /workspace is an image symlink to /task; legacy tools keep working.
-    const mounts: MountView[] = [
-      { hostPath: home, mountPath: '/home', mode: 'rw' },
-      { hostPath: task, mountPath: '/task', mode: 'rw' },
-    ]
-    const sharedRoot = this.#storage.sharedRoot()
-    mounts.push({ hostPath: sharedRoot, mountPath: '/shared', mode: 'ro' })
-    if (projectId) {
-      const project = await this.#storage.createProject(projectId)
-      mounts.push({ hostPath: project, mountPath: '/project', mode: 'ro' })
-      void relax(project).catch(() => undefined)
-    }
-    for (const space of await this.#storage.sharedSpaces(userId)) {
-      const mode = await this.#storage.sharedMode(space.name, userId)
-      if (!mode) continue
-      mounts.push({ hostPath: this.#storage.shared(space.name), mountPath: `/shared/${space.name}`, mode })
-    }
     // Existing files must be world-writable for the sandbox uid, but walking a
     // home with pip caches takes a minute on a busy disk; do it off the path.
-    void relax(home).then(() => relax(task)).catch(() => undefined)
+    const project = mounts.find((one) => one.mountPath === '/project')
+    if (project) void relax(project.hostPath).catch(() => undefined)
+    void relax(home).then(() => relax(this.#storage.task(uid, tid))).catch(() => undefined)
     this.#mountCache.set(cacheKey, { at: Date.now(), mounts })
     return mounts
   }
@@ -230,7 +213,7 @@ export class Pool {
   }
 
   /** Why a container of this size cannot start now, or null when it can. */
-  #refusal(userId: string, tier: 'L1' | 'L2', wants: { cpu: number; memoryMb: number }, warm?: Entry): string | null {
+  #refusal(userId: string, wants: { cpu: number; memoryMb: number }, warm?: Entry): string | null {
     // A warm container disappears from the pool when it is claimed, so its
     // own slot counts as free for this admission.
     const containers = [...this.#entries.values()].filter((entry) => entry.containerId).length - (warm ? 1 : 0) + this.#reserved.count
@@ -285,6 +268,11 @@ export class Pool {
       return
     }
     // While a CDP connection is open the idle clock is frozen; releaseCdp re-arms.
+    if (entry.activeCdp > 0) {
+      entry.pauseTimer = undefined
+      entry.destroyTimer = undefined
+      return
+    }
     const pauseIn = Math.max(0, this.#cfg.idlePauseMs - idle)
     const destroyIn = Math.max(0, this.#cfg.idleDestroyMs - idle)
     entry.pauseTimer = setTimeout(() => {
@@ -402,7 +390,7 @@ export class Pool {
   async #slotDir(): Promise<string> {
     this.#storageReady ??= this.#storage.init()
     await this.#storageReady
-    const slot = path.join(this.#cfg.storageRoot, 'warm', `w-${randomUUID().slice(0, 12)}`)
+    const slot = path.join(this.#storage.root, 'warm', `w-${randomUUID().slice(0, 12)}`)
     const placeholder = path.join(slot, 'placeholder')
     await mkdir(placeholder, { recursive: true, mode: 0o777 })
     await chmod(slot, 0o777).catch(() => undefined)
@@ -414,10 +402,12 @@ export class Pool {
 
   /** The user's writable package tree inside the storage root. */
   async #envDir(userId: string): Promise<string> {
-    const env = path.join(this.#cfg.storageRoot, 'cache', 'envs', userId)
+    this.#storageReady ??= this.#storage.init()
+    await this.#storageReady
+    const env = path.join(this.#storage.root, 'cache', 'envs', userId)
     const site = path.join(env, 'lib', 'python3.11', 'site-packages')
     await mkdir(site, { recursive: true, mode: 0o777 })
-    for (const dir of [path.join(this.#cfg.storageRoot, 'cache', 'envs'), env, path.join(env, 'lib'), path.join(env, 'lib', 'python3.11'), site]) {
+    for (const dir of [path.join(this.#storage.root, 'cache', 'envs'), env, path.join(env, 'lib'), path.join(env, 'lib', 'python3.11'), site]) {
       await chmod(dir, 0o777).catch(() => undefined)
     }
     return env
@@ -425,7 +415,7 @@ export class Pool {
 
   /** Host path as the container sees it through the /storage mount. */
   #containerPath(hostPath: string): string {
-    return `/storage/${path.relative(this.#cfg.storageRoot, hostPath)}`
+    return `/storage/${path.relative(this.#storage.root, hostPath)}`
   }
 
   async #linkSlot(slot: string, name: string, target: string): Promise<void> {
@@ -589,7 +579,7 @@ export class Pool {
     }
     const warm = this.#warm(wanted)
     const size = warm ? { cpu: warm.cpu, memoryMb: warm.memoryMb } : this.#size(wanted, needs)
-    const refusal = this.#refusal(userId, wanted, size, warm)
+    const refusal = this.#refusal(userId, size, warm)
     if (refusal) throw new CapacityError(refusal)
     const claimed = this.#claimWarm(wanted)
     // Reserve synchronously after the check and the warm claim (which already
@@ -658,7 +648,7 @@ export class Pool {
     }
     const warm = this.#warm(tier)
     const size = warm ? { cpu: warm.cpu, memoryMb: warm.memoryMb } : this.#size(tier, request.needs)
-    const refusal = this.#refusal(userId, tier, size, warm)
+    const refusal = this.#refusal(userId, size, warm)
     if (refusal === null || this.find(taskId, tier)) {
       return { status: 'ready', sandbox: await this.#acquireNow(taskId, userId, tier, request.needs, projectId) }
     }
@@ -675,7 +665,7 @@ export class Pool {
           status: 'queued',
           queue: {
             queuePosition: Math.max(1, index + 1),
-            reason: this.#refusal(userId, tier, size) ?? 'capacity',
+            reason: this.#refusal(userId, size) ?? 'capacity',
             waitedMs: waitMs,
           },
         })
@@ -700,7 +690,7 @@ export class Pool {
       const waiter = this.#queue[0] as Waiter
       const tier = waiter.request.tier === 'L2' ? 'L2' : 'L1'
       const warm = this.#warm(tier)
-      if (this.#refusal(waiter.request.userId, tier, warm ? { cpu: warm.cpu, memoryMb: warm.memoryMb } : this.#size(tier, waiter.request.needs), warm)) break
+      if (this.#refusal(waiter.request.userId, warm ? { cpu: warm.cpu, memoryMb: warm.memoryMb } : this.#size(tier, waiter.request.needs), warm)) break
       this.#queue.shift()
       clearTimeout(waiter.timer)
       void this.#acquireNow(waiter.request.taskId, waiter.request.userId, tier, waiter.request.needs, waiter.request.projectId).then(
@@ -776,12 +766,15 @@ export class Pool {
   /** A1 sends host paths; containers and L0 know /task, /home and /shared. */
   async fixCwd(userId: string, taskId: string, cwd: string | undefined): Promise<string | undefined> {
     if (!cwd) return undefined
-    const task = path.join(this.#cfg.storageRoot, 'users', userId, 'tasks', taskId)
-    const home = path.join(this.#cfg.storageRoot, 'users', userId, 'home')
-    if (cwd === task) return '/task'
-    if (cwd.startsWith(`${task}/`)) return `/task/${cwd.slice(task.length + 1)}`
-    if (cwd === home) return '/home'
-    if (cwd.startsWith(`${home}/`)) return `/home/${cwd.slice(home.length + 1)}`
+    this.#storageReady ??= this.#storage.init()
+    await this.#storageReady
+    const task = path.join(this.#storage.root, 'users', userId, 'tasks', taskId)
+    const home = path.join(this.#storage.root, 'users', userId, 'home')
+    const real = await realpath(cwd).catch(async () => path.join(await realpath(path.dirname(cwd)).catch(() => path.dirname(cwd)), path.basename(cwd)))
+    if (real === task) return '/task'
+    if (real.startsWith(`${task}/`)) return `/task/${real.slice(task.length + 1)}`
+    if (real === home) return '/home'
+    if (real.startsWith(`${home}/`)) return `/home/${real.slice(home.length + 1)}`
     // A1 prefixes the host path with /task/: /task/<root>/users/<u>/tasks/<t>/...
     const taskMark = `${task}/`
     const taskAt = cwd.indexOf(taskMark)
@@ -879,37 +872,70 @@ export class Pool {
       entry.rebuilt = true
     }
     const ready = await this.touch(taskId, entry.tier)
-    const handle = await this.#exec.open(ready.containerId as string, spec.command, {
-      cwd: spec.cwd,
-      env: spec.env,
-      user: spec.user,
-      stdin: true,
-      timeoutMs: spec.timeoutMs,
-      maxBytes: this.#cfg.maxOutputBytes,
-      onChunk: spec.onChunk,
+    this.#storageReady ??= this.#storage.init()
+    await this.#storageReady
+    const home = path.join(this.#storage.root, 'users', userId, 'home')
+    const name = `demo-atelier-con-${this.#cfg.instance}-${taskId.slice(0, 24)}-${Date.now().toString(36)}`
+    const container = await this.#docker.raw.createContainer({
+      name,
+      Image: this.#cfg.image,
+      Cmd: ['sleep', 'infinity'],
+      User: '10002:10002',
+      WorkingDir: '/home',
+      Env: ['HOME=/home', 'PATH=/opt/sandbox/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin'],
+      HostConfig: {
+        NetworkMode: this.#cfg.connectorNetwork,
+        ReadonlyRootfs: true,
+        Tmpfs: { '/tmp': 'rw,exec,size=64m', '/run/connector': 'rw,exec,size=16m' },
+        Binds: [`${home}:/home:rw`],
+        CapDrop: ['ALL'],
+        SecurityOpt: ['no-new-privileges'],
+        Memory: 512 * 1024 * 1024,
+        PidsLimit: 256,
+      },
+      Labels: { 'demo-atelier.instance': this.#cfg.instance },
     })
-    return { host: ready.host ?? '', handle }
+    try {
+      await container.start()
+      const handle = await this.#exec.open(container.id, spec.command, {
+        cwd: spec.cwd,
+        env: spec.env,
+        user: spec.user,
+        stdin: true,
+        timeoutMs: spec.timeoutMs,
+        maxBytes: this.#cfg.maxOutputBytes,
+        onChunk: spec.onChunk,
+      })
+      void handle.outcome.finally(() => container.remove({ force: true }).catch(() => undefined))
+      return { host: ready.host ?? '', handle }
+    } catch (error) {
+      await container.remove({ force: true }).catch(() => undefined)
+      throw error
+    }
   }
 
   /** Squid reload after the connector ACL files changed; best effort. */
   async reloadEgress(): Promise<boolean> {
     try {
       const container = this.#docker.raw.getContainer(this.#cfg.egressContainer)
-      const exec = await container.exec({ Cmd: ['/usr/sbin/squid', '-k', 'reconfigure'], AttachStdout: true, AttachStderr: true })
-      const stream = await exec.start({ hijack: true, stdin: false })
-      stream.resume()
-      const done = Promise.withResolvers<void>()
-      const timer = setTimeout(done.resolve, 5_000)
-      const settle = (): void => {
-        clearTimeout(timer)
-        done.resolve()
+      for (const args of [['/usr/sbin/squid', '-k', 'parse'], ['/usr/sbin/squid', '-k', 'reconfigure']]) {
+        const exec = await container.exec({ Cmd: args, AttachStdout: true, AttachStderr: true })
+        const stream = await exec.start({ hijack: true, stdin: false })
+        stream.resume()
+        const done = Promise.withResolvers<void>()
+        const timer = setTimeout(done.resolve, 5_000)
+        const settle = (): void => {
+          clearTimeout(timer)
+          done.resolve()
+        }
+        stream.on('end', settle)
+        stream.on('close', settle)
+        stream.on('error', settle)
+        await done.promise
+        const info = await exec.inspect()
+        if (info.ExitCode !== 0) return false
       }
-      stream.on('end', settle)
-      stream.on('close', settle)
-      stream.on('error', settle)
-      await done.promise
-      const inspected = await exec.inspect()
-      return inspected.ExitCode === 0
+      return true
     } catch {
       return false
     }
@@ -1054,7 +1080,7 @@ export class Pool {
       while (target > 0) {
         const warm = [...this.#entries.values()].filter((entry) => entry.warm && entry.tier === tier).length
         if (warm >= target) return
-        if (this.#refusal('warm', tier, this.#size(tier, undefined))) return
+        if (this.#refusal('warm', this.#size(tier, undefined))) return
         // Every slot needs its own key; a fixed name leaked containers as soon
         // as the target went above one.
         await this.#createContainer(`warm-${randomUUID().slice(0, 8)}`, 'warm', tier, undefined, true, undefined, false, await this.#slotDir())

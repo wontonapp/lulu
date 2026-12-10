@@ -1,5 +1,5 @@
 import { chmod, mkdir } from 'node:fs/promises'
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import path from 'node:path'
 
 import type { SandboxdConfig } from './config.js'
@@ -22,7 +22,6 @@ const CACHE_DIRS = ['uv', 'pnpm', 'pnpm-cache', 'npm', 'config', 'envs'] as cons
 export class InstallBroker {
   readonly #root: string
   readonly #token = 'paused'
-  #server: Server | undefined
 
   constructor(cfg: SandboxdConfig) {
     this.#root = path.join(cfg.storageRoot, 'cache')
@@ -46,12 +45,10 @@ export class InstallBroker {
     await listening.promise
     const address = server.address()
     const port = typeof address === 'object' && address ? address.port : 0
-    this.#server = server
     return {
       url: `http://${gateway}:${port}/run`,
       token: this.#token,
       close: async () => {
-        this.#server = undefined
         const closed = Promise.withResolvers<void>()
         server.close(() => closed.resolve())
         server.closeAllConnections()

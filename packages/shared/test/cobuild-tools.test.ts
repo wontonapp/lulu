@@ -1,33 +1,35 @@
 import { describe, expect, it } from 'vitest'
 
-import { findTool, validateToolArgs } from '../src/tools.js'
+import { findTool } from '../src/tools.js'
 
 describe('cobuild tools', () => {
   it('registers every role tool', () => {
     for (const name of [
-      'cobuild.submit', 'cobuild.sync', 'cobuild.status', 'cobuild.diff', 'cobuild.preview',
-      'cobuild.merge', 'cobuild.reject', 'cobuild.to_vote', 'cobuild.open_check', 'cobuild.board',
-      'cobuild.card_accept', 'cobuild.card_reject', 'cobuild.card_merge', 'cobuild.card_update',
-      'cobuild.hall', 'cobuild.vote_open', 'cobuild.vote_close', 'cobuild.report', 'cobuild.rollback',
-      'cobuild.close',
+      'cobuild_submit', 'cobuild_sync', 'cobuild_status', 'cobuild_diff', 'cobuild_preview',
+      'cobuild_merge', 'cobuild_reject', 'cobuild_to_vote', 'cobuild_open_check', 'cobuild_board',
+      'cobuild_card_accept', 'cobuild_card_reject', 'cobuild_card_merge', 'cobuild_card_update',
+      'cobuild_hall', 'cobuild_vote_open', 'cobuild_vote_close', 'cobuild_report', 'cobuild_rollback',
+      'cobuild_close',
     ]) {
       expect(findTool(name), name).toBeDefined()
     }
   })
 
-  it('requires ids and short reasons', () => {
-    const merge = findTool('cobuild.merge')!
-    expect(validateToolArgs(merge, {}).ok).toBe(false)
-    expect(validateToolArgs(merge, { submissionId: 's' }).ok).toBe(true)
-    expect(validateToolArgs(merge, { submissionId: 's', extra: 1 }).ok).toBe(false)
-    const reject = findTool('cobuild.reject')!
-    expect(validateToolArgs(reject, { submissionId: 's', reason: 'x', flag: true }).ok).toBe(true)
-    expect(validateToolArgs(reject, { submissionId: 's', reason: 'x', flag: 'yes' }).ok).toBe(false)
+  it('declares the ids and flags each tool takes', () => {
+    for (const name of ['cobuild_merge', 'cobuild_reject']) {
+      const tool = findTool(name)!
+      expect(tool.parameters.find((parameter) => parameter.name === 'submissionId')?.required).toBe(true)
+    }
+    const flag = findTool('cobuild_reject')!.parameters.find((parameter) => parameter.name === 'flag')
+    expect(flag?.type).toBe('boolean')
+    expect(flag?.required).toBe(false)
   })
 
   it('limits vote kinds', () => {
-    const vote = findTool('cobuild.vote_open')!
-    expect(validateToolArgs(vote, { kind: 'contest', options: [] }).ok).toBe(true)
-    expect(validateToolArgs(vote, { kind: 'other', options: [] }).ok).toBe(false)
+    const vote = findTool('cobuild_vote_open')!
+    const kind = vote.parameters.find((parameter) => parameter.name === 'kind')
+    expect(kind?.enum).toEqual(['contest', 'next', 'direction'])
+    const options = vote.parameters.find((parameter) => parameter.name === 'options')
+    expect(options?.type).toBe('array')
   })
 })

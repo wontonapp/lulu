@@ -36,7 +36,7 @@ export function cardOf(db: Db, row: UserRow): FriendCard {
     userId: row.id,
     name: row.display_name.trim() || row.username,
     username: row.username,
-    description: row.card_intro.trim() || `${agent.name}的主人，用噜噜和同事协作。`,
+    description: row.card_intro.trim() || `${agent.name}的主人，用噜噜和别人协作。`,
     skills: SKILLS,
     titles: db.titlesOf(row.id).map((title) => title.kind as FriendCard['titles'][number]),
     image: portraitOf(db, row.id),

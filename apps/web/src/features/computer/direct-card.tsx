@@ -12,7 +12,7 @@ export function DirectCard() {
   if (state.status === 'ask') {
     return (
       <div className="flex shrink-0 items-center gap-2 border-b bg-info/5 px-3 py-1.5 text-[12px] text-muted-foreground">
-        <span className="min-w-0 flex-1">在公司网络里，可以直连盒子，画面和文件更快。</span>
+        <span className="min-w-0 flex-1">在同一网络里，可以开启局域网直连，画面和文件更快。</span>
         <Button
           size="xs"
           variant="outline"
@@ -33,7 +33,7 @@ export function DirectCard() {
   if (state.status === 'unavailable') {
     return (
       <div className="flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-[12px] text-muted-foreground">
-        <span className="min-w-0 flex-1">直连不可用（{state.reason ?? '探测失败'}），已走中转。</span>
+        <span className="min-w-0 flex-1">局域网直连没连上，已改用普通连接。</span>
         <Button size="xs" variant="ghost" disabled={busy} onClick={() => {
           setBusy(true)
           void probe().finally(() => setBusy(false))

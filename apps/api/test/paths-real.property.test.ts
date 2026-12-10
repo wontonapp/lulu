@@ -5,7 +5,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { PathEscapeError, resolveRealWithin } from '../src/paths.js'
+import { PathEscapeError, Paths, resolveRealWithin } from '../src/paths.js'
 
 const RUNS = Number.isFinite(Number(process.env.FC_RUNS)) ? Math.max(1, Number(process.env.FC_RUNS)) : 100
 const name = fc.stringMatching(/^[a-z][a-z0-9]{0,7}$/)
@@ -42,9 +42,43 @@ describe('API path resolution', () => {
     )
   })
 
+  it('a filename that starts with two dots is not a traversal', async () => {
+    await writeFile(path.join(base, '..notes.txt'), 'note')
+    expect(await resolveRealWithin(base, '..notes.txt')).toBe(`${await realBase()}/..notes.txt`)
+  })
+
   it('a symlinked component cannot leave the base', async () => {
     await expect(resolveRealWithin(base, 'link/secret.txt')).rejects.toBeInstanceOf(PathEscapeError)
     await expect(resolveRealWithin(base, 'link', true)).rejects.toBeInstanceOf(PathEscapeError)
+  })
+
+  it('cleans IDs when building every layout path', () => {
+    const paths = new Paths({ storageRoot: base } as never)
+    expect(paths.home(' u1 ')).toBe(path.join(base, 'users', 'u1', 'home'))
+    expect(() => paths.home('a/b')).toThrow(/not a valid id/)
+    expect(() => paths.task('u1', 'a\0b')).toThrow(/not a valid id/)
+  })
+
+  it('the task root itself resolves for empty and dot spellings', async () => {
+    const paths = new Paths({ storageRoot: base } as never)
+    await paths.ensure('u1', 't1')
+    const root = paths.task('u1', 't1')
+    for (const relative of [undefined, '', '.', './', '/']) expect(paths.resolve('u1', 't1', relative), String(relative)).toBe(root)
+  })
+
+  it('a trailing slash and dot segments resolve for real paths', async () => {
+    expect(await resolveRealWithin(base, './')).toBe(await realBase())
+    expect(await resolveRealWithin(base, 'real/../')).toBe(await realBase())
+  })
+
+  it('rejects a dangling symlink even when the target may be created', async () => {
+    await symlink(path.join(outside, 'new.txt'), path.join(base, 'pwn'))
+    await expect(resolveRealWithin(base, 'pwn', true)).rejects.toBeInstanceOf(PathEscapeError)
+  })
+
+  it('rejects a path through a regular file even when allowed to create', async () => {
+    await writeFile(path.join(base, 'real.txt'), 'file')
+    await expect(resolveRealWithin(base, 'real.txt/x', true)).rejects.toThrow(/does not exist/)
   })
 
   it('an internal symlink is allowed', async () => {

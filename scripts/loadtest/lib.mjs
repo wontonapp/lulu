@@ -224,7 +224,7 @@ export async function loginAccount(entry) {
 
 export const PROMPTS = {
   chat: '你好，用一句话介绍你自己。',
-  python: '用 python.run 生成 1 万行模拟订单 CSV（列：id,名称,数量,金额），再用 matplotlib 画按金额排序前 20 的柱状图保存成 PNG，然后 deliver 这两个文件。如果沙箱排队或暂时不可用，等几秒重试同一个工具，不要问我。',
+  python: '用 python_run 生成 1 万行模拟订单 CSV（列：id,名称,数量,金额），再用 matplotlib 画按金额排序前 20 的柱状图保存成 PNG，然后 deliver 这两个文件。如果沙箱排队或暂时不可用，等几秒重试同一个工具，不要问我。',
   browser: `打开 ${baseUrl}/ 截图，然后用三句话总结页面内容。如果沙箱排队或暂时不可用，等几秒重试同一个工具，不要问我。`,
 }
 

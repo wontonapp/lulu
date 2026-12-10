@@ -8,7 +8,7 @@
  * Linux-only (the deployment host is Linux).
  */
 import { constants } from 'node:fs'
-import { open, readlink, type FileHandle } from 'node:fs/promises'
+import { lstat, open, readlink, realpath, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 
 const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
@@ -27,14 +27,12 @@ export function segments(rel: string): string[] {
   return out
 }
 
-/** Opens the pinned base directory (O_NOFOLLOW) and returns its real path. */
 export async function openRoot(base: string): Promise<{ dir: FileHandle; real: string }> {
   const dir = await open(base, ROOT_FLAGS)
   const real = await readlink(`/proc/self/fd/${dir.fd}`)
   return { dir, real }
 }
 
-/** Opens `rel` under `root`; intermediate and final symlinks are refused. */
 export async function openBeneath(root: FileHandle, rel: string, flags = constants.O_RDONLY): Promise<FileHandle> {
   const parts = segments(rel)
   if (parts.length === 0) throw Object.assign(new Error('empty path'), { code: 'ESAFEPATH' })
@@ -65,9 +63,46 @@ export async function readFileBeneath(root: FileHandle, rel: string): Promise<Bu
   }
 }
 
-/** `rel` of `absolute` under `base`, or null when it escapes. */
 export function relativeInside(base: string, absolute: string): string | null {
   const rel = path.relative(base, absolute)
-  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return null
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null
   return rel
+}
+
+/**
+ * Resolves an existing (or, with `allowMissing`, a creatable) relative path
+ * beneath `base` and proves every existing hop stays inside. A dotfile such as
+ * `..notes.txt` is allowed; only a real `..` segment climbs out.
+ */
+export async function resolveRealBeneath(base: string, relative: string | undefined, allowMissing = false): Promise<string> {
+  const baseReal = await realpath(base).catch(() => {
+    throw Object.assign(new Error(`directory does not exist: ${base}`), { code: 'ENOENT' })
+  })
+  const raw = (relative ?? '').trim().replace(/^\/+/, '')
+  if (raw.includes('\0') || raw.includes('\\')) throw Object.assign(new Error(`unsafe path segment in ${raw}`), { code: 'ESAFEPATH' })
+  const cleaned = path.posix.normalize(raw || '.')
+  const target = path.resolve(baseReal, cleaned)
+  if (relativeInside(baseReal, target) === null && target !== baseReal) {
+    throw Object.assign(new Error(`unsafe path: ${relative}`), { code: 'ESAFEPATH' })
+  }
+  let probe = target
+  const tail: string[] = []
+  for (;;) {
+    try {
+      const real = await realpath(probe)
+      if (relativeInside(baseReal, real) === null && real !== baseReal) {
+        throw Object.assign(new Error(`"${real}" escapes ${baseReal}`), { code: 'ESAFEPATH' })
+      }
+      return tail.length === 0 ? real : path.join(real, ...tail.reverse())
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException
+      if (failure.code === 'ESAFEPATH' || failure.code === 'ENOTDIR') throw error
+      if (failure.code !== 'ENOENT' || !allowMissing || probe === baseReal) throw error
+      if ((await lstat(probe).catch(() => undefined))?.isSymbolicLink()) {
+        throw Object.assign(new Error(`dangling symlink "${probe}" escapes ${baseReal}`), { code: 'ESAFEPATH' })
+      }
+      tail.push(path.basename(probe))
+      probe = path.dirname(probe)
+    }
+  }
 }

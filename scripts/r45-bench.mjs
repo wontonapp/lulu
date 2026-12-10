@@ -7,11 +7,11 @@
 //
 // Scenarios:
 //   idle      send while the Agent is idle
-//   tool      send while a 30 s shell.run is running
+//   tool      send while a 30 s shell_run is running
 //   stream    send while the model is writing a long answer
 //   group     @ two Agents in one group message
 //   burst     three sends back to back
-//   stop      say stop while a 30 s shell.run is running
+//   stop      say stop while a 30 s shell_run is running
 //   queue     fill the work lane, then send in the main chat
 //   tokens    count quick-reply usage against a full turn
 //
@@ -34,7 +34,7 @@ const cleanup = arg('cleanup', '1') !== '0'
 
 const PROMPTS = {
   hello: '你好，一句话回我就行。',
-  long: '用 shell.run 跑这个命令：sleep 30。跑完再回我一句。别用别的工具。',
+  long: '用 shell_run 跑这个命令：sleep 30。跑完再回我一句。别用别的工具。',
   story: '写一段大约 1500 字的小故事，每段都要有对话和心理描写，分十几段，不要用任何工具。',
   during: '你叫什么名字？',
   burst: ['第一句：今天有点热。', '第二句：晚上吃什么好？', '第三句：随便回我一句就行。'],
@@ -290,8 +290,8 @@ async function runTool() {
   const streamer = stream(admin, chat, await lastSeq(admin, chat))
   const from = streamer.events.length
   await admin.request(`/api/tasks/${chat}/messages`, { method: 'POST', json: { text: PROMPTS.long } })
-  const call = await streamer.next((event) => event.kind === 'tool.call' && event.payload?.name === 'shell.run', { from, timeoutMs: 90_000 })
-  if (!call) throw new Error('no shell.run call (model did not cooperate)')
+  const call = await streamer.next((event) => event.kind === 'tool.call' && event.payload?.name === 'shell_run', { from, timeoutMs: 90_000 })
+  if (!call) throw new Error('no shell_run call (model did not cooperate)')
   const result = await sendDuring(admin, chat, streamer, PROMPTS.during, 'during-tool')
   result.usage = await quickUsage(admin, chat)
   streamer.close()
@@ -388,8 +388,8 @@ async function runStop() {
   const streamer = stream(admin, chat, await lastSeq(admin, chat))
   const mark = streamer.events.length
   await admin.request(`/api/tasks/${chat}/messages`, { method: 'POST', json: { text: PROMPTS.long } })
-  const call = await streamer.next((event) => event.kind === 'tool.call' && event.payload?.name === 'shell.run', { from: mark, timeoutMs: 90_000 })
-  if (!call) throw new Error('no shell.run call')
+  const call = await streamer.next((event) => event.kind === 'tool.call' && event.payload?.name === 'shell_run', { from: mark, timeoutMs: 90_000 })
+  if (!call) throw new Error('no shell_run call')
   const at = Date.now()
   if (mode === 'button') await admin.request(`/api/tasks/${chat}/stop`, { method: 'POST', json: {} })
   else await admin.request(`/api/tasks/${chat}/messages`, { method: 'POST', json: { text: '停' } })
@@ -477,7 +477,7 @@ async function runFast() {
   const streamer = stream(admin, chat, await lastSeq(admin, chat))
   const from = streamer.events.length
   await admin.request(`/api/tasks/${chat}/messages`, { method: 'POST', json: { text: PROMPTS.long } })
-  await streamer.next((event) => event.kind === 'tool.call' && event.payload?.name === 'shell.run', { from, timeoutMs: 90_000 })
+  await streamer.next((event) => event.kind === 'tool.call' && event.payload?.name === 'shell_run', { from, timeoutMs: 90_000 })
   const before = await chatTokens(admin)
   const lines = ['顺便报个时间', '还有多久', '标题改成小林', '别忘了导出 PDF', '天气不错', '刚才说到哪了', '慢慢来不急', '第一页先做完', '表格用蓝色', '快到点了吗', '辛苦了', '快点了']
   let seen = 0
@@ -504,7 +504,7 @@ async function runFast() {
 async function runPressure() {
   const admin = await adminClient()
   const chat = await mainChatId(admin)
-  await admin.request(`/api/tasks/${chat}/messages`, { method: 'POST', json: { text: '用 task.dispatch 派 3 张卡，每张都跑 shell.run sleep 120，派完回我一句。' } })
+  await admin.request(`/api/tasks/${chat}/messages`, { method: 'POST', json: { text: '用 task_dispatch 派 3 张卡，每张都跑 shell_run sleep 120，派完回我一句。' } })
   await new Promise((resolve) => setTimeout(resolve, 12_000))
   const api = new URL(base)
   const health = await fetch(`${api.protocol}//${api.hostname}:${Number(api.port) - 1}/healthz`).then((r) => r.json()).catch(() => null)

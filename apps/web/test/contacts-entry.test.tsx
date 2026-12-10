@@ -1,14 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { Conversation } from '../src/features/agents/conversation'
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
-const request = { userId: 'u2', name: '同事', username: 'mate', image: null, status: 'pending_in', starred: false }
-const thread = { id: 'd1', taskId: 't1', peer: { userId: 'u2', name: '同事', image: null }, lastMessage: '在吗', unread: 1, takeover: false, typing: false, updatedAt: new Date().toISOString() }
 let pending: unknown[] = []
 let dms: unknown[] = []
 Element.prototype.scrollTo = (() => undefined) as Element['scrollTo']

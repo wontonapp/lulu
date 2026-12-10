@@ -31,6 +31,14 @@ const EXACT = ['噜噜', 'lulu', '群主', '通知', '安全中心']
 
 export const RESERVED_NAME_HINT = '这个名字容易被当成官方，换一个吧'
 
+export const USERNAME_RULE = '3–40 位小写字母、数字、点、下划线或短横线，字母或数字开头'
+export const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{2,39}$/
+
+/** Null when the name is usable, otherwise the one sentence the form shows. */
+export function usernameError(raw: string): string | null {
+  return USERNAME_PATTERN.test(raw) ? null : USERNAME_RULE
+}
+
 const TRADITIONAL: Record<string, string> = {
   員: '员',
   統: '统',

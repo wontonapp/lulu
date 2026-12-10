@@ -5,6 +5,9 @@ import { itemById, parseManifest } from '../mint/items.js'
 import { HttpError } from '../tasks.js'
 import type { ActivityRow } from './conditions.js'
 
+/** One fixed campaign row; only registration claims it, so old accounts are not backfilled. */
+export const SIGNUP_ACTIVITY = 'signup-bonus'
+
 export type Reward =
   | { type: 'credits'; amount: number; tradable: boolean }
   | { type: 'potion'; transformId: string }
@@ -40,15 +43,16 @@ export function validateRewards(raw: unknown): Reward[] {
   })
 }
 
-function creditReason(kind: ActivityRow['kind']): string {
-  if (kind === 'checkin') return 'checkin'
-  if (kind === 'daily_task') return 'daily_task'
+function creditReason(activity: ActivityRow): string {
+  if (activity.id === SIGNUP_ACTIVITY) return 'signup_bonus'
+  if (activity.kind === 'checkin') return 'checkin'
+  if (activity.kind === 'daily_task') return 'daily_task'
   return 'activity_reward'
 }
 
 /**
- * Item rewards come out of a definition. A platform design has no edition cap;
- * a user design keeps its ten copies and answers sold_out when exhausted.
+ * Item rewards come out of a definition. `edition_size = NULL` is unlimited;
+ * a limited design, platform or user, answers sold_out when exhausted.
  */
 function takeDesign(mint: Mint, definitionId: string, kind: 'pet' | 'potion'): { definitionId: string; name: string } {
   const item = itemById(mint.db, definitionId)
@@ -69,7 +73,7 @@ function takeDesign(mint: Mint, definitionId: string, kind: 'pet' | 'potion'): {
 /** Issued inside the claim transaction; returns the real delivery outcome. */
 export function grantRewards(mint: Mint, activity: ActivityRow, userId: string, at: number): GrantedReward[] {
   const rewards = parseRewards(activity)
-  const reason = creditReason(activity.kind)
+  const reason = creditReason(activity)
   return rewards.map((reward) => {
     if (reward.type === 'credits') {
       mint.credits.grantTo(userId, reward.amount, reward.tradable ? 'tradable' : 'bound', reason, activity.id, at)

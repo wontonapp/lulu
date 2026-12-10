@@ -8,13 +8,14 @@ import { Storage } from '@atelier/storage'
 
 import { buildApp, type BuiltApp } from '../src/app.js'
 
-const state: { delay: number; seen: { systemExtra?: string }[] } = { delay: 30, seen: [] }
+const state: { delay: number; seen: { prelude?: string }[] } = { delay: 30, seen: [] }
 
 vi.mock('../src/agent.js', () => ({
   buildTools: () => ({}),
+  createToolRegistry: () => ({ build: () => ({}), register: () => ({}), replace: () => ({}), chars: () => 4_500, wrapProvider: () => ({}) }),
   classifyError: () => 'tool_failed',
-  runTurn: async (input: { hooks: { signal: AbortSignal; setFinished(summary: string): void }; systemExtra?: string }) => {
-    state.seen.push({ ...(input.systemExtra ? { systemExtra: input.systemExtra } : {}) })
+  runTurn: async (input: { hooks: { signal: AbortSignal; setFinished(summary: string): void }; prelude?: { content: string | { type: string; text?: string }[] }[] }) => {
+    state.seen.push({ ...(input.prelude ? { prelude: input.prelude.map((m) => (typeof m.content === 'string' ? m.content : m.content.map((part) => part.text ?? '').join(''))).join('\n') } : {}) })
     await new Promise((resolve) => setTimeout(resolve, state.delay))
     if (input.hooks.signal.aborted) throw new Error('aborted')
     input.hooks.setFinished('done')
@@ -127,6 +128,22 @@ describe('project spaces', () => {
     })
     expect(up.statusCode, up.body).toBe(201)
 
+    const boundary = 'rangeboundary'
+    const upBinary = await built.app.inject({
+      method: 'POST',
+      url: `/api/projects/${id}/files/upload`,
+      headers: { cookie: owner, 'content-type': `multipart/form-data; boundary=${boundary}` },
+      payload: Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="data.bin"\r\nContent-Type: application/octet-stream\r\n\r\n0123456789\r\n--${boundary}--\r\n`),
+    })
+    expect(upBinary.statusCode, upBinary.body).toBe(201)
+    const ranged = await built.app.inject({ method: 'GET', url: `/api/projects/${id}/files/download?path=data.bin`, headers: { cookie: owner, range: 'bytes=2-5' } })
+    expect(ranged.statusCode, ranged.body).toBe(206)
+    expect(ranged.headers['content-range']).toBe('bytes 2-5/10')
+    expect(ranged.body).toBe('2345')
+    const descriptor = await built.app.inject({ method: 'GET', url: `/api/projects/${id}/files/content?path=data.bin`, headers: { cookie: owner } })
+    expect(descriptor.statusCode).toBe(200)
+    expect(descriptor.json().kind).toBe('binary')
+
     const created = await built.app.inject({
       method: 'POST',
       url: `/api/projects/${id}/tasks`,
@@ -134,10 +151,16 @@ describe('project spaces', () => {
       payload: { prompt: '按资料写周报' },
     })
     expect([201, 202]).toContain(created.statusCode)
+    const bad = await built.app.inject({ method: 'POST', url: `/api/projects/${id}/tasks`, headers: { cookie: owner }, payload: { prompt: '坏附件', attachments: ['uploads/a.txt', 123] } })
+    expect(bad.statusCode).toBe(400)
+    expect(bad.json().error.code).toBe('invalid_input')
+    const outside = await built.app.inject({ method: 'POST', url: `/api/projects/${id}/tasks`, headers: { cookie: owner }, payload: { prompt: '坏路径', attachments: ['../x'] } })
+    expect(outside.statusCode).toBe(400)
+    expect(outside.json().error.code).toBe('path_outside')
     const taskId = created.json().task.id as string
     await waitForSeen(1)
-    expect(state.seen[0]?.systemExtra).toContain('表格用 Excel')
-    expect(state.seen[0]?.systemExtra).toContain('/project')
+    expect(state.seen[0]?.prelude).toContain('表格用 Excel')
+    expect(state.seen[0]?.prelude).toContain('/project')
 
     const storage = new Storage({ root: path.join(dir, 'storage') })
     await storage.init()
@@ -263,7 +286,7 @@ describe('project spaces', () => {
     expect((await built.app.inject({ method: 'GET', url: `/api/tasks/${ownId}/files`, headers: { cookie: editor } })).statusCode).toBe(200)
     expect((await built.app.inject({ method: 'POST', url: `/api/tasks/${ownId}/messages`, headers: { cookie: editor }, payload: { text: '接着做' } })).statusCode).toBe(202)
     await waitForSeen(4)
-    expect(state.seen.at(-1)?.systemExtra ?? '').not.toContain('表格用 Excel')
+    expect(state.seen.at(-1)?.prelude ?? '').not.toContain('表格用 Excel')
     expect((await built.app.inject({ method: 'GET', url: `/api/tasks/${ownId}`, headers: { cookie: owner } })).statusCode).toBe(200)
   })
 

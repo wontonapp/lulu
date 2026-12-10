@@ -12,6 +12,7 @@ export interface ProviderView {
   id: string
   name: string
   baseUrl: string
+  zone: string
   hint: string
   createdAt: number
   models: ModelInfo[]
@@ -22,14 +23,31 @@ const modelsKey = ['models'] as const
 export function useModels() {
   return useQuery({
     queryKey: modelsKey,
-    queryFn: () => api<{ providers: ProviderView[]; choice: { providerId: string; model: string } | null; allowNets: string[] }>('/api/models'),
+    queryFn: () => api<{ enabled: boolean; providers: ProviderView[]; choice: { providerId: string; model: string } | null }>('/api/models'),
+  })
+}
+
+export interface PresetView {
+  id: string
+  name: string
+  kind: string
+  zones: { id: string; name: string }[]
+  defaultZone: string
+  added: boolean
+}
+
+export function usePresets(enabled: boolean) {
+  return useQuery({
+    queryKey: ['model-presets'],
+    queryFn: () => api<{ presets: PresetView[] }>('/api/models/presets'),
+    enabled,
   })
 }
 
 export function useAddProvider() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (input: { name: string; baseUrl: string; key: string }) =>
+    mutationFn: (input: { preset?: string; zone?: string; name?: string; baseUrl?: string; key: string }) =>
       api<{ provider: ProviderView; models: { id: string; contextWindow?: number }[] }>('/api/models/providers', { method: 'POST', body: input, timeoutMs: 60_000 }),
     onSettled: () => void client.invalidateQueries({ queryKey: modelsKey }),
   })
@@ -54,14 +72,6 @@ export function useChooseModel() {
   return useMutation({
     mutationFn: (input: { providerId: string; model: string; contextWindow?: number; maxOutput?: number } | null) =>
       input ? api<unknown>('/api/models/choice', { method: 'PUT', body: input }) : api<unknown>('/api/models/choice', { method: 'DELETE' }),
-    onSettled: () => void client.invalidateQueries({ queryKey: modelsKey }),
-  })
-}
-
-export function useAllowNets() {
-  const client = useQueryClient()
-  return useMutation({
-    mutationFn: (nets: string) => api<{ nets: string[]; bad: string[] }>('/api/admin/model-nets', { method: 'PUT', body: { nets } }),
     onSettled: () => void client.invalidateQueries({ queryKey: modelsKey }),
   })
 }

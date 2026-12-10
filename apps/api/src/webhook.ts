@@ -108,7 +108,6 @@ function parseV6(raw: string): bigint | null {
   return value
 }
 
-/** Parses `10.0.0.0/8` or a bare address; null when malformed. */
 export function parseCidr(raw: string): Cidr | null {
   const text = raw.trim()
   if (text === '') return null
@@ -146,7 +145,6 @@ function v6Blocked(value: bigint): boolean {
   return false
 }
 
-/** `::ffff:a.b.c.d` and IPv4-compatible `::a.b.c.d` unwrap to their IPv4 value. */
 function unwrapV4(value: bigint): bigint | undefined {
   const high = value >> 32n
   if (high === 0xffffn) return value & 0xffffffffn
@@ -154,7 +152,6 @@ function unwrapV4(value: bigint): bigint | undefined {
   return undefined
 }
 
-/** True only for globally routable unicast addresses. */
 export function isPublicAddress(raw: string): boolean {
   const text = raw.replace(/^\[|\]$/g, '').split('%')[0]!
   const family = net.isIP(text)
@@ -185,7 +182,6 @@ export function allowedBy(address: string, allow: Cidr[]): boolean {
   return false
 }
 
-/** Ranges worth flagging when an admin allowlists them. */
 const LOCAL_NETS: [cidr: string, kind: string][] = [
   ['127.0.0.0/8', 'loopback'],
   ['::1/128', 'loopback'],
@@ -200,10 +196,6 @@ function overlaps(a: Cidr, b: Cidr): boolean {
   return inCidr(a.value, b) || inCidr(b.value, a)
 }
 
-/**
- * Lists the loopback/private ranges an allowlist opens up, e.g.
- * `["127.0.0.0/8 (loopback)"]`. Empty when every allowed net is public.
- */
 export function localNetsAllowed(allow: Cidr[]): string[] {
   const hits: string[] = []
   for (const [cidr, kind] of LOCAL_NETS) {
@@ -213,7 +205,6 @@ export function localNetsAllowed(allow: Cidr[]): string[] {
   return hits
 }
 
-/** Parses and protocol-checks a webhook URL. */
 export function parseWebhookUrl(raw: string): URL {
   let url: URL
   try {
@@ -261,12 +252,10 @@ export async function resolveWebhook(
   return { address: first.address, family: first.family as 4 | 6 }
 }
 
-/** Save-time check: parse, resolve and validate without sending. */
 export async function validateWebhook(raw: string, allow: Cidr[]): Promise<void> {
   await resolveWebhook(parseWebhookUrl(raw), allow)
 }
 
-/** POST JSON once, to the pinned address, without following redirects. */
 export async function sendWebhook(raw: string, payload: unknown, allow: Cidr[]): Promise<void> {
   const url = parseWebhookUrl(raw)
   const target = await resolveWebhook(url, allow)

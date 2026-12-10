@@ -22,9 +22,11 @@ import {
 import type { Readable } from 'node:stream'
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
 
+import { contentDisposition, prepareContent } from './content-headers.js'
+import { storageFailure } from './storage/failure.js'
 import type { SessionUser } from './auth.js'
 import type { Db, ProjectRow } from './db.js'
-import { HttpError, type TaskManager } from './tasks.js'
+import { HttpError, parseUploads, type TaskManager } from './tasks.js'
 
 const MAX_PROMPT = 16_000
 const MAX_UPLOAD_BYTES = Number(process.env.STORAGE_MAX_UPLOAD_BYTES ?? 512 * 1024 * 1024)
@@ -41,20 +43,9 @@ export interface ProjectRoutesOptions {
 }
 
 function fail(reply: FastifyReply, error: unknown): FastifyReply {
-  if (error instanceof StorageError) {
-    const code = error.code === 'escape' || error.code === 'internal' ? 'invalid_input' : error.code
-    return reply.code(error.status).send({ error: { code, message: error.message } })
-  }
-  const failure = error as NodeJS.ErrnoException
-  if (failure.code === 'ENOENT') return reply.code(404).send({ error: { code: 'not_found', message: 'not found' } })
-  if (failure.code === 'EEXIST') return reply.code(409).send({ error: { code: 'conflict', message: 'already exists' } })
-  throw error
+  return storageFailure(reply, error)
 }
 
-function contentDisposition(kind: 'inline' | 'attachment', name: string): string {
-  const ascii = name.replace(/[^\w.-]+/g, '_')
-  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`
-}
 
 /** Same answer for absent projects and non-members: existence is not leaked. */
 export const projectRoutes: FastifyPluginAsync<ProjectRoutesOptions> = async (app, options) => {
@@ -103,7 +94,7 @@ export const projectRoutes: FastifyPluginAsync<ProjectRoutesOptions> = async (ap
 
   const projectDir = async (projectId: string): Promise<string> => storage.createProject(projectId)
 
-  const serveContent = async (reply: FastifyReply, base: string, target: string, rel: string, download: boolean) => {
+  const serveContent = async (request: FastifyRequest, reply: FastifyReply, base: string, target: string, rel: string, download: boolean) => {
     const info = await stat(target)
     const name = path.basename(target)
     if (info.isDirectory()) {
@@ -115,34 +106,31 @@ export const projectRoutes: FastifyPluginAsync<ProjectRoutesOptions> = async (ap
     const kind = previewKind(name)
     if (!download && kind === 'text' && info.size <= 2 * 1024 * 1024) {
       const { text, truncated } = await readText(base, target)
+      reply.header('cache-control', 'private, no-cache').header('last-modified', info.mtime.toUTCString())
       return { kind, path: rel, name, mime: mimeOf(name), size: info.size, truncated, text }
     }
-    const stream = async (): Promise<Readable> => {
+    const stream = async (start?: number, end?: number): Promise<Readable> => {
       const root = await openRoot(base)
       try {
         const inner = relativeInside(root.real, target)
         if (inner === null) throw new Error('file escapes project')
         const handle = await openBeneath(root.dir, inner, constants.O_RDONLY | constants.O_NONBLOCK)
-        return handle.createReadStream()
+        return handle.createReadStream(start === undefined ? undefined : { start, end })
       } finally {
         await root.dir.close().catch(() => undefined)
       }
     }
     if (!download && (kind === 'image' || kind === 'pdf')) {
-      return reply
-        .header('content-type', mimeOf(name))
-        .header('content-length', String(info.size))
-        .header('content-disposition', contentDisposition('inline', name))
-        .send(await stream())
+      const prepared = prepareContent(request, reply, { size: info.size, mtimeMs: info.mtimeMs, cache: 'private, no-cache', type: mimeOf(name), name, inline: true })
+      if (prepared.status === 304 || prepared.status === 416) return reply.send()
+      return reply.send(await stream(prepared.status === 206 ? prepared.start : undefined, prepared.status === 206 ? prepared.end : undefined))
     }
     if (!download) {
       return { kind: 'binary', path: rel, name, mime: mimeOf(name), size: info.size }
     }
-    return reply
-      .header('content-type', mimeOf(name))
-      .header('content-length', String(info.size))
-      .header('content-disposition', contentDisposition('attachment', name))
-      .send(await stream())
+    const prepared = prepareContent(request, reply, { size: info.size, mtimeMs: info.mtimeMs, cache: 'private, no-cache', type: mimeOf(name), name, inline: false })
+    if (prepared.status === 304 || prepared.status === 416) return reply.send()
+    return reply.send(await stream(prepared.status === 206 ? prepared.start : undefined, prepared.status === 206 ? prepared.end : undefined))
   }
 
   // ---- projects ------------------------------------------------------------
@@ -303,7 +291,7 @@ export const projectRoutes: FastifyPluginAsync<ProjectRoutesOptions> = async (ap
         const { project } = access(request, request.params.id)
         const base = await projectDir(project.id)
         const target = await storage.resolve(base, request.query.path)
-        return serveContent(reply, base, target, cleanRel(request.query.path), request.query.download === '1')
+        return serveContent(request, reply, base, target, cleanRel(request.query.path), request.query.download === '1')
       } catch (error) {
         return fail(reply, error)
       }
@@ -315,7 +303,7 @@ export const projectRoutes: FastifyPluginAsync<ProjectRoutesOptions> = async (ap
       const { project } = access(request, request.params.id)
       const base = await projectDir(project.id)
       const target = await storage.resolve(base, request.query.path)
-      return serveContent(reply, base, target, cleanRel(request.query.path), true)
+      return serveContent(request, reply, base, target, cleanRel(request.query.path), true)
     } catch (error) {
       return fail(reply, error)
     }
@@ -430,9 +418,7 @@ export const projectRoutes: FastifyPluginAsync<ProjectRoutesOptions> = async (ap
     const { user, project } = access(request, request.params.id)
     const prompt = typeof request.body?.prompt === 'string' ? request.body.prompt.trim().slice(0, MAX_PROMPT) : ''
     if (prompt === '') throw new HttpError(400, 'invalid_input', 'prompt is required')
-    const attachments = Array.isArray(request.body?.attachments)
-      ? request.body.attachments.filter((item): item is string => typeof item === 'string').slice(0, 10)
-      : undefined
+    const attachments = parseUploads(request.body?.attachments, { allowStaging: true })?.slice(0, 10)
     const task = await tasks.create(user, {
       prompt,
       projectId: project.id,

@@ -25,7 +25,7 @@ export function SchedulesSection() {
 
   if (schedules.isPending) return <Skeleton className="h-64" />
   if (schedules.isError) return <ErrorState error={schedules.error} onRetry={() => void schedules.refetch()} />
-  if (schedules.data.length === 0) return <p className="py-10 text-center text-sm text-muted-foreground">还没有定时任务。</p>
+  if (schedules.data.length === 0) return <p className="py-10 text-center text-sm text-muted-foreground">还没有定时。</p>
 
   const active = schedules.data.filter((schedule) => schedule.status === 'active').length
   return (

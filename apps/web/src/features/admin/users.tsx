@@ -18,6 +18,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { api } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { describeError } from '@/lib/errors'
 import { formatBytes, formatRelative } from '@/lib/format'
 
@@ -103,7 +104,7 @@ function EditUserDialog({ user, onClose }: { user: AdminUser | null; onClose: ()
           <NumberField id="q-cpu" label="单任务 CPU（核）" value={cpu} onChange={setCpu} step={0.5} />
           <NumberField id="q-mem" label="单任务内存（MB）" value={memory} onChange={setMemory} step={256} />
         </div>
-        {disabled && !user?.disabled && <p className="text-xs text-warn">停用后这个人会立刻被登出，定时任务也暂停；恢复后重新排上。</p>}
+        {disabled && !user?.disabled && <p className="text-xs text-warn">停用后这个人会立刻被登出，定时也暂停；恢复后重新排上。</p>}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
             取消
@@ -162,7 +163,11 @@ function ResetLinkDialog({ user, onClose }: { user: AdminUser | null; onClose: (
           <div className="space-y-3">
             <p className="text-center text-sm text-muted-foreground sm:text-left">发给对方，1 小时内只能用一次。</p>
             <p className="break-all rounded-md border bg-muted/40 px-3 py-2 font-mono text-xs">{link}</p>
-            <Button className="w-full" onClick={() => void navigator.clipboard.writeText(link).then(() => toast.success('已复制'))}>
+            <Button className="w-full" onClick={() =>
+              void copyText(link)
+                .then(() => toast.success('已复制'))
+                .catch(() => toast.error('复制不了，手动选一下'))
+            }>
               <Link /> 复制链接
             </Button>
           </div>
@@ -211,7 +216,7 @@ function ProfileDialog({ user, onClose }: { user: AdminUser | null; onClose: () 
         <DialogHeader><DialogTitle>改 {user?.username} 的资料</DialogTitle></DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1.5"><Label htmlFor="edit-username">登录用户名</Label><Input id="edit-username" value={username} onChange={(event) => setUsername(event.target.value)} /></div>
-          <div className="space-y-1.5"><Label htmlFor="edit-display">显示名</Label><Input id="edit-display" value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></div>
+          <div className="space-y-1.5"><Label htmlFor="edit-display">昵称</Label><Input id="edit-display" value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></div>
         </div>
         <DialogFooter>
           <Button onClick={doSave} disabled={save.isPending || !username.trim() || !displayName.trim()}>{save.isPending && <Spinner />} 保存</Button>

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { copyOne, copyTreeSafe } from './copy.js'
 import { mimeOf } from './files.js'
 import { cleanRel } from './layout.js'
+import { relativeInside } from './safe.js'
 import type { Deliverable } from './types.js'
 
 export interface Manifest {
@@ -31,8 +32,8 @@ export async function publishDeliverables(
     if (rel === '') continue
     const source = path.join(taskDir, rel)
     const real = await realpath(source).catch(() => '')
-    const sourceRel = real ? path.relative(base, real) : '..'
-    if (!real || sourceRel.startsWith('..') || path.isAbsolute(sourceRel)) {
+    const sourceRel = real ? relativeInside(base, real) : null
+    if (!real || sourceRel === null || sourceRel === '') {
       console.warn(`[deliverables] skip ${rel}: points outside the task`)
       continue
     }

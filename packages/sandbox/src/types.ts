@@ -5,7 +5,6 @@
 
 /** L0: in-process mirage workspace. L1: gVisor container. L2: Kata VM with Chromium. */
 export type Tier = 'L0' | 'L1' | 'L2'
-/** `auto` lets the daemon classify the line: builtins stay on L0, the rest escalates. */
 export type RequestedTier = Tier | 'auto'
 
 export interface Needs {
@@ -27,21 +26,15 @@ export interface SandboxView {
   cpu: number
   memoryMb: number
   createdAt: number
-  /** Present for L2: Playwright `connectOverCDP` target, loopback only. */
   cdpUrl?: string
-  /** Present for L2: screencast WebSocket (`/browser/:taskId/screencast`). */
   screenUrl?: string
-  /** Set when the caller asked for a higher tier and the daemon had to grant a lower one. */
   downgraded?: string
-  /** True when the task's previous container was destroyed and this one is a fresh build. */
   rebuilt?: boolean
 }
 
 export interface QueueView {
   queuePosition: number
-  /** Why the request waits: project cap, user quota or host pressure. */
   reason: string
-  /** Milliseconds the daemon already waited before answering. */
   waitedMs: number
 }
 
@@ -51,9 +44,7 @@ export interface AcquireRequest {
   tier?: RequestedTier
   needs?: Needs
   purpose?: string
-  /** Project the task belongs to; mounted read-only at /project. */
   projectId?: string
-  /** How long to queue before answering 202; default 20s. */
   waitMs?: number
 }
 
@@ -69,9 +60,7 @@ export interface ExecRequest {
   cwd?: string
   env?: Record<string, string>
   timeoutMs?: number
-  /** Escalate policy: default `auto`. */
   tier?: RequestedTier
-  /** Project mounted read-only at /project when the sandbox is created. */
   projectId?: string
   stream?: boolean
 }
@@ -83,7 +72,6 @@ export interface ExecResult {
   stderr: string
   truncated: boolean
   timedOut: boolean
-  /** Tier the line actually ran on. */
   tier: Tier
 }
 
@@ -107,7 +95,6 @@ export interface ResizeRequest {
 export interface ResizeResponse {
   applied: boolean
   sandbox?: SandboxView
-  /** Why it did not apply; `recreate` says a rebuilt sandbox would take the size. */
   reason?: string
   recreate?: boolean
 }
@@ -172,9 +159,7 @@ export interface HealthResponse {
 }
 
 export const TIMES = {
-  /** Pause after this much tool inactivity. */
   pauseMs: 180_000,
-  /** Destroy after this much total inactivity; storage survives. */
   destroyMs: 900_000,
 } as const
 

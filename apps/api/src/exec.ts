@@ -12,16 +12,13 @@ export type ExecMode = 'sandboxd' | 'local' | 'down'
 export interface RunOptions {
   taskId: string
   userId: string
-  /** Who is running this turn when it is not the task owner; decides project mounts. */
   projectUser?: string
   command: string
-  /** Workspace-relative working directory. */
   cwd?: string
   env?: Record<string, string>
   timeoutMs: number
   signal?: AbortSignal
   onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void
-  /** Container uid; connector installs run as the connector user. */
   user?: number
 }
 
@@ -47,13 +44,12 @@ export class ExecUnavailable extends Error {
 
 const NETWORK_FAIL = /ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_TUNNEL_CONNECTION_FAILED|ERR_ADDRESS_UNREACHABLE|ERR_INTERNET_DISCONNECTED|ECONNREFUSED|ENOTFOUND/i
 
-/** Turns Chromium's navigation error into something the Agent can act on. */
 export function browserOpenFailure(text: string, url: string, previewOrigin: string): { category: ExecCategory; message: string } | null {
   const preview = url.startsWith(previewOrigin)
   if (/ERR_FILE_NOT_FOUND/i.test(text)) return { category: 'invalid_input', message: `文件不存在：${url}；先写好文件再打开` }
   if (!NETWORK_FAIL.test(text)) return null
   return preview
-    ? { category: 'preview_not_published', message: `预览打不开：${url} 连不上，可能还没发布或已经过期；先 preview.publish，再打开返回的地址` }
+    ? { category: 'preview_not_published', message: `预览打不开：${url} 连不上，可能还没发布或已经过期；先 preview_update 或 preview_new，再打开返回的地址` }
     : { category: 'target_unreachable', message: `地址连不上：${url}；确认服务在跑，或者它是沙箱里能访问的地址` }
 }
 
@@ -66,7 +62,6 @@ interface HeldPage {
   usedAt: number
 }
 
-/** Bounds a Playwright call; on timeout the caller drops the cached page. */
 function bounded<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
   let timer: NodeJS.Timeout | undefined
   const late = new Promise<never>((_, reject) => {
@@ -78,7 +73,6 @@ function bounded<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Pro
   return Promise.race([promise, late]).finally(() => clearTimeout(timer))
 }
 
-/** Local host process execution used whenever sandboxd is unreachable. */
 export class ExecClient {
   readonly #config: ApiConfig
   readonly #paths: Paths
@@ -125,7 +119,6 @@ export class ExecClient {
     return (await response.json()) as T
   }
 
-  /** Auth header for the WebSocket relays and extra sandboxd GETs. */
   sandboxHeaders(): Record<string, string> {
     return this.#headers()
   }
@@ -485,9 +478,22 @@ export class ExecClient {
         }
         const status = response?.status() ?? 0
         if (status >= 400 && url.startsWith(this.#config.previewAgentOrigin)) {
-          throw new ExecUnavailable(`预览打不开（HTTP ${status}）：${url}；可能还没发布或已经过期，先 preview.publish 再开返回的地址`, 'preview_not_published')
+          throw new ExecUnavailable(`预览打不开（HTTP ${status}）：${url}；可能还没发布或已经过期，先 preview_new / preview_update 再开返回的地址`, 'preview_not_published')
         }
-        return { status, title: await page.title(), url: page.url() } as T
+        // A page can finish `load` before its data paints; give the network a moment.
+        const quiet = await page.waitForLoadState('networkidle', { timeout: 8_000 }).then(() => true).catch(() => false)
+        const waitFor = typeof args.waitFor === 'string' && args.waitFor.trim() !== '' ? args.waitFor.trim() : ''
+        if (waitFor !== '') {
+          const timeout = Math.min(Math.max(Number(args.timeoutMs) || 15_000, 1_000), 60_000)
+          try {
+            await page.locator(waitFor).first().waitFor({ state: 'visible', timeout })
+          } catch (error) {
+            const text = error instanceof Error ? error.message : String(error)
+            if (/timeout/i.test(text)) throw new ExecUnavailable(`等了 ${Math.round(timeout / 1000)} 秒，${waitFor} 还是没出现：${url}`, 'tool_timeout')
+            throw new ExecUnavailable(`选择器 ${waitFor} 不合法：${text}`, 'invalid_input')
+          }
+        }
+        return { status, title: await page.title(), url: page.url(), quiet, waited: waitFor } as T
       }
       case 'text': {
         const selector = typeof args.selector === 'string' && args.selector !== '' ? args.selector : 'body'
@@ -547,7 +553,7 @@ export class ExecClient {
           scrollWidth: await page.evaluate(() => document.documentElement.scrollWidth),
         } as T
       case 'screenshot': {
-        const png = await page.screenshot({ fullPage: true, type: 'png' })
+        const png = await page.screenshot({ fullPage: args.fullPage === true, type: 'png' })
         return { png: png.toString('base64'), url: page.url() } as T
       }
       case 'query': {
@@ -614,8 +620,9 @@ export class ExecClient {
     signal?: AbortSignal,
     projectUser?: string,
   ): Promise<T> {
-    if (await this.probe() !== 'sandboxd') throw new ExecUnavailable('浏览器沙箱没起来（sandboxd 3022 不可用）；稍后再试，文件自检可以先用 file.read')
-    const limit = action === 'open' ? 45_000 : 30_000
+    if (await this.probe() !== 'sandboxd') throw new ExecUnavailable('浏览器沙箱没起来（sandboxd 3022 不可用）；稍后再试，文件自检可以先用 file_read')
+    const waitMs = action === 'open' ? Math.min(Math.max(Number(args.timeoutMs) || 15_000, 1_000), 60_000) : 0
+    const limit = action === 'open' ? 45_000 + waitMs : 30_000
     let lastError: unknown
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (signal?.aborted) throw new ExecUnavailable('cancelled')
@@ -718,7 +725,6 @@ export class ExecClient {
     }
   }
 
-  /** Free CPU while a task waits for the user; acquire wakes it again. */
   async pause(taskId: string): Promise<void> {
     const held = this.#pages.get(taskId)
     if (held) {
@@ -741,7 +747,6 @@ export function readKeyFile(): string {
       const value = readFileSync(path.join(root, file), 'utf8').trim()
       if (value) return value
     } catch {
-      // try the next location
     }
   }
   return ''

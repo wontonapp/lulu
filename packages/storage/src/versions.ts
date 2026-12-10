@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -36,7 +36,7 @@ export async function listVersions(versionsRoot: string): Promise<VersionInfo[]>
 }
 
 /** Versions are plain reflink copies; unsupported filesystems record `reflink: false`. */
-async function cloneTree(source: string, dest: string, options: SnapshotterOptions): Promise<boolean> {
+async function cloneTree(source: string, dest: string): Promise<boolean> {
   return copyTreeSafe(source, dest, {
     exclude: SNAPSHOT_EXCLUDE,
     dirMode: 0o700,
@@ -80,7 +80,7 @@ export async function snapshotTask(
     await mkdir(dest, { recursive: true })
     await chmod(versionsRoot, 0o700).catch(() => undefined)
     await chmod(dest, 0o700).catch(() => undefined)
-    const reflink = await cloneTree(taskDir, dest, options)
+    const reflink = await cloneTree(taskDir, dest)
     const info: VersionMeta = {
       n: next,
       createdAt: new Date().toISOString(),

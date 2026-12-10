@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto'
 
-import type { EventPayloads } from '@cellar/shared'
-
 import type { Db } from '../db.js'
 import { HttpError, type TaskManager } from '../tasks.js'
 
@@ -37,7 +35,7 @@ export class Abuse {
     this.#deps.db.raw.prepare("INSERT INTO cobuild_abuse (id, build_id, submission_id, reporter_id, note, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)").run(id, submission.build_id, submissionId, userId, text, Date.now())
     await this.#event(submission.build_id, submissionId, 'reported')
     for (const admin of this.#deps.db.raw.prepare("SELECT id FROM users WHERE role = 'admin' AND disabled = 0").all() as unknown as { id: string }[]) {
-      this.#deps.db.addNotification({ id: randomUUID(), userId: admin.id, kind: 'cobuild_abuse', title: '共建提交被举报', body: text || '有人举报了一份已合并的提交', taskId: undefined })
+      this.#deps.db.addNotification({ id: randomUUID(), userId: admin.id, kind: 'cobuild_abuse', target: { type: 'none' }, title: '共建提交被举报', body: text || '有人举报了一份已合并的提交', taskId: undefined })
     }
     const merge = this.#deps.db.raw.prepare('SELECT id FROM cobuild_merges WHERE submission_id = ? AND reverted_at IS NULL ORDER BY merged_at DESC LIMIT 1').get(submissionId) as { id: string } | undefined
     if (!merge) return { rolledBack: false }
@@ -61,7 +59,7 @@ export class Abuse {
       this.#deps.db.raw.prepare("UPDATE cobuild_abuse SET status = 'cleared' WHERE id = ?").run(id)
       await this.#event(row.build_id, row.submission_id, 'cleared')
     }
-    this.#deps.db.addNotification({ id: randomUUID(), userId: row.reporter_id, kind: 'cobuild_abuse', title: restore ? '举报核实，改动已恢复' : '举报维持，改动不恢复', body: text, taskId: undefined })
+    this.#deps.db.addNotification({ id: randomUUID(), userId: row.reporter_id, kind: 'cobuild_abuse', target: { type: 'none' }, title: restore ? '举报核实，改动已恢复' : '举报维持，改动不恢复', body: text, taskId: undefined })
     void adminId
   }
 }

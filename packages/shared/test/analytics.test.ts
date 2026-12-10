@@ -49,11 +49,11 @@ describe('analytics catalog', () => {
   })
 
   it('translates known values and falls back to 其他', () => {
-    expect(analyticsValueLabel('step', 'pet_picked')).toBe('选好猫')
+    expect(analyticsValueLabel('step', 'pet_picked')).toBe('选好噜噜')
     expect(analyticsValueLabel('kind', 'main')).toBe('主对话')
     expect(analyticsValueLabel('route', '/tasks')).toBe('任务列表')
     expect(analyticsValueLabel('code', 'whatever')).toBe('其他')
-    expect(describeAnalyticsEvent('onboarding.step', '{"step":"pet_picked"}')).toBe('新手引导一步（选好猫）')
+    expect(describeAnalyticsEvent('onboarding.step', '{"step":"pet_picked"}')).toBe('新手引导一步（选好噜噜）')
     expect(describeAnalyticsEvent('onboarding.step', '{"step":"pet_picked"}')).not.toContain('pet_picked')
     expect(describeAnalyticsEvent('page.view', '{bad json')).toBe('看页面')
   })

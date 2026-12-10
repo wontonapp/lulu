@@ -55,7 +55,8 @@ function DialogContent({
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "fixed top-[50%] left-[50%] z-50 grid w-full grid-cols-1 max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-2xl border bg-popover p-6 shadow-lg duration-200 outline-none sm:max-w-lg",
+          showCloseButton ? "[--dialog-close-room:0.75rem]" : "[--dialog-close-room:0px]",
+          "fixed top-[50%] left-[50%] z-50 grid w-full grid-cols-1 max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] max-h-[calc(100dvh-2*max(1rem,var(--safe-bottom)))] gap-4 overflow-y-auto rounded-2xl border bg-popover p-6 shadow-lg duration-200 outline-none sm:max-w-lg",
           className
         )}
         {...props}
@@ -75,11 +76,19 @@ function DialogContent({
   )
 }
 
+/**
+ * The × sits in the corner of the content padding, so the title keeps 0.75rem clear of it: on both sides while the header
+ * centers (the title stays centered), on the right only once it is left-aligned. A header that changes the alignment sets
+ * `--dialog-title-pl` itself.
+ */
 function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="dialog-header"
-      className={cn("flex flex-col gap-2 text-center sm:text-left", className)}
+      className={cn(
+        "flex flex-col gap-2 text-center [--dialog-title-pl:var(--dialog-close-room,0.75rem)] [--dialog-title-pr:var(--dialog-close-room,0.75rem)] sm:text-left sm:[--dialog-title-pl:0px]",
+        className
+      )}
       {...props}
     />
   )
@@ -119,7 +128,7 @@ function DialogTitle({
   return (
     <DialogPrimitive.Title
       data-slot="dialog-title"
-      className={cn("text-lg leading-none font-semibold", className)}
+      className={cn("pr-[var(--dialog-title-pr,0px)] pl-[var(--dialog-title-pl,0px)] text-lg leading-snug font-semibold", className)}
       {...props}
     />
   )
